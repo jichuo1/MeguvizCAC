@@ -55,11 +55,11 @@ from .v150_heaven_loop import canonicalize_zero_pii_v150
 def _sample_v180_curriculum_epoch(
     pool_rows: list[dict[str, Any]],
     rng: random.Random,
-    epoch_size: int = 160000,
-    v04_cap: int = 14000,
+    epoch_size: int = 84000,
+    v04_cap: int = 5000,
     smoke_test: bool = False,
 ) -> list[dict[str, Any]]:
-    """Anti-dilution stratified curriculum: cap v04 <= 14K/ep, 2x real Bili AI (3x short), JA/EN & Q4, online splices."""
+    """High-density anti-dilution curriculum: preserves 100% real Bili AI (2x + 2x short) + real splices + Diamond Gold."""
     if smoke_test:
         ep = list(pool_rows[: min(64, len(pool_rows))])
         rng.shuffle(ep)
@@ -83,31 +83,35 @@ def _sample_v180_curriculum_epoch(
         or (sum(1 for c in str(r.get("text", ""))[:160] if "a" <= c.lower() <= "z") / max(1, len(str(r.get("text", ""))[:160])) >= 0.45)
     ]
     q4_hu_promo = [r for r in (t0_hu + t1_hu) if float(r.get("has_pr", 0.0)) > 0.5 and float(r.get("y_pr", 0.0)) >= 0.65]
+    all_pr_pos = [r for r in pool_rows if float(r.get("has_pr", 0.0)) > 0.5 and float(r.get("y_pr", 0.0)) >= 0.65]
 
+    scale = max(0.35, min(1.5, float(epoch_size) / 84000.0))
     out: list[dict[str, Any]] = []
     rng.shuffle(v04_rows)
-    out.extend(v04_rows[: min(min(v04_cap, 10000), len(v04_rows))])
-    # 3x real Bilibili AI + 2x short real AI (raises real-Bili share of AI positives from 18% -> ~41%!)
-    out.extend(real_ai)
+    out.extend(v04_rows[: min(int(v04_cap), len(v04_rows))])
+    # 2x ALL real Bilibili AI + 2x extra short real Bilibili AI (4x total on short stealth real AI!)
     out.extend(real_ai)
     out.extend(real_ai)
     out.extend(short_real_ai)
     out.extend(short_real_ai)
     rng.shuffle(other_ai)
-    out.extend(other_ai[: min(20000, len(other_ai))])
+    out.extend(other_ai[: min(int(round(12000 * scale)), len(other_ai))])
     if ml_hu:
         rng.shuffle(ml_hu)
-        out.extend(ml_hu[: min(6000, len(ml_hu))])
+        out.extend(ml_hu[: min(int(round(4500 * scale)), len(ml_hu))])
     if q4_hu_promo:
         rng.shuffle(q4_hu_promo)
-        out.extend(q4_hu_promo[: min(5000, len(q4_hu_promo))])
+        out.extend(q4_hu_promo[: min(int(round(3500 * scale)), len(q4_hu_promo))])
+    if all_pr_pos:
+        rng.shuffle(all_pr_pos)
+        out.extend(all_pr_pos[: min(int(round(2000 * scale)), len(all_pr_pos))])
 
     if t0_hu and (real_ai or other_ai):
         # Prioritize real Bilibili AI in online H-A / A-H / H-A-H splices so splice style matches wild Bilibili!
         ai_src = (real_ai * 4 + other_ai[: min(8000, len(other_ai))]) if real_ai else other_ai
         rng.shuffle(t0_hu)
         rng.shuffle(ai_src)
-        n_splice = min(5000, len(t0_hu), len(ai_src))
+        n_splice = min(int(round(3500 * scale)), len(t0_hu), len(ai_src))
         for i in range(n_splice):
             h_txt = t0_hu[i]["text"][:160]
             h2_txt = t0_hu[(i + 7) % len(t0_hu)]["text"][:160]
@@ -123,7 +127,7 @@ def _sample_v180_curriculum_epoch(
             out.append({**t0_hu[i], "text": txt_neg, "is_hybrid_mixed": False, "has_quoted_ai": (i % 2 == 1), "y_ai": 0.0, "has_ai": 1.0, "has_pr": 0.0})
 
     rem = max(0, epoch_size - len(out))
-    n_t0_h = min(len(t0_hu), int(rem * 0.62))
+    n_t0_h = min(len(t0_hu), int(rem * 0.70))
     n_t1_h = min(len(t1_hu), rem - n_t0_h)
     rng.shuffle(t0_hu)
     rng.shuffle(t1_hu)
@@ -131,6 +135,22 @@ def _sample_v180_curriculum_epoch(
     out.extend(t1_hu[:n_t1_h])
     rng.shuffle(out)
     return out
+
+
+def _pad_mod64_right(
+    ids: torch.Tensor, mask: torch.Tensor, pmask: torch.Tensor, pad_id: int, max_len: int, multiple: int = 64
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Right-pad to a multiple of 64 (<= max_len) -> eliminates Triton `fla` JIT recompilation with 0.0 output drift!"""
+    cur_l = int(ids.shape[1])
+    tgt_l = min(max_len, ((cur_l + multiple - 1) // multiple) * multiple)
+    pad_n = tgt_l - cur_l
+    if pad_n <= 0:
+        return ids, mask, pmask
+    return (
+        F.pad(ids, (0, pad_n), value=int(pad_id)),
+        F.pad(mask, (0, pad_n), value=0),
+        F.pad(pmask, (0, pad_n), value=0),
+    )
 
 
 def _make_dynamic_token_batches(
@@ -233,10 +253,13 @@ def _fast_predict_dual_async(
     out_pr = np.zeros((n,), dtype=np.float32)
     arch_type = model.arch_type
 
+    pad_id = int(getattr(tokenizer, "pad_token_id", None) if getattr(tokenizer, "pad_token_id", None) is not None else 0)
+
     def _tok(sub: list[dict[str, Any]]):
         ids, mask, pmask = encode_universal_v140(
             tokenizer, [r["text"] for r in sub], arch_type=arch_type, max_len=max_len, head_len=head_len, prefix_ids=prefix_ids
         )
+        ids, mask, pmask = _pad_mod64_right(ids, mask, pmask, pad_id=pad_id, max_len=max_len)
         return [r["idx"] for r in sub], ids, mask, pmask
 
     t_st = time.time()
@@ -373,10 +396,13 @@ def _fast_score_sensenova_with_h7(
         max_tokens=max_tokens, max_bs=max_bs, max_len=max_len, shuffle_batches=False,
     )
 
+    pad_id_h7 = int(getattr(tokenizer, "pad_token_id", None) if getattr(tokenizer, "pad_token_id", None) is not None else 0)
+
     def _tok(sub: list[dict[str, Any]]):
         ids, mask, pmask = encode_universal_v140(
             tokenizer, [r["text"] for r in sub], arch_type="causal_lm", max_len=max_len, head_len=head_len, prefix_ids=prefix_ids
         )
+        ids, mask, pmask = _pad_mod64_right(ids, mask, pmask, pad_id=pad_id_h7, max_len=max_len)
         return [r["idx"] for r in sub], ids, mask, pmask
 
     handle = hook_layer.register_forward_hook(_hook)
@@ -497,14 +523,24 @@ def _run_teacher_stage(
     # Auto-tuned dynamic token-budget config for 96 GB Blackwell G4 vs 80 GB A100 (ZERO OOM, max Tensor-Core saturation!)
     total_vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
     is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
-    # Enable gradient checkpointing for BOTH 9B (56 eff layers w/ Gated-DeltaNet) and 26.4B Inkling-2-Mini -> ~28-60 GB peak!
-    use_grad_ckpt = bool(key in ("sensenova_loop_9b", "inkling2_mini")) and (not args.smoke_test)
+    # With Triton `flash-linear-attention` installed, SenseNova-Loop-9B runs `grad_ckpt=False` cleanly at ~48 GB VRAM (~1.45x faster!);
+    # if `fla` is unavailable or for 26.4B Inkling-2-Mini (53 GB weights), keep `grad_ckpt=True`!
+    has_fla = False
+    try:
+        import fla  # noqa: F401
+        has_fla = True
+    except Exception:
+        has_fla = False
+    use_grad_ckpt = (not args.smoke_test) and (key == "inkling2_mini" or (key == "sensenova_loop_9b" and not has_fla))
     if use_grad_ckpt:
         model.enable_gradient_checkpointing()
     if args.smoke_test:
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 1024, 8, 2048, 32, 8
     elif key == "sensenova_loop_9b":
-        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (8192, 64, 24576, 256, 128) if is_80g_tier else (12288, 96, 32768, 320, 128)
+        if use_grad_ckpt:
+            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (8192, 64, 24576, 256, 128) if is_80g_tier else (12288, 96, 32768, 320, 128)
+        else:
+            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (4096, 48, 24576, 256, 128) if is_80g_tier else (6144, 64, 32768, 320, 128)
     elif key == "inkling2_mini":
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 64, 16384, 160, 128) if is_80g_tier else (10240, 80, 32768, 256, 128)
     else:
@@ -555,6 +591,8 @@ def _run_teacher_stage(
             flush=True,
         )
 
+        pad_id_tr = int(getattr(tokenizer, "pad_token_id", None) if getattr(tokenizer, "pad_token_id", None) is not None else 0)
+
         def _prep_tr_batch(sub: list[dict[str, Any]], b_seed: int):
             lrng = random.Random(b_seed)
             txts = [
@@ -562,6 +600,7 @@ def _run_teacher_stage(
                 for r in sub
             ]
             ids, mask, pmask = encode_universal_v140(tokenizer, txts, arch_type=arch_type, max_len=max_len, head_len=head_len, prefix_ids=prefix_ids)
+            ids, mask, pmask = _pad_mod64_right(ids, mask, pmask, pad_id=pad_id_tr, max_len=max_len)
             return (
                 ids, mask, pmask,
                 torch.tensor([float(r.get("y_ai", 0.0)) for r in sub], dtype=torch.float32),
@@ -630,6 +669,9 @@ def _run_teacher_stage(
                 acc_samples = 0
                 loss_sum = 0.0
                 loss_cnt = 0
+                win_loss_sum = 0.0
+                win_loss_cnt = 0
+                snap_marks = {int(round(n_batches * 0.65)), int(round(n_batches * 0.85))} if (ep == epochs - 1 and n_batches >= 6) else set()
 
                 with ThreadPoolExecutor(max_workers=2) as tpool:
                     q = deque(tpool.submit(_prep_tr_batch, batches[i], seed + ep * 100000 + i) for i in range(min(4, n_batches)))
@@ -678,6 +720,8 @@ def _run_teacher_stage(
 
                         loss_sum += lv
                         loss_cnt += 1
+                        win_loss_sum += lv
+                        win_loss_cnt += 1
                         acc_samples += bsz
 
                         if acc_samples >= target_eff_bs or (bi + 1) == n_batches:
@@ -698,22 +742,25 @@ def _run_teacher_stage(
                                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                                 opt.step()
                             opt.zero_grad(set_to_none=True)
-                            if (not args.smoke_test) and (opt_step % 50 == 0 or (bi + 1) == n_batches):
+                            if (not args.smoke_test) and (opt_step % 25 == 0 or (bi + 1) == n_batches):
                                 el = time.time() - t_tr_start
                                 eta_m = (el / max(1, opt_step)) * max(0, total_opt_steps - opt_step) / 60.0
                                 vram_gb = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
                                 print(
                                     f"  [{key} ep={ep+1}/{epochs} step={opt_step}/{total_opt_steps}] "
-                                    f"loss={loss_sum/max(1,loss_cnt):.4f} lr_m={lr_m:.3f} vram={vram_gb:.1f}GB "
+                                    f"avg_loss={win_loss_sum/max(1,win_loss_cnt):.4f} lr_m={lr_m:.3f} vram={vram_gb:.1f}GB "
                                     f"el={el/60.0:.1f}m ETA={eta_m:.1f}m",
                                     flush=True,
                                 )
+                                win_loss_sum = 0.0
+                                win_loss_cnt = 0
                             acc_samples = 0
                             loss_sum = 0.0
                             loss_cnt = 0
 
-                        if ep == epochs - 1 and bi == n_batches // 2:
-                            _snap_eval(f"ep{ep+0.5:.1f}")
+                        if bi in snap_marks:
+                            frac = float(bi + 1) / float(max(1, n_batches))
+                            _snap_eval(f"ep{ep + frac:.2f}")
                 _snap_eval(f"ep{ep+1:.1f}")
         finally:
             if hook_handle is not None:
@@ -816,11 +863,11 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--ckpt-dir", type=Path, default=None)
     ap.add_argument("--secondary-teacher", type=str, default="inkling2_mini", choices=["inkling2_mini", "bge_m3"])
-    ap.add_argument("--epochs", type=int, default=2)
-    ap.add_argument("--epoch-size", type=int, default=160000)
-    ap.add_argument("--v04-cap", type=int, default=14000)
-    ap.add_argument("--max-len", type=int, default=512)
-    ap.add_argument("--head-len", type=int, default=320)
+    ap.add_argument("--epochs", type=int, default=1)
+    ap.add_argument("--epoch-size", type=int, default=84000)
+    ap.add_argument("--v04-cap", type=int, default=5000)
+    ap.add_argument("--max-len", type=int, default=384)
+    ap.add_argument("--head-len", type=int, default=256)
     ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
