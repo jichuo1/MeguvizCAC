@@ -539,27 +539,28 @@ class MesosphereLoopCoreV180(MesosphereLoopCoreV170):
 
     @torch.no_grad()
     def project_r_echo_and_drv_caps(self, r_echo_cap: float = 0.50, drv_fro_cap: float = DRV_RADIUS_CAP_V180) -> dict[str, float]:
-        """Explicit M9 Tight J-Cert Projection enforcing `r_echo <= r_echo_cap` & `||dr_v.W||_F <= drv_fro_cap`."""
+        """Explicit M9 Tight J-Cert Projection enforcing `r_echo <= r_echo_cap` on ALL core blocks & `||dr_v.W||_F <= drv_fro_cap`."""
         r_echo_val = 0.0
         if self.use_ar_uloop:
-            blk = self.blocks[0]
-            lam_v, kap_v = blk.effective_ar_params()
-            lam_f, kap_f = float(lam_v.item()), float(kap_v.item())
-            r_echo = (1.0 - lam_f) + 0.5 * kap_f
-            if r_echo > r_echo_cap:
-                # First increase lambda_v if needed so (1 - lam_v) <= r_echo_cap - 0.02, then clamp kappa_v
-                min_lam = min(0.74, max(lam_f, 1.0 - max(0.05, r_echo_cap - 0.04)))
-                if min_lam > lam_f:
-                    sig_t = min(0.999, max(1e-4, (min_lam - 0.30) / 0.45))
-                    blk.ar_lam_raw.fill_(math.log(sig_t / (1.0 - sig_t)))
-                    lam_f = min_lam
-                max_kap = max(1e-4, 2.0 * (r_echo_cap - (1.0 - lam_f)))
-                if kap_f > max_kap:
-                    sig_k = min(0.999, max(1e-4, max_kap / 0.25))
-                    blk.ar_kap_raw.fill_(math.log(sig_k / (1.0 - sig_k)))
-                    kap_f = max_kap
-            lam_v2, kap_v2 = blk.effective_ar_params()
-            r_echo_val = float((1.0 - lam_v2.item()) + 0.5 * kap_v2.item())
+            for blk in self.blocks:
+                if not getattr(blk, "use_ar_uloop", False):
+                    continue
+                lam_v, kap_v = blk.effective_ar_params()
+                lam_f, kap_f = float(lam_v.item()), float(kap_v.item())
+                r_echo = (1.0 - lam_f) + 0.5 * kap_f
+                if r_echo > r_echo_cap:
+                    min_lam = min(0.74, max(lam_f, 1.0 - max(0.05, r_echo_cap - 0.04)))
+                    if min_lam > lam_f:
+                        sig_t = min(0.999, max(1e-4, (min_lam - 0.30) / 0.45))
+                        blk.ar_lam_raw.fill_(math.log(sig_t / (1.0 - sig_t)))
+                        lam_f = min_lam
+                    max_kap = max(1e-4, 2.0 * (r_echo_cap - (1.0 - lam_f)))
+                    if kap_f > max_kap:
+                        sig_k = min(0.999, max(1e-4, max_kap / 0.25))
+                        blk.ar_kap_raw.fill_(math.log(sig_k / (1.0 - sig_k)))
+                        kap_f = max_kap
+                lam_v2, kap_v2 = blk.effective_ar_params()
+                r_echo_val = max(r_echo_val, float((1.0 - lam_v2.item()) + 0.5 * kap_v2.item()))
         drv_fro = 0.0
         if self.delta_rule_dim > 0:
             w_fro = float(self.dr_v.weight.float().norm().item())

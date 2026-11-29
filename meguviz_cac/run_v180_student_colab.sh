@@ -105,8 +105,8 @@ done
 
 LOCAL_ST_POOL="/content/v180_superteacher_distill_pool.jsonl.gz"
 LOCAL_CAL_40K="/content/v180_cal_vidguard_40k.jsonl.gz"
-[ ! -f "$LOCAL_ST_POOL" ] && [ -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" ] && cp -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" "$LOCAL_ST_POOL"
-[ ! -f "$LOCAL_CAL_40K" ] && [ -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" ] && cp -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" "$LOCAL_CAL_40K"
+if [ -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" ]; then cp -u "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" "$LOCAL_ST_POOL"; fi
+if [ -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" ]; then cp -u "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" "$LOCAL_CAL_40K"; fi
 
 TOK_PATH="$V07_DRIVE_DIR/v0.7.0-r2-omniveritas-b4_bili_picky_bpe_12k.json"
 [ ! -f "$TOK_PATH" ] && TOK_PATH="$V11_DRIVE_DIR/bili_picky_bpe_12k.json"
@@ -178,7 +178,7 @@ run_track() {
   local out_d="$3"
   shift 3
   echo "[$(date +%H:%M:%S)] === Launching $ver (arch=$arch) ===" | tee -a "$LOG_DRIVER"
-  python3 -u -m meguviz_cac.train_v180_mesosphere_prime \
+  TORCHINDUCTOR_CACHE_DIR="/tmp/inductor_${ver}" python3 -u -m meguviz_cac.train_v180_mesosphere_prime \
     "${COMMON_ARGS[@]}" \
     --version "$ver" \
     --arch "$arch" \

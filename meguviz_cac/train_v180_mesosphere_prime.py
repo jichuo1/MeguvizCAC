@@ -1079,7 +1079,7 @@ def main() -> None:
             if model.b2b_hopfield is not None and float(args.hop_margin_weight) > 0.0:
                 hw = od["hop_witness"].float()
                 e_h, d_gap = hw[:, 0], hw[:, 2]
-                l_hm = torch.where(y_bin >= 0.5, F.relu(1.2 - d_gap), F.relu(1.2 + d_gap) + 0.02 * F.relu(e_h - 1.5))
+                l_hm = torch.where(y_bin >= 0.5, F.relu(1.2 - d_gap), F.relu(1.2 + d_gap) + 0.04 * F.relu(e_h + 0.25))
                 loss = loss + float(args.hop_margin_weight) * (l_hm * ai_v.float()).sum() / ai_v.float().sum().clamp_min(1.0)
 
             # 6-Stratum `M7 Y=0` Conditional Distribution Invariance (`ZH_s/m/l, JA_kana, EN_latin, Mixed`!)

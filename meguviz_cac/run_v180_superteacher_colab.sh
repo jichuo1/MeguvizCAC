@@ -16,7 +16,7 @@ LOG_FILE="${LOG_FILE:-$WORK_ROOT/log_v180_superteacher.txt}"
 SECONDARY_TEACHER="${SECONDARY_TEACHER:-inkling2_mini}"
 EPOCHS="${EPOCHS:-2}"
 EPOCH_SIZE="${EPOCH_SIZE:-160000}"
-V04_CAP="${V04_CAP:-14000}"
+V04_CAP="${V04_CAP:-10000}"
 MAX_LEN="${MAX_LEN:-512}"
 HEAD_LEN="${HEAD_LEN:-320}"
 
@@ -42,8 +42,8 @@ fi
 
 MASTER_POOL="/content/v180_master_train_pool.jsonl.gz"
 CAL_VG="/content/v180_cal_vidguard_40k.jsonl.gz"
-[ ! -f "$MASTER_POOL" ] && cp -f "$V180_DATA_DIR/v180_master_train_pool.jsonl.gz" "$MASTER_POOL"
-[ ! -f "$CAL_VG" ] && cp -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" "$CAL_VG"
+if [ -f "$V180_DATA_DIR/v180_master_train_pool.jsonl.gz" ]; then cp -u "$V180_DATA_DIR/v180_master_train_pool.jsonl.gz" "$MASTER_POOL"; fi
+if [ -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" ]; then cp -u "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" "$CAL_VG"; fi
 
 echo "[$(date +%H:%M:%S)] === Launching v1.8.0 Dual-Loop Super-Teacher (SenseNova-Loop-9B v2 + $SECONDARY_TEACHER) ===" | tee -a "$LOG_FILE"
 python3 -u -m meguviz_cac.train_v180_superteacher \
