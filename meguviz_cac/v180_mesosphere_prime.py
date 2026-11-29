@@ -1745,7 +1745,7 @@ def export_v180_bootable_and_onnx(
         skel_raw_total += _strip_onnx_initializers_to_skeleton(p, sp)
         skel_paths.append(sp)
 
-    tok_out = out_dir / tokenizer_path.name
+    tok_out = out_dir / "bili_picky_bpe_12k.json"
     if tok_out.resolve() != tokenizer_path.resolve():
         tok_out.write_bytes(tokenizer_path.read_bytes())
 
@@ -1819,7 +1819,12 @@ class MeguvizV180CascadeEngine:
     def __init__(self, release_dir: str | Path, threads: int = 4, r0_threads: int = 2) -> None:
         self.release_dir = Path(release_dir)
         self.manifest = json.loads((self.release_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.tokenizer = BiliPickyBPETokenizer(self.release_dir / "bili_picky_bpe_12k.json")
+        tok_p = self.release_dir / "bili_picky_bpe_12k.json"
+        if not tok_p.is_file():
+            cands = sorted(self.release_dir.glob("*bili_picky_bpe_12k.json"))
+            if cands:
+                tok_p = cands[0]
+        self.tokenizer = BiliPickyBPETokenizer(tok_p)
         self.arch_cfg = dict(self.manifest.get("arch_cfg", ARCH_PRESETS_V180["prime"]))
         self.max_len = int(self.manifest.get("max_len", MAX_LEN_V140))
         self.head_len = int(self.manifest.get("head_len", HEAD_LEN_V140))
