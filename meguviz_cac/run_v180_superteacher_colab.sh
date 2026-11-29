@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# MeguvizCAC v1.8.0 Asymmetric 2-Paradigm Super-Teacher Runner on Colab G4 (RTX PRO 6000 Blackwell 96 GB)
+# MeguvizCAC v1.8.0 Dual-Loop Super-Teacher Runner on Colab G4 (RTX PRO 6000 Blackwell 96 GB)
 #
-#   Trains `SenseNova-Loop-9B v2` (LoRA r=48, L=512, H7 Layer-27 live consistency) + `BGE-M3 v2` (L=512),
-#   calibrates on `cal_fit_v180`, verifies on `cal_cert_v180`, and streams `500K` `v180_superteacher_distill_pool.jsonl.gz`.
+#   Stage 1: `SenseNova-Loop-9B v2` (9B Dense 2-Pass Looped Hybrid mHC, LoRA r=48, L=512, live H7 Layer-27)
+#   Stage 2: `Inkling-2-Mini v2`    (26.4B / 5.4B active 3-Pass Looped 128-Expert MoE, LoRA r=32, L=512)
+#   Stage 3: Dual-Loop calibration on `cal_fit_v180`, audit on `cal_cert_v180`, export `442K` distill pool!
 set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-/content/MeguvizCAC}"
@@ -12,22 +13,31 @@ V180_ST_DRIVE="${V180_ST_DRIVE:-$DRIVE_ROOT/v180_superteacher}"
 WORK_ROOT="${WORK_ROOT:-/content/out_v180_superteacher}"
 LOG_FILE="${LOG_FILE:-$WORK_ROOT/log_v180_superteacher.txt}"
 
+SECONDARY_TEACHER="${SECONDARY_TEACHER:-inkling2_mini}"
 EPOCHS="${EPOCHS:-2}"
 EPOCH_SIZE="${EPOCH_SIZE:-160000}"
 V04_CAP="${V04_CAP:-14000}"
 MAX_LEN="${MAX_LEN:-512}"
 HEAD_LEN="${HEAD_LEN:-320}"
 
-mkdir -p "$WORK_ROOT" "$V180_ST_DRIVE"
+mkdir -p "$WORK_ROOT" "$V180_ST_DRIVE/checkpoints"
 cd "$REPO_DIR"
 export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=true
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
-if ! python3 -c "import transformers, accelerate, sentencepiece, scipy, sklearn" >/dev/null 2>&1; then
-  echo "[$(date +%H:%M:%S)] Installing missing Super-Teacher deps..." | tee -a "$LOG_FILE"
-  pip install -q transformers accelerate sentencepiece protobuf scipy scikit-learn
+# Ensure transformers >= 5.24 (native Inkling2LoopTextModel + NVFP4/MXFP8 dequant) & fast download deps!
+if ! python3 -c "import transformers, accelerate, sentencepiece, scipy, sklearn, hf_transfer; from transformers.models.inkling2_loop import modeling_inkling2_loop" >/dev/null 2>&1; then
+  echo "[$(date +%H:%M:%S)] Upgrading transformers (>=5.24 for Inkling-2-Mini) & deps..." | tee -a "$LOG_FILE"
+  pip install -q -U "transformers>=5.24.0" accelerate sentencepiece protobuf scipy scikit-learn hf_transfer
+fi
+if python3 -c "import hf_transfer" >/dev/null 2>&1; then
+  export HF_HUB_ENABLE_HF_TRANSFER=1
+fi
+# Optional fast CUDA causal-conv1d kernel (speeds up BOTH SenseNova-Loop-9B & Inkling-2-Mini ~1.5x; non-fatal!)
+if ! python3 -c "import causal_conv1d" >/dev/null 2>&1; then
+  pip install -q causal-conv1d --no-build-isolation 2>/dev/null || true
 fi
 
 MASTER_POOL="/content/v180_master_train_pool.jsonl.gz"
@@ -35,21 +45,23 @@ CAL_VG="/content/v180_cal_vidguard_40k.jsonl.gz"
 [ ! -f "$MASTER_POOL" ] && cp -f "$V180_DATA_DIR/v180_master_train_pool.jsonl.gz" "$MASTER_POOL"
 [ ! -f "$CAL_VG" ] && cp -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" "$CAL_VG"
 
-echo "[$(date +%H:%M:%S)] === Launching v1.8.0 Super-Teacher (SenseNova-Loop-9B v2 + BGE-M3 v2) ===" | tee -a "$LOG_FILE"
+echo "[$(date +%H:%M:%S)] === Launching v1.8.0 Dual-Loop Super-Teacher (SenseNova-Loop-9B v2 + $SECONDARY_TEACHER) ===" | tee -a "$LOG_FILE"
 python3 -u -m meguviz_cac.train_v180_superteacher \
   --master-train-pool "$MASTER_POOL" \
   --cal-vidguard "$CAL_VG" \
   --out-dir "$WORK_ROOT" \
   --ckpt-dir "$V180_ST_DRIVE/checkpoints" \
+  --secondary-teacher "$SECONDARY_TEACHER" \
   --epochs "$EPOCHS" \
   --epoch-size "$EPOCH_SIZE" \
   --v04-cap "$V04_CAP" \
   --max-len "$MAX_LEN" \
-  --head-len "$HEAD_LEN" 2>&1 | tee -a "$LOG_FILE"
+  --head-len "$HEAD_LEN" \
+  --resume 2>&1 | tee -a "$LOG_FILE"
 
 cp -f "$WORK_ROOT/v180_superteacher_distill_pool.jsonl.gz" "$V180_ST_DRIVE/"
 cp -f "$WORK_ROOT/metrics-v1.8.0-superteacher.json" "$V180_ST_DRIVE/"
 cp -f "$LOG_FILE" "$V180_ST_DRIVE/"
 (cd "$V180_ST_DRIVE" && sha256sum v180_superteacher_distill_pool.jsonl.gz metrics-v1.8.0-superteacher.json > SHA256SUMS.txt && cat SHA256SUMS.txt)
 touch "$V180_ST_DRIVE/.synced_ok" && sync
-echo "[$(date +%H:%M:%S)] === [ALL DONE] v1.8.0 Super-Teacher Synced to $V180_ST_DRIVE ===" | tee -a "$LOG_FILE"
+echo "[$(date +%H:%M:%S)] === [ALL DONE] v1.8.0 Dual-Loop Super-Teacher Synced to $V180_ST_DRIVE ===" | tee -a "$LOG_FILE"

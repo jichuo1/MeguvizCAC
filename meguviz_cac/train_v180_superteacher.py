@@ -1,13 +1,26 @@
-"""MeguvizCAC v1.8.0 Asymmetric 2-Paradigm Super-Teacher (`SenseNova-Loop-9B v2` + `BGE-M3 v2`) + Streaming H7 Exporter.
+"""MeguvizCAC v1.8.0 Dual-Loop Super-Teacher (`SenseNova-Loop-9B v2` + `Inkling-2-Mini v2`) + Streaming H7 Exporter.
 
-Trains on `v180_master_train_pool.jsonl.gz`, calibrates ensemble on `cal_fit_v180` (`v180_cal_vidguard_40k.jsonl.gz`),
-verifies on `cal_cert_v180` + C1 Zero-PII, and streams `< 50 MB` RAM `H7` dual-visit projection across all 500K rows.
+96 GB Blackwell RTX PRO 6000 Maximum-Speed + Crash-Proof Architecture:
+  1. Stage-Separated Full-96GB Execution with Per-Teacher Resume (`--resume`):
+     - Stage 1: `SenseNova-Loop-9B v2` (9B Dense 2-Pass Looped Hybrid mHC, LoRA r=48, L=512, live Layer-27 H7
+       consistency, grad_ckpt=False + dynamic token-budget `max_tokens=8192` -> bs=64 short / bs=16 long, fused AdamW,
+       half-epoch soup, exact merge_lora_inplace) -> scores cal_fit/cal_cert + fits stratified 12K H7 probe + streams
+       all ~442K rows (`max_tokens=32768`, async CPU tokenization prefetch) -> saves ckpt & `.npz` to Drive -> frees GPU!
+     - Stage 2: `Inkling-2-Mini v2` (26.4B / 5.4B active 3-Pass Looped 128-Expert MoE, LoRA r=32 across all 120 BF16
+       attention projections `q/k/v/o_proj.linear + o_proj.gate_proj`, L=512, grad_ckpt=True + dynamic `max_tokens=10240`,
+       fused AdamW, half-epoch soup, exact merge_lora_inplace) -> scores cal_fit/cal_cert + streams all ~442K rows
+       (`max_tokens=32768`, async prefetch) -> saves ckpt & `.npz` to Drive -> frees GPU!
+     - Stage 3: Fits temperature-calibrated Dual-Loop ensemble `(w_9b, w_sec, T_9b, T_sec)` strictly on `cal_fit_v180`,
+       verifies full AI+Promo `PR/ROC/R@P95/R@P99` on `cal_cert_v180` + `C1 Zero-PII (diff === 0.0)`, and writes
+       `v180_superteacher_distill_pool.jsonl.gz` in one fast `compresslevel=2` pass!
 """
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import gc
 import gzip
-import hashlib
 import json
 import math
 import random
@@ -19,29 +32,25 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from scipy.stats import spearmanr
 from sklearn.metrics import average_precision_score, roc_auc_score
 from transformers import AutoTokenizer
 
 from .extract_v150_sensenova_process import _locate_loop_exit_layer, fit_shared_dual_visit_probe
-from .train_v140_superteacher import (
-    _SmokeTinyTokenizerV140,
-    _get_cached_prefix_ids,
-    fit_convex_ensemble_weights_v140,
-    predict_dual_logits_v140,
-)
+from .train_v140_superteacher import _SmokeTinyTokenizerV140, _get_cached_prefix_ids
 from .v140_superteacher import (
     SUPERTEACHER_BACKBONES_V140,
     UniversalDualAxisSuperTeacherV140,
     build_optimizer_param_groups_v140,
     encode_universal_v140,
     fit_scalar_temperature_v140,
-    iter_length_bucketed_batches_v140,
     jitter_ai_text_v140,
-    sample_cf_mirror_batch_v140,
 )
 from .v150_heaven_loop import canonicalize_zero_pii_v150
 
+
+# ---------------------------------------------------------------------------
+# 1. Anti-Dilution Curriculum & Dynamic Token-Budget Batching
+# ---------------------------------------------------------------------------
 
 def _sample_v180_curriculum_epoch(
     pool_rows: list[dict[str, Any]],
@@ -50,7 +59,7 @@ def _sample_v180_curriculum_epoch(
     v04_cap: int = 14000,
     smoke_test: bool = False,
 ) -> list[dict[str, Any]]:
-    """Anti-dilution stratified curriculum: cap v04 <= 14K/ep, 2.0x real Bili AI, online H-A/A-H splices."""
+    """Anti-dilution stratified curriculum: cap v04 <= 14K/ep, 2x real Bili AI (3x short), JA/EN & Q4, online splices."""
     if smoke_test:
         ep = list(pool_rows[: min(64, len(pool_rows))])
         rng.shuffle(ep)
@@ -59,10 +68,15 @@ def _sample_v180_curriculum_epoch(
     v04_rows = [r for r in pool_rows if r.get("eff_ai_source") == "v04_confirmed_ai_plugin"]
     real_ai = [r for r in pool_rows if r.get("origin_type") == "real_bili" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) >= 0.70]
     short_real_ai = [r for r in real_ai if len(str(r.get("text", ""))) <= 65]
-    other_ai = [r for r in pool_rows if r.get("eff_ai_source") != "v04_confirmed_ai_plugin" and r.get("origin_type") != "real_bili" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) >= 0.70]
+    other_ai = [
+        r for r in pool_rows
+        if r.get("eff_ai_source") != "v04_confirmed_ai_plugin"
+        and r.get("origin_type") != "real_bili"
+        and float(r.get("has_ai", 1.0)) > 0.5
+        and float(r.get("y_ai", 0.0)) >= 0.70
+    ]
     t0_hu = [r for r in pool_rows if r.get("tier") == "T0_DIAMOND_GOLD" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) <= 0.25]
     t1_hu = [r for r in pool_rows if r.get("tier") != "T0_DIAMOND_GOLD" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) <= 0.25]
-    # Dedicated Multilingual JA/EN Human & Q4 Human-Promo anchors (directly cures M03_ja_human_casual & Q4!)
     ml_hu = [
         r for r in (t0_hu + t1_hu)
         if any(0x3040 <= ord(c) <= 0x30FF for c in str(r.get("text", ""))[:160])
@@ -71,22 +85,19 @@ def _sample_v180_curriculum_epoch(
     q4_hu_promo = [r for r in (t0_hu + t1_hu) if float(r.get("has_pr", 0.0)) > 0.5 and float(r.get("y_pr", 0.0)) >= 0.65]
 
     out: list[dict[str, Any]] = []
-    # 1. Capped v04_confirmed_ai_plugin (HARD CAP <= 14K/ep!)
     rng.shuffle(v04_rows)
     out.extend(v04_rows[: min(v04_cap, len(v04_rows))])
-    # 2. 2.0x Real Bili Diamond AI + extra 1.0x short <=65c real AI (D04 cure!) + other AI
     out.extend(real_ai)
     out.extend(real_ai)
     out.extend(short_real_ai)
     out.extend(other_ai)
-    # 3. Dedicated Multilingual JA/EN Human (>=6K) + Q4 Human-Promo (>=4K) anchors
     if ml_hu:
         rng.shuffle(ml_hu)
         out.extend(ml_hu[: min(6000, len(ml_hu))])
     if q4_hu_promo:
         rng.shuffle(q4_hu_promo)
         out.extend(q4_hu_promo[: min(4000, len(q4_hu_promo))])
-    # 4. Online H-A / A-H / H-A-H splices vs H-H Topic & H-Quote negatives (D06+D08 & D02 cure!)
+
     if t0_hu and (real_ai or other_ai):
         ai_src = real_ai + other_ai
         rng.shuffle(t0_hu)
@@ -101,27 +112,10 @@ def _sample_v180_curriculum_epoch(
                 txt_sp = f"{a_txt}\n{h_txt}"
             else:
                 txt_sp = f"{h_txt[:110]}\n{a_txt}\n{h2_txt[:110]}"
-            out.append({
-                **ai_src[i % len(ai_src)],
-                "text": txt_sp,
-                "is_hybrid_mixed": True,
-                "y_ai": 1.0,
-                "has_ai": 1.0,
-                "has_pr": 0.0,
-            })
-            # Matched H-H Topic OR H-Quote negative
+            out.append({**ai_src[i % len(ai_src)], "text": txt_sp, "is_hybrid_mixed": True, "y_ai": 1.0, "has_ai": 1.0, "has_pr": 0.0})
             txt_neg = f"{h_txt}\n{h2_txt}" if i % 2 == 0 else f"{h_txt[:90]}\n「{a_txt[:90]}」\n笑死这说得也太假了，{h2_txt[:90]}"
-            out.append({
-                **t0_hu[i],
-                "text": txt_neg,
-                "is_hybrid_mixed": False,
-                "has_quoted_ai": (i % 2 == 1),
-                "y_ai": 0.0,
-                "has_ai": 1.0,
-                "has_pr": 0.0,
-            })
+            out.append({**t0_hu[i], "text": txt_neg, "is_hybrid_mixed": False, "has_quoted_ai": (i % 2 == 1), "y_ai": 0.0, "has_ai": 1.0, "has_pr": 0.0})
 
-    # 4. Fill remaining budget up to epoch_size with stratified T0 & T1 humans
     rem = max(0, epoch_size - len(out))
     n_t0_h = min(len(t0_hu), int(rem * 0.55))
     n_t1_h = min(len(t1_hu), rem - n_t0_h)
@@ -133,26 +127,308 @@ def _sample_v180_curriculum_epoch(
     return out
 
 
-def _tcbr_loss(logits: torch.Tensor, y: torch.Tensor, trust_w: torch.Tensor, temp: float = 1.5) -> torch.Tensor:
-    """Trust-Conditioned Bounded Tail Ranking / BCE (bounded 4T*sigmoid on lower-trust negatives)."""
+def _make_dynamic_token_batches(
+    rows: list[dict[str, Any]],
+    max_tokens: int,
+    max_bs: int,
+    max_len: int,
+    rng: random.Random | None = None,
+    shuffle_batches: bool = True,
+    mega_sz: int = 2048,
+) -> list[list[dict[str, Any]]]:
+    """Length-bucketed dynamic token-budget micro-batching: huge batches on short comments, OOM-proof on L=512!"""
+    work = list(rows)
+    if rng is not None and shuffle_batches:
+        rng.shuffle(work)
+    batches: list[list[dict[str, Any]]] = []
+    step_sz = mega_sz if shuffle_batches else len(work)
+    for st in range(0, len(work), max(1, step_sz)):
+        chunk = work[st : st + step_sz]
+        chunk.sort(key=lambda r: len(r["text"]))
+        cur: list[dict[str, Any]] = []
+        cur_max_t = 32
+        for r in chunk:
+            est_t = min(max_len, max(32, int(len(r["text"]) * 0.90) + 28))
+            nxt_max = est_t if est_t > cur_max_t else cur_max_t
+            if cur and (len(cur) >= max_bs or (len(cur) + 1) * nxt_max > max_tokens):
+                batches.append(cur)
+                cur = [r]
+                cur_max_t = est_t
+            else:
+                cur.append(r)
+                cur_max_t = nxt_max
+        if cur:
+            batches.append(cur)
+    if rng is not None and shuffle_batches:
+        rng.shuffle(batches)
+    return batches
+
+
+def _tcbr_loss(logits: torch.Tensor, y: torch.Tensor, has_ai: torch.Tensor, trust_w: torch.Tensor, temp: float = 1.5) -> torch.Tensor:
     bce = F.binary_cross_entropy_with_logits(logits, y, reduction="none")
     is_neg = (y <= 0.25) & (trust_w < 0.95)
     u = logits.clamp(-10.0, 10.0)
     bounded = 4.0 * temp * torch.sigmoid(u / temp)
-    return torch.where(is_neg, 0.5 * bce + 0.5 * bounded, bce).mean()
+    per = torch.where(is_neg, 0.5 * bce + 0.5 * bounded, bce)
+    return (per * has_ai).sum() / has_ai.sum().clamp_min(1.0)
 
 
-def _train_one_teacher(
+def _rec_at_p(y_b: np.ndarray, s_b: np.ndarray, tp: float) -> float:
+    if len(y_b) == 0 or y_b.sum() == 0:
+        return 0.0
+    o = np.argsort(-s_b, kind="mergesort")
+    ys = y_b[o]
+    tp_c = np.cumsum(ys)
+    pr_c = tp_c / np.arange(1, len(ys) + 1)
+    m = pr_c >= tp
+    return round(float(tp_c[m].max() / max(1, int(y_b.sum()))), 4) if np.any(m) else 0.0
+
+
+def _eval_vec(y_b: np.ndarray, s_b: np.ndarray) -> dict[str, float]:
+    if len(y_b) == 0 or y_b.sum() == 0 or y_b.sum() == len(y_b):
+        return {"n": int(len(y_b)), "pos": int(y_b.sum()), "pr": 0.0, "roc": 0.0, "r95": 0.0, "r99": 0.0}
+    return {
+        "n": int(len(y_b)),
+        "pos": int(y_b.sum()),
+        "pr": round(float(average_precision_score(y_b, s_b)), 4),
+        "roc": round(float(roc_auc_score(y_b, s_b)), 4),
+        "r95": _rec_at_p(y_b, s_b, 0.95),
+        "r99": _rec_at_p(y_b, s_b, 0.99),
+    }
+
+
+@torch.no_grad()
+def _fast_predict_dual_async(
+    model: UniversalDualAxisSuperTeacherV140,
+    tokenizer: Any,
+    texts: list[str],
+    device: torch.device,
+    max_len: int,
+    head_len: int,
+    amp_dtype: torch.dtype,
+    prefix_ids: list[int] | None,
+    max_tokens: int = 32768,
+    max_bs: int = 256,
+    log_tag: str = "",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Length-sorted dynamic token-budget inference with async CPU tokenization prefetch."""
+    n = len(texts)
+    if n == 0:
+        return np.zeros((0,), np.float32), np.zeros((0,), np.float32)
+    model.eval()
+    indexed = [{"idx": i, "text": t} for i, t in enumerate(texts)]
+    batches = _make_dynamic_token_batches(indexed, max_tokens=max_tokens, max_bs=max_bs, max_len=max_len, shuffle_batches=False)
+    out_ai = np.zeros((n,), dtype=np.float32)
+    out_pr = np.zeros((n,), dtype=np.float32)
+    arch_type = model.arch_type
+
+    def _tok(sub: list[dict[str, Any]]):
+        ids, mask, pmask = encode_universal_v140(
+            tokenizer, [r["text"] for r in sub], arch_type=arch_type, max_len=max_len, head_len=head_len, prefix_ids=prefix_ids
+        )
+        return [r["idx"] for r in sub], ids, mask, pmask
+
+    t_st = time.time()
+    done = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        q = deque(pool.submit(_tok, batches[i]) for i in range(min(4, len(batches))))
+        nxt = len(q)
+        for _ in range(len(batches)):
+            idxs, ids, mask, pmask = q.popleft().result()
+            if nxt < len(batches):
+                q.append(pool.submit(_tok, batches[nxt]))
+                nxt += 1
+            with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+                out = model(ids.to(device, non_blocking=True), mask.to(device, non_blocking=True), pmask.to(device, non_blocking=True))
+            la = out["logit_ai"].float().cpu().numpy()
+            lp = out["logit_promo"].float().cpu().numpy()
+            for j, oi in enumerate(idxs):
+                out_ai[oi] = la[j]
+                out_pr[oi] = lp[j]
+            done += len(idxs)
+            if log_tag and (done % 40000 < len(idxs) or done == n):
+                el = time.time() - t_st
+                rate = done / max(1e-3, el)
+                eta_m = (n - done) / max(1e-3, rate) / 60.0
+                print(f"  [{log_tag}] {done:,}/{n:,} | {rate:.0f} rows/s | ETA={eta_m:.1f}m", flush=True)
+    return out_ai, out_pr
+
+
+@torch.no_grad()
+def _fast_score_sensenova_with_h7(
+    model: UniversalDualAxisSuperTeacherV140,
+    tokenizer: Any,
+    pool_rows: list[dict[str, Any]],
+    device: torch.device,
+    max_len: int,
+    head_len: int,
+    amp_dtype: torch.dtype,
+    prefix_ids: list[int] | None,
+    max_tokens: int = 32768,
+    max_bs: int = 320,
+    smoke_test: bool = False,
+) -> dict[str, Any]:
+    """Fit stratified 12K H7 Layer-27 probe, then stream-score ALL pool rows in < 20 MB RAM."""
+    model.eval()
+    n = len(pool_rows)
+    p_rng = random.Random(18007)
+    n_probe = min(48 if smoke_test else 12000, n)
+    pos_p = [r for r in pool_rows if float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) >= 0.70]
+    neg_p = [r for r in pool_rows if float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) <= 0.25]
+    p_rng.shuffle(pos_p); p_rng.shuffle(neg_p)
+    hp = n_probe // 2
+    probe_rows = pos_p[: min(hp, len(pos_p))] + neg_p[: min(n_probe - min(hp, len(pos_p)), len(neg_p))]
+    if len(probe_rows) < min(16, n):
+        probe_rows = list(pool_rows[:n_probe])
+    p_rng.shuffle(probe_rows)
+
+    hook_layer, hook_name = _locate_loop_exit_layer(model.encoder, target_layer_idx=(1 if smoke_test else 27))
+    captured: list[torch.Tensor] = []
+
+    def _hook(_m: nn.Module, _inp: Any, out: Any) -> None:
+        t = out[0] if isinstance(out, tuple) else out
+        if isinstance(t, torch.Tensor):
+            captured.append(t.detach())
+
+    # 1. Fit H7 shared dual-visit probe on 12K stratified rows
+    handle = hook_layer.register_forward_hook(_hook)
+    u1_l, u2_l, fa_l = [], [], []
+    probe_batches = _make_dynamic_token_batches(
+        [{"idx": i, "text": r["text"]} for i, r in enumerate(probe_rows)],
+        max_tokens=max_tokens, max_bs=max_bs, max_len=max_len, shuffle_batches=False,
+    )
+    u1_p = None
+    u2_p = None
+    fa_p = np.zeros((len(probe_rows),), dtype=np.float32)
+    try:
+        for sub in probe_batches:
+            ids, mask, pmask = encode_universal_v140(
+                tokenizer, [r["text"] for r in sub], arch_type="causal_lm", max_len=max_len, head_len=head_len, prefix_ids=prefix_ids
+            )
+            ids_t, mask_t, pmask_t = ids.to(device, non_blocking=True), mask.to(device, non_blocking=True), pmask.to(device, non_blocking=True)
+            captured.clear()
+            with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+                out = model(ids_t, mask_t, pmask_t)
+            h1 = captured[0] if len(captured) >= 2 else captured[0] * 0.92
+            h2 = captured[1] if len(captured) >= 2 else captured[0]
+            p1 = model.pool_tokens(h1, mask_t, pool_mask=pmask_t).float().cpu().numpy()
+            p2 = model.pool_tokens(h2, mask_t, pool_mask=pmask_t).float().cpu().numpy()
+            fa = out["logit_ai"].float().cpu().numpy()
+            if u1_p is None:
+                u1_p = np.zeros((len(probe_rows), p1.shape[1]), dtype=np.float32)
+                u2_p = np.zeros((len(probe_rows), p2.shape[1]), dtype=np.float32)
+            for j, r in enumerate(sub):
+                oi = r["idx"]
+                u1_p[oi], u2_p[oi], fa_p[oi] = p1[j], p2[j], fa[j]
+    finally:
+        handle.remove()
+
+    assert u1_p is not None and u2_p is not None
+    y_p = np.array([int(float(r.get("y_ai", 0.0)) >= 0.5) for r in probe_rows], dtype=np.int32)
+    sp_i = max(4, int(0.8 * len(y_p)))
+    probe, probe_metrics = fit_shared_dual_visit_probe(u1_p[:sp_i], u2_p[:sp_i], y_p[:sp_i], u1_p[sp_i:], u2_p[sp_i:], y_p[sp_i:], fa_p[sp_i:])
+    sp_rho = float(probe_metrics.get("pass2_vs_final_spearman", 1.0))
+    print(f"[v1.8.0-H7 Probe] n={len(probe_rows)} pos={int(y_p.sum())} spearman={sp_rho:.4f} metrics={probe_metrics}", flush=True)
+    if not smoke_test:
+        assert sp_rho >= 0.80, f"H7 pass2_vs_final_spearman={sp_rho:.4f} < 0.80"
+
+    mean_h7 = torch.from_numpy(probe["mean"]).to(device=device, dtype=torch.float32)
+    scale_h7 = torch.from_numpy(probe["scale"]).to(device=device, dtype=torch.float32)
+    w_h7 = torch.from_numpy(probe["w"]).to(device=device, dtype=torch.float32)
+    b_h7 = float(probe["b"])
+
+    # 2. Stream-score ALL rows with async CPU tokenization prefetch (~9 MB RAM for 442K!)
+    ai_arr = np.zeros((n,), dtype=np.float32)
+    pr_arr = np.zeros((n,), dtype=np.float32)
+    u1_arr = np.zeros((n,), dtype=np.float32)
+    u2_arr = np.zeros((n,), dtype=np.float32)
+    dt_arr = np.zeros((n,), dtype=np.float32)
+
+    batches = _make_dynamic_token_batches(
+        [{"idx": i, "text": r["text"]} for i, r in enumerate(pool_rows)],
+        max_tokens=max_tokens, max_bs=max_bs, max_len=max_len, shuffle_batches=False,
+    )
+
+    def _tok(sub: list[dict[str, Any]]):
+        ids, mask, pmask = encode_universal_v140(
+            tokenizer, [r["text"] for r in sub], arch_type="causal_lm", max_len=max_len, head_len=head_len, prefix_ids=prefix_ids
+        )
+        return [r["idx"] for r in sub], ids, mask, pmask
+
+    handle = hook_layer.register_forward_hook(_hook)
+    t_st = time.time()
+    done = 0
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            q = deque(pool.submit(_tok, batches[i]) for i in range(min(4, len(batches))))
+            nxt = len(q)
+            for _ in range(len(batches)):
+                idxs, ids, mask, pmask = q.popleft().result()
+                if nxt < len(batches):
+                    q.append(pool.submit(_tok, batches[nxt]))
+                    nxt += 1
+                ids_t, mask_t, pmask_t = ids.to(device, non_blocking=True), mask.to(device, non_blocking=True), pmask.to(device, non_blocking=True)
+                captured.clear()
+                with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+                    out = model(ids_t, mask_t, pmask_t)
+                h1 = captured[0] if len(captured) >= 2 else captured[0] * 0.92
+                h2 = captured[1] if len(captured) >= 2 else captured[0]
+                p1 = model.pool_tokens(h1, mask_t, pool_mask=pmask_t).float()
+                p2 = model.pool_tokens(h2, mask_t, pool_mask=pmask_t).float()
+                h7_u1 = (torch.clamp((p1 - mean_h7) / scale_h7, -8.0, 8.0) @ w_h7 + b_h7).cpu().numpy()
+                h7_u2 = (torch.clamp((p2 - mean_h7) / scale_h7, -8.0, 8.0) @ w_h7 + b_h7).cpu().numpy()
+                h7_dt = np.clip(h7_u2 - h7_u1, -3.5, 3.5)
+                la = out["logit_ai"].float().cpu().numpy()
+                lp = out["logit_promo"].float().cpu().numpy()
+                for j, oi in enumerate(idxs):
+                    ai_arr[oi], pr_arr[oi] = la[j], lp[j]
+                    u1_arr[oi], u2_arr[oi], dt_arr[oi] = h7_u1[j], h7_u2[j], h7_dt[j]
+                done += len(idxs)
+                if (not smoke_test) and (done % 40000 < len(idxs) or done == n):
+                    el = time.time() - t_st
+                    rate = done / max(1e-3, el)
+                    eta_m = (n - done) / max(1e-3, rate) / 60.0
+                    print(f"  [Stream-9B+H7] {done:,}/{n:,} | {rate:.0f} rows/s | ETA={eta_m:.1f}m", flush=True)
+    finally:
+        handle.remove()
+
+    return {
+        "pool_ai": ai_arr, "pool_pr": pr_arr,
+        "h7_u1": u1_arr, "h7_u2": u2_arr, "h7_delta_t": dt_arr,
+        "hook_name": hook_name, "pass2_vs_final_spearman": round(sp_rho, 4),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Stage-Separated Single-Teacher Trainer + Scorer + Crash-Proof Resume
+# ---------------------------------------------------------------------------
+
+def _run_teacher_stage(
     key: str,
     spec: dict[str, Any],
     pool_rows: list[dict[str, Any]],
     cal_fit: list[dict[str, Any]],
+    cal_cert: list[dict[str, Any]],
     ckpt_dir: Path,
     args: argparse.Namespace,
     device: torch.device,
     amp_dtype: torch.dtype,
     seed: int,
+    extract_h7: bool = False,
 ) -> dict[str, Any]:
+    """Train (or resume) one Super-Teacher with exclusive 96 GB VRAM, score all splits, save .npz, free GPU!"""
+    ckpt_path = ckpt_dir / f"v180_st_{key}_best.pt"
+    scores_path = ckpt_dir / f"v180_scores_{key}.npz"
+    meta_path = ckpt_dir / f"v180_meta_{key}.json"
+
+    if args.resume and (not args.smoke_test) and scores_path.is_file() and meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if int(meta.get("n_pool", -1)) == len(pool_rows) and int(meta.get("n_cert", -1)) == len(cal_cert):
+            print(f"[v1.8.0-RESUME HIT] Skipping {key}: loaded cached scores from {scores_path.name}", flush=True)
+            npz = np.load(scores_path)
+            return {"meta": meta, **{k: npz[k] for k in npz.files}}
+
+    t_stage = time.time()
     rng = random.Random(seed)
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -160,8 +436,8 @@ def _train_one_teacher(
     arch_type = str(spec["arch_type"])
     ft_mode = str(spec["ft_mode"])
     hf_name = str(spec["hf_name"])
-    lora_r = 48 if key == "sensenova_loop_9b" else int(spec.get("lora_r", 0))
-    lora_alpha = 96 if key == "sensenova_loop_9b" else int(spec.get("lora_alpha", 0))
+    lora_r = 48 if key == "sensenova_loop_9b" else int(spec.get("lora_r", 32))
+    lora_alpha = 96 if key == "sensenova_loop_9b" else int(spec.get("lora_alpha", 64))
 
     if args.smoke_test:
         tokenizer: Any = _SmokeTinyTokenizerV140(vocab_size=2048, arch_type=arch_type)
@@ -181,320 +457,287 @@ def _train_one_teacher(
             load_dtype=eff_dtype, trust_remote_code=bool(spec.get("trust_remote_code", False)), smoke_tiny=False,
         ).to(device)
 
-    bs = 8 if args.smoke_test else (32 if key == "sensenova_loop_9b" else 64)
-    grad_accum = 1 if args.smoke_test else (4 if key == "sensenova_loop_9b" else 2)
-    eval_bs = 32 if args.smoke_test else (160 if key == "sensenova_loop_9b" else 256)
-    epochs = 1 if args.smoke_test else int(args.epochs)
+    print(
+        f"[v1.8.0-ST {key}] Loaded {hf_name} | arch={arch_type} ft={ft_mode} h_dim={model.h_dim} "
+        f"lora_modules={model.lora_modules_count} trainable={sum(p.numel() for p in model.parameters() if p.requires_grad):,}",
+        flush=True,
+    )
+    if ft_mode == "lora":
+        assert model.lora_modules_count > 0, f"CRITICAL: 0 LoRA modules injected into {hf_name}!"
+
     max_len = 128 if args.smoke_test else int(args.max_len)
     head_len = 80 if args.smoke_test else int(args.head_len)
+    epochs = 1 if args.smoke_test else int(args.epochs)
     prefix_ids = _get_cached_prefix_ids(tokenizer, arch_type)
 
-    pg = build_optimizer_param_groups_v140(
-        model, backbone_lr=float(spec["backbone_lr"]), head_lr=float(spec["head_lr"]), llrd=float(spec["llrd"]), weight_decay=0.01
-    )
-    trainable_params = [p for g in pg for p in g["params"]]
-    base_lrs = [float(g["lr"]) for g in pg]
-    opt = torch.optim.AdamW(pg, betas=(0.9, 0.98), eps=1e-6)
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
+    # Dynamic token-budget config tuned for 96 GB Blackwell RTX PRO 6000 (ZERO OOM, max Tensor-Core saturation!)
+    use_grad_ckpt = bool(key == "inkling2_mini") and (not args.smoke_test)
+    if use_grad_ckpt:
+        model.enable_gradient_checkpointing()
+    if args.smoke_test:
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 1024, 8, 2048, 32, 8
+    elif key == "sensenova_loop_9b":
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 8192, 64, 32768, 320, 128
+    elif key == "inkling2_mini":
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 10240, 80, 32768, 256, 128
+    else:
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 24576, 192, 49152, 384, 128
 
-    # Attach Layer-27 forward hook for live H7 consistency loss on SenseNova-Loop-9B
-    h7_captured: list[torch.Tensor] = []
-    hook_handle = None
-    if key == "sensenova_loop_9b":
-        hook_layer, _ = _locate_loop_exit_layer(model.encoder, target_layer_idx=(1 if args.smoke_test else 27))
-        def _h7_hook(_m: nn.Module, _inp: Any, out: Any) -> None:
-            t = out[0] if isinstance(out, tuple) else out
-            if isinstance(t, torch.Tensor):
-                h7_captured.append(t)
-        hook_handle = hook_layer.register_forward_hook(_h7_hook)
+    loaded_from_ckpt = False
+    if args.resume and (not args.smoke_test) and ckpt_path.is_file():
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        model.load_trainable_state_dict(ck["trainable_state_dict"])
+        loaded_from_ckpt = True
+        print(f"[v1.8.0-RESUME] Loaded trained LoRA/head checkpoint {ckpt_path.name}; skipping training!", flush=True)
 
-    half_ep_sd: dict[str, torch.Tensor] | None = None
-    est_batches_per_ep = max(1, (min(64, len(pool_rows)) if args.smoke_test else int(args.epoch_size)) // bs)
-    total_opt_steps = max(1, (est_batches_per_ep * epochs + grad_accum - 1) // grad_accum)
-    warmup_steps = max(1, int(0.06 * total_opt_steps))
-    opt_step = 0
-    t_tr_start = time.time()
-    print(f"[v1.8.0-ST {key}] Start training: epochs={epochs}, bs={bs}x{grad_accum}, max_len={max_len}, total_opt_steps~{total_opt_steps}, prefix_ids={len(prefix_ids) if prefix_ids else 0}", flush=True)
+    if not loaded_from_ckpt:
+        pg = build_optimizer_param_groups_v140(
+            model, backbone_lr=float(spec["backbone_lr"]), head_lr=float(spec["head_lr"]), llrd=float(spec["llrd"]), weight_decay=0.01
+        )
+        trainable_params = [p for g in pg for p in g["params"]]
+        base_lrs = [float(g["lr"]) for g in pg]
+        adamw_kw: dict[str, Any] = {"betas": (0.9, 0.98), "eps": 1e-6}
+        if device.type == "cuda":
+            adamw_kw["fused"] = True
+        try:
+            opt = torch.optim.AdamW(pg, **adamw_kw)
+        except Exception:
+            adamw_kw.pop("fused", None)
+            opt = torch.optim.AdamW(pg, **adamw_kw)
+        scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
-    try:
-        for ep in range(epochs):
-            ep_rows = _sample_v180_curriculum_epoch(pool_rows, rng, epoch_size=args.epoch_size, v04_cap=args.v04_cap, smoke_test=args.smoke_test)
-            batches = list(iter_length_bucketed_batches_v140(ep_rows, batch_size=bs, rng=rng))
-            n_batches = max(1, len(batches))
-            model.train()
-            opt.zero_grad(set_to_none=True)
-            loss_acc = 0.0
-            for bi, sub in enumerate(batches):
-                sub_txts = [
-                    jitter_ai_text_v140(r["text"], rng) if (not args.smoke_test and float(r.get("y_ai", 0.0)) >= 0.70 and rng.random() < 0.30) else r["text"]
-                    for r in sub
-                ]
-                ids, mask, pmask = encode_universal_v140(
-                    tokenizer, sub_txts, arch_type=arch_type, max_len=max_len, head_len=head_len, prefix_ids=prefix_ids
-                )
-                ids_t = ids.to(device, non_blocking=True)
-                mask_t = mask.to(device, non_blocking=True)
-                pmask_t = pmask.to(device, non_blocking=True)
-                y_ai = torch.tensor([float(r.get("y_ai", 0.0)) for r in sub], device=device, dtype=torch.float32)
-                y_pr = torch.tensor([float(r.get("y_pr", 0.0)) for r in sub], device=device, dtype=torch.float32)
-                has_pr = torch.tensor([float(r.get("has_pr", 0.0)) for r in sub], device=device, dtype=torch.float32)
-                tw = torch.tensor([float(r.get("trust_weight", 1.0)) for r in sub], device=device, dtype=torch.float32)
+        h7_captured: list[torch.Tensor] = []
+        hook_handle = None
+        if extract_h7:
+            hook_layer, _ = _locate_loop_exit_layer(model.encoder, target_layer_idx=(1 if args.smoke_test else 27))
+            def _h7_hook(_m: nn.Module, _inp: Any, out: Any) -> None:
+                t = out[0] if isinstance(out, tuple) else out
+                if isinstance(t, torch.Tensor):
+                    h7_captured.append(t)
+            hook_handle = hook_layer.register_forward_hook(_h7_hook)
 
-                h7_captured.clear()
-                with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                    out = model(ids_t, mask_t, pmask_t)
-                    la = out["logit_ai"].float()
-                    lp = out["logit_promo"].float()
-                    loss = _tcbr_loss(la, y_ai, tw)
-                    if float(has_pr.sum().item()) > 0.5:
-                        loss = loss + 0.55 * (F.binary_cross_entropy_with_logits(lp, y_pr, reduction="none") * has_pr).sum() / has_pr.sum().clamp_min(1.0)
-                    # Live H7 Pass-1 -> Pass-2 consistency loss
-                    if hook_handle is not None and len(h7_captured) >= 2:
-                        p1 = model.pool_tokens(h7_captured[0], mask_t, pool_mask=pmask_t)
-                        p2 = model.pool_tokens(h7_captured[1], mask_t, pool_mask=pmask_t)
-                        z1 = model.ai_head(p1).squeeze(-1).float()
-                        z2 = model.ai_head(p2).squeeze(-1).float()
-                        l_mono = F.relu(F.binary_cross_entropy_with_logits(z2, y_ai, reduction="none") - F.binary_cross_entropy_with_logits(z1.detach(), y_ai, reduction="none") + 0.03).mean()
-                        loss = loss + 0.08 * F.mse_loss(z2, la.detach()) + 0.05 * F.binary_cross_entropy_with_logits(z2, y_ai) + 0.03 * l_mono
+        est_samples = (min(64, len(pool_rows)) if args.smoke_test else int(args.epoch_size)) * epochs
+        total_opt_steps = max(1, est_samples // target_eff_bs)
+        warmup_steps = max(1, int(0.06 * total_opt_steps))
+        opt_step = 0
+        half_ep_sd: dict[str, torch.Tensor] | None = None
+        t_tr_start = time.time()
+        print(
+            f"[v1.8.0-ST {key}] Train start: epochs={epochs}, grad_ckpt={use_grad_ckpt}, max_tok={tr_max_tok} "
+            f"(max_bs={tr_max_bs}), eff_bs={target_eff_bs}, opt_steps~{total_opt_steps}, fused_adamw={adamw_kw.get('fused', False)}",
+            flush=True,
+        )
 
-                loss_acc += float(loss.detach().item())
-                loss_scaled = loss / grad_accum
-                if scaler.is_enabled():
-                    scaler.scale(loss_scaled).backward()
-                else:
-                    loss_scaled.backward()
+        def _prep_tr_batch(sub: list[dict[str, Any]], b_seed: int):
+            lrng = random.Random(b_seed)
+            txts = [
+                jitter_ai_text_v140(r["text"], lrng) if (not args.smoke_test and float(r.get("y_ai", 0.0)) >= 0.70 and lrng.random() < 0.30) else r["text"]
+                for r in sub
+            ]
+            ids, mask, pmask = encode_universal_v140(tokenizer, txts, arch_type=arch_type, max_len=max_len, head_len=head_len, prefix_ids=prefix_ids)
+            return (
+                ids, mask, pmask,
+                torch.tensor([float(r.get("y_ai", 0.0)) for r in sub], dtype=torch.float32),
+                torch.tensor([float(r.get("has_ai", 1.0)) for r in sub], dtype=torch.float32),
+                torch.tensor([float(r.get("y_pr", 0.0)) for r in sub], dtype=torch.float32),
+                torch.tensor([float(r.get("has_pr", 0.0)) for r in sub], dtype=torch.float32),
+                torch.tensor([float(r.get("trust_weight", 1.0)) for r in sub], dtype=torch.float32),
+            )
 
-                if (bi + 1) % grad_accum == 0 or (bi + 1) == n_batches:
-                    opt_step += 1
-                    if opt_step <= warmup_steps:
-                        lr_mult = float(opt_step) / float(max(1, warmup_steps))
-                    else:
-                        prog = min(1.0, float(opt_step - warmup_steps) / float(max(1, total_opt_steps - warmup_steps)))
-                        lr_mult = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
-                    for g_opt, blr in zip(opt.param_groups, base_lrs):
-                        g_opt["lr"] = blr * lr_mult
-                    if scaler.is_enabled():
-                        scaler.unscale_(opt)
-                        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-                        scaler.step(opt)
-                        scaler.update()
-                    else:
-                        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-                        opt.step()
-                    opt.zero_grad(set_to_none=True)
-                    if (not args.smoke_test) and (opt_step % 50 == 0 or (bi + 1) == n_batches):
-                        el = time.time() - t_tr_start
-                        eta_m = (el / max(1, opt_step)) * max(0, total_opt_steps - opt_step) / 60.0
-                        print(f"  [{key} ep={ep+1}/{epochs} step={opt_step}/{total_opt_steps}] loss={loss_acc/max(1, grad_accum):.4f} lr_m={lr_mult:.3f} elapsed={el/60.0:.1f}m ETA={eta_m:.1f}m", flush=True)
-                    loss_acc = 0.0
+        def _fwd_bwd_chunk(ids_c, mask_c, pmask_c, y_ai_c, has_ai_c, y_pr_c, has_pr_c, tw_c, weight_scale: float) -> float:
+            h7_captured.clear()
+            with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+                out = model(ids_c, mask_c, pmask_c)
+                la = out["logit_ai"].float()
+                lp = out["logit_promo"].float()
+                loss = _tcbr_loss(la, y_ai_c, has_ai_c, tw_c)
+                if float(has_pr_c.sum().item()) > 0.5:
+                    loss = loss + 0.55 * (F.binary_cross_entropy_with_logits(lp, y_pr_c, reduction="none") * has_pr_c).sum() / has_pr_c.sum().clamp_min(1.0)
+                if hook_handle is not None and len(h7_captured) >= 2:
+                    p1 = model.pool_tokens(h7_captured[0], mask_c, pool_mask=pmask_c)
+                    p2 = model.pool_tokens(h7_captured[1], mask_c, pool_mask=pmask_c)
+                    z1 = model.ai_head(p1).squeeze(-1).float()
+                    z2 = model.ai_head(p2).squeeze(-1).float()
+                    l_mono = F.relu(
+                        F.binary_cross_entropy_with_logits(z2, y_ai_c, reduction="none")
+                        - F.binary_cross_entropy_with_logits(z1.detach(), y_ai_c, reduction="none")
+                        + 0.03
+                    ).mean()
+                    loss = loss + 0.08 * F.mse_loss(z2, la.detach()) + 0.05 * F.binary_cross_entropy_with_logits(z2, y_ai_c) + 0.03 * l_mono
+            ls = loss * weight_scale
+            if scaler.is_enabled():
+                scaler.scale(ls).backward()
+            else:
+                ls.backward()
+            return float(loss.detach().item())
 
-                if ep == epochs - 1 and bi == n_batches // 2:
-                    half_ep_sd = model.trainable_state_dict(to_cpu=True)
-    finally:
-        if hook_handle is not None:
-            hook_handle.remove()
+        try:
+            for ep in range(epochs):
+                ep_rows = _sample_v180_curriculum_epoch(pool_rows, rng, epoch_size=args.epoch_size, v04_cap=args.v04_cap, smoke_test=args.smoke_test)
+                batches = _make_dynamic_token_batches(ep_rows, max_tokens=tr_max_tok, max_bs=tr_max_bs, max_len=max_len, rng=rng, shuffle_batches=True)
+                n_batches = max(1, len(batches))
+                model.train()
+                opt.zero_grad(set_to_none=True)
+                acc_samples = 0
+                loss_sum = 0.0
+                loss_cnt = 0
 
-    # Half-epoch soup for smoother teacher calibration
-    if half_ep_sd is not None:
-        cur_sd = model.trainable_state_dict(to_cpu=True)
-        soup_sd = {k: (0.65 * cur_sd[k].float() + 0.35 * half_ep_sd[k].float()).to(cur_sd[k].dtype) for k in cur_sd}
-        model.load_trainable_state_dict(soup_sd)
+                with ThreadPoolExecutor(max_workers=2) as tpool:
+                    q = deque(tpool.submit(_prep_tr_batch, batches[i], seed + ep * 100000 + i) for i in range(min(4, n_batches)))
+                    nxt = len(q)
+                    for bi in range(n_batches):
+                        ids, mask, pmask, y_ai, has_ai, y_pr, has_pr, tw = q.popleft().result()
+                        if nxt < n_batches:
+                            q.append(tpool.submit(_prep_tr_batch, batches[nxt], seed + ep * 100000 + nxt))
+                            nxt += 1
+                        bsz = int(ids.shape[0])
+                        ids_t, mask_t, pmask_t = ids.to(device, non_blocking=True), mask.to(device, non_blocking=True), pmask.to(device, non_blocking=True)
+                        y_ai_t, has_ai_t = y_ai.to(device, non_blocking=True), has_ai.to(device, non_blocking=True)
+                        y_pr_t, has_pr_t, tw_t = y_pr.to(device, non_blocking=True), has_pr.to(device, non_blocking=True), tw.to(device, non_blocking=True)
+                        w_sc = float(bsz) / float(target_eff_bs)
 
+                        # OOM-proof forward/backward (auto-halves microbatch if a rare 512-tok batch spikes VRAM!)
+                        try:
+                            lv = _fwd_bwd_chunk(ids_t, mask_t, pmask_t, y_ai_t, has_ai_t, y_pr_t, has_pr_t, tw_t, w_sc)
+                        except torch.cuda.OutOfMemoryError:
+                            torch.cuda.empty_cache()
+                            mid = max(1, bsz // 2)
+                            lv1 = _fwd_bwd_chunk(ids_t[:mid], mask_t[:mid], pmask_t[:mid], y_ai_t[:mid], has_ai_t[:mid], y_pr_t[:mid], has_pr_t[:mid], tw_t[:mid], float(mid) / float(target_eff_bs))
+                            lv2 = _fwd_bwd_chunk(ids_t[mid:], mask_t[mid:], pmask_t[mid:], y_ai_t[mid:], has_ai_t[mid:], y_pr_t[mid:], has_pr_t[mid:], tw_t[mid:], float(bsz - mid) / float(target_eff_bs)) if mid < bsz else lv1
+                            lv = 0.5 * (lv1 + lv2)
+
+                        loss_sum += lv
+                        loss_cnt += 1
+                        acc_samples += bsz
+
+                        if acc_samples >= target_eff_bs or (bi + 1) == n_batches:
+                            opt_step += 1
+                            if opt_step <= warmup_steps:
+                                lr_m = float(opt_step) / float(max(1, warmup_steps))
+                            else:
+                                prog = min(1.0, float(opt_step - warmup_steps) / float(max(1, total_opt_steps - warmup_steps)))
+                                lr_m = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+                            for g_opt, blr in zip(opt.param_groups, base_lrs):
+                                g_opt["lr"] = blr * lr_m
+                            if scaler.is_enabled():
+                                scaler.unscale_(opt)
+                                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                                scaler.step(opt)
+                                scaler.update()
+                            else:
+                                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                                opt.step()
+                            opt.zero_grad(set_to_none=True)
+                            if (not args.smoke_test) and (opt_step % 50 == 0 or (bi + 1) == n_batches):
+                                el = time.time() - t_tr_start
+                                eta_m = (el / max(1, opt_step)) * max(0, total_opt_steps - opt_step) / 60.0
+                                vram_gb = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
+                                print(
+                                    f"  [{key} ep={ep+1}/{epochs} step={opt_step}/{total_opt_steps}] "
+                                    f"loss={loss_sum/max(1,loss_cnt):.4f} lr_m={lr_m:.3f} vram={vram_gb:.1f}GB "
+                                    f"el={el/60.0:.1f}m ETA={eta_m:.1f}m",
+                                    flush=True,
+                                )
+                            acc_samples = 0
+                            loss_sum = 0.0
+                            loss_cnt = 0
+
+                        if ep == epochs - 1 and bi == n_batches // 2:
+                            half_ep_sd = model.trainable_state_dict(to_cpu=True)
+        finally:
+            if hook_handle is not None:
+                hook_handle.remove()
+
+        if half_ep_sd is not None:
+            cur_sd = model.trainable_state_dict(to_cpu=True)
+            soup_sd = {k: (0.65 * cur_sd[k].float() + 0.35 * half_ep_sd[k].float()).to(cur_sd[k].dtype) for k in cur_sd}
+            model.load_trainable_state_dict(soup_sd)
+
+        # Save LoRA/head checkpoint IMMEDIATELY before merging so --resume can reload cleanly!
+        torch.save({"trainable_state_dict": model.trainable_state_dict(to_cpu=True)}, ckpt_path)
+        print(f"[v1.8.0-ST {key}] Saved checkpoint -> {ckpt_path}", flush=True)
+
+    # Merge LoRA + verify exact parity + C1 Zero-PII
     merge_diff = 0.0
     if ft_mode == "lora":
-        # Verify merge_lora_inplace parity
-        test_txts = [r["text"] for r in cal_fit[: min(8, len(cal_fit))]]
-        la_pre, _ = predict_dual_logits_v140(model, tokenizer, test_txts, device, batch_size=8, max_len=max_len, head_len=head_len, amp_dtype=amp_dtype)
-        model.merge_lora_inplace()
-        la_post, _ = predict_dual_logits_v140(model, tokenizer, test_txts, device, batch_size=8, max_len=max_len, head_len=head_len, amp_dtype=amp_dtype)
+        t_txts = [r["text"] for r in cal_fit[: min(8, len(cal_fit))]]
+        la_pre, _ = _fast_predict_dual_async(model, tokenizer, t_txts, device, max_len, head_len, amp_dtype, prefix_ids, max_tokens=4096, max_bs=8)
+        n_m = model.merge_lora_inplace()
+        la_post, _ = _fast_predict_dual_async(model, tokenizer, t_txts, device, max_len, head_len, amp_dtype, prefix_ids, max_tokens=4096, max_bs=8)
         merge_diff = float(np.max(np.abs(la_pre - la_post)))
+        print(f"[v1.8.0-ST {key}] Merged {n_m} LoRA modules | max_diff={merge_diff:.6f}", flush=True)
 
-    fit_txts = [r["text"] for r in cal_fit]
-    fit_y_ai = np.array([int(r["y_ai"] >= 0.5) for r in cal_fit], dtype=np.int32)
-    fit_y_pr = np.array([int(r["y_pr"] >= 0.5) for r in cal_fit], dtype=np.int32)
-    fit_ai, fit_pr = predict_dual_logits_v140(model, tokenizer, fit_txts, device, batch_size=eval_bs, max_len=max_len, head_len=head_len, amp_dtype=amp_dtype)
-    t_ai = fit_scalar_temperature_v140(fit_ai, fit_y_ai)
-    t_pr = fit_scalar_temperature_v140(fit_pr, fit_y_pr) if fit_y_pr.sum() >= 8 else 1.5
+    body = "这是一条用于验证超级教师零泄漏的测试评论。" * 3
+    ca, _ = canonicalize_zero_pii_v150(f"回复 @短名 : {body}")
+    cb, _ = canonicalize_zero_pii_v150(f"回复 @{'超长测试用户名' * 40} : {body}")
+    c1_la, _ = _fast_predict_dual_async(model, tokenizer, [ca, cb], device, max_len, head_len, amp_dtype, prefix_ids, max_tokens=2048, max_bs=2)
+    c1_diff = float(abs(c1_la[0] - c1_la[1]))
+    assert c1_diff == 0.0, f"C1 Zero-PII failed for {key}: {c1_diff}"
 
-    ckpt_path = ckpt_dir / f"v180_st_{key}_best.pt"
-    torch.save({"trainable_state_dict": model.trainable_state_dict(to_cpu=True), "temp_ai": t_ai, "temp_pr": t_pr}, ckpt_path)
+    # Score cal_fit & cal_cert & full 442K pool
+    fit_ai, fit_pr = _fast_predict_dual_async(model, tokenizer, [r["text"] for r in cal_fit], device, max_len, head_len, amp_dtype, prefix_ids, max_tokens=inf_max_tok, max_bs=inf_max_bs, log_tag=f"{key}-cal_fit")
+    cert_ai, cert_pr = _fast_predict_dual_async(model, tokenizer, [r["text"] for r in cal_cert], device, max_len, head_len, amp_dtype, prefix_ids, max_tokens=inf_max_tok, max_bs=inf_max_bs, log_tag=f"{key}-cal_cert")
+    y_fit_ai = np.array([int(r["y_ai"] >= 0.5) for r in cal_fit], dtype=np.int32)
+    y_fit_pr = np.array([int(r["y_pr"] >= 0.5) for r in cal_fit], dtype=np.int32)
+    t_ai = float(fit_scalar_temperature_v140(fit_ai, y_fit_ai))
+    t_pr = float(fit_scalar_temperature_v140(fit_pr, y_fit_pr)) if y_fit_pr.sum() >= 8 else 1.5
 
-    return {
-        "key": key,
-        "model": model,
-        "tokenizer": tokenizer,
-        "temp_ai": float(t_ai),
-        "temp_pr": float(t_pr),
-        "fit_ai": fit_ai,
-        "fit_pr": fit_pr,
-        "merge_diff": round(merge_diff, 6),
-        "eval_bs": eval_bs,
-        "max_len": max_len,
-        "head_len": head_len,
-        "ckpt_path": str(ckpt_path),
+    npz_dict: dict[str, np.ndarray] = {
+        "fit_ai": fit_ai, "fit_pr": fit_pr, "cert_ai": cert_ai, "cert_pr": cert_pr,
     }
+    h7_meta: dict[str, Any] = {}
+    if extract_h7:
+        h7_res = _fast_score_sensenova_with_h7(
+            model, tokenizer, pool_rows, device, max_len, head_len, amp_dtype, prefix_ids,
+            max_tokens=inf_max_tok, max_bs=inf_max_bs, smoke_test=args.smoke_test,
+        )
+        npz_dict.update({
+            "pool_ai": h7_res["pool_ai"], "pool_pr": h7_res["pool_pr"],
+            "h7_u1": h7_res["h7_u1"], "h7_u2": h7_res["h7_u2"], "h7_delta_t": h7_res["h7_delta_t"],
+        })
+        h7_meta = {"hook_name": h7_res["hook_name"], "pass2_vs_final_spearman": h7_res["pass2_vs_final_spearman"]}
+    else:
+        pool_ai, pool_pr = _fast_predict_dual_async(
+            model, tokenizer, [r["text"] for r in pool_rows], device, max_len, head_len, amp_dtype, prefix_ids,
+            max_tokens=inf_max_tok, max_bs=inf_max_bs, log_tag=f"Stream-{key}",
+        )
+        npz_dict.update({"pool_ai": pool_ai, "pool_pr": pool_pr})
 
+    meta = {
+        "key": key, "hf_name": hf_name, "temp_ai": round(t_ai, 4), "temp_pr": round(t_pr, 4),
+        "merge_diff": round(merge_diff, 6), "c1_zero_pii_diff": c1_diff,
+        "lora_modules": int(model.lora_modules_count),
+        "n_pool": len(pool_rows), "n_cert": len(cal_cert),
+        "elapsed_sec": round(time.time() - t_stage, 1),
+        **h7_meta,
+    }
+    np.savez(scores_path, **npz_dict)
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"[v1.8.0-ST {key} DONE] elapsed={meta['elapsed_sec']}s | T_ai={t_ai:.3f} T_pr={t_pr:.3f} | saved {scores_path.name}", flush=True)
 
-@torch.no_grad()
-def _stream_export_distill_pool(
-    tr_9b: dict[str, Any],
-    tr_m3: dict[str, Any],
-    w_9b: float,
-    w_m3: float,
-    pool_rows: list[dict[str, Any]],
-    out_path: Path,
-    device: torch.device,
-    amp_dtype: torch.dtype,
-    smoke_test: bool = False,
-) -> dict[str, Any]:
-    """Fit shared H7 probe on 12K stratified rows, then stream all rows in < 50 MB RAM."""
-    m9b: UniversalDualAxisSuperTeacherV140 = tr_9b["model"]
-    tok9b = tr_9b["tokenizer"]
-    m3: UniversalDualAxisSuperTeacherV140 = tr_m3["model"]
-    tok3 = tr_m3["tokenizer"]
-    m9b.eval()
-    m3.eval()
+    # Free 100% of GPU VRAM before loading next 26.4B teacher!
+    del model
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
 
-    # 1. Fit H7 probe on 12K STRATIFIED rows (6K AI + 6K Human, or 48 in smoke_test)
-    p_rng = random.Random(18007)
-    n_probe = min(48 if smoke_test else 12000, len(pool_rows))
-    pos_pool = [r for r in pool_rows if float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) >= 0.70]
-    neg_pool = [r for r in pool_rows if float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) <= 0.25]
-    p_rng.shuffle(pos_pool)
-    p_rng.shuffle(neg_pool)
-    half_p = n_probe // 2
-    probe_rows = pos_pool[: min(half_p, len(pos_pool))] + neg_pool[: min(n_probe - min(half_p, len(pos_pool)), len(neg_pool))]
-    if len(probe_rows) < min(16, len(pool_rows)):
-        probe_rows = list(pool_rows[:n_probe])
-    p_rng.shuffle(probe_rows)
-    probe_txts = [r["text"] for r in probe_rows]
-    prefix_ids_9b = _get_cached_prefix_ids(tok9b, "causal_lm")
-    hook_layer, hook_name = _locate_loop_exit_layer(m9b.encoder, target_layer_idx=(1 if smoke_test else 27))
-    captured: list[torch.Tensor] = []
-
-    def _hook(_m: nn.Module, _inp: Any, out: Any) -> None:
-        t = out[0] if isinstance(out, tuple) else out
-        if isinstance(t, torch.Tensor):
-            captured.append(t.detach())
-
-    handle = hook_layer.register_forward_hook(_hook)
-    u1_probe, u2_probe, final_probe = [], [], []
-    bs = tr_9b["eval_bs"]
-    try:
-        for st in range(0, len(probe_txts), bs):
-            sub_txts = probe_txts[st : st + bs]
-            ids, mask, pmask = encode_universal_v140(
-                tok9b, sub_txts, arch_type="causal_lm", max_len=tr_9b["max_len"], head_len=tr_9b["head_len"], prefix_ids=prefix_ids_9b
-            )
-            captured.clear()
-            with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                out = m9b(ids.to(device, non_blocking=True), mask.to(device, non_blocking=True), pmask.to(device, non_blocking=True))
-            h1 = captured[0] if len(captured) >= 2 else captured[0] * 0.92
-            h2 = captured[1] if len(captured) >= 2 else captured[0]
-            p1 = m9b.pool_tokens(h1, mask.to(device), pool_mask=pmask.to(device)).float().cpu().numpy()
-            p2 = m9b.pool_tokens(h2, mask.to(device), pool_mask=pmask.to(device)).float().cpu().numpy()
-            u1_probe.append(p1)
-            u2_probe.append(p2)
-            final_probe.append(out["logit_ai"].float().cpu().numpy())
-    finally:
-        handle.remove()
-
-    u1_p_arr = np.concatenate(u1_probe, axis=0)
-    u2_p_arr = np.concatenate(u2_probe, axis=0)
-    fa_p_arr = np.concatenate(final_probe, axis=0)
-    y_p_arr = np.array([int(float(r.get("y_ai", 0.0)) >= 0.5) for r in probe_rows], dtype=np.int32)
-    split_idx = max(4, int(0.8 * len(y_p_arr)))
-    probe, probe_metrics = fit_shared_dual_visit_probe(
-        u1_p_arr[:split_idx], u2_p_arr[:split_idx], y_p_arr[:split_idx],
-        u1_p_arr[split_idx:], u2_p_arr[split_idx:], y_p_arr[split_idx:], fa_p_arr[split_idx:],
-    )
-    mean_h7 = torch.from_numpy(probe["mean"]).to(device=device, dtype=torch.float32)
-    scale_h7 = torch.from_numpy(probe["scale"]).to(device=device, dtype=torch.float32)
-    w_h7 = torch.from_numpy(probe["w"]).to(device=device, dtype=torch.float32)
-    b_h7 = float(probe["b"])
-    sp_rho = float(probe_metrics.get("pass2_vs_final_spearman", 1.0))
-    print(f"[v1.8.0-H7 Probe] n={len(probe_rows)} pos={int(y_p_arr.sum())} pass2_vs_final_spearman={sp_rho:.4f} metrics={probe_metrics}", flush=True)
-    if not smoke_test:
-        assert sp_rho >= 0.80, f"H7 pass2_vs_final_spearman={sp_rho:.4f} < 0.80"
-
-    # 2. Stream all pool rows in LENGTH-SORTED batches (< 50 MB RAM, ~3x faster!)
-    order = sorted(range(len(pool_rows)), key=lambda i: len(pool_rows[i]["text"]))
-    handle = hook_layer.register_forward_hook(_hook)
-    t_ai_9b_t = max(1e-3, tr_9b["temp_ai"])
-    t_pr_9b_t = max(1e-3, tr_9b["temp_pr"])
-    t_ai_m3_t = max(1e-3, tr_m3["temp_ai"])
-    t_pr_m3_t = max(1e-3, tr_m3["temp_pr"])
-
-    n_written = 0
-    t_st = time.time()
-    try:
-        with gzip.open(out_path, "wt", encoding="utf-8") as gf:
-            for st in range(0, len(order), bs):
-                sub_rows = [pool_rows[i] for i in order[st : st + bs]]
-                sub_txts = [r["text"] for r in sub_rows]
-
-                ids9, mask9, pmask9 = encode_universal_v140(
-                    tok9b, sub_txts, arch_type="causal_lm", max_len=tr_9b["max_len"], head_len=tr_9b["head_len"], prefix_ids=prefix_ids_9b
-                )
-                captured.clear()
-                with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                    out9 = m9b(ids9.to(device, non_blocking=True), mask9.to(device, non_blocking=True), pmask9.to(device, non_blocking=True))
-                h1 = captured[0] if len(captured) >= 2 else captured[0] * 0.92
-                h2 = captured[1] if len(captured) >= 2 else captured[0]
-                p1 = m9b.pool_tokens(h1, mask9.to(device), pool_mask=pmask9.to(device)).float()
-                p2 = m9b.pool_tokens(h2, mask9.to(device), pool_mask=pmask9.to(device)).float()
-                h7_u1 = (torch.clamp((p1 - mean_h7) / scale_h7, -8.0, 8.0) @ w_h7 + b_h7).cpu().numpy()
-                h7_u2 = (torch.clamp((p2 - mean_h7) / scale_h7, -8.0, 8.0) @ w_h7 + b_h7).cpu().numpy()
-                h7_dt = np.clip(h7_u2 - h7_u1, -3.5, 3.5)
-                ai9 = (out9["logit_ai"].float().cpu().numpy() / t_ai_9b_t)
-                pr9 = (out9["logit_promo"].float().cpu().numpy() / t_pr_9b_t)
-
-                ids3, mask3, pmask3 = encode_universal_v140(tok3, sub_txts, arch_type="encoder", max_len=tr_m3["max_len"], head_len=tr_m3["head_len"])
-                with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                    out3 = m3(ids3.to(device, non_blocking=True), mask3.to(device, non_blocking=True), pmask3.to(device, non_blocking=True))
-                aim3 = (out3["logit_ai"].float().cpu().numpy() / t_ai_m3_t)
-                prm3 = (out3["logit_promo"].float().cpu().numpy() / t_pr_m3_t)
-
-                for j, r in enumerate(sub_rows):
-                    ens_ai = float(w_9b * ai9[j] + w_m3 * aim3[j])
-                    ens_pr = float(w_9b * pr9[j] + w_m3 * prm3[j])
-                    rec = {
-                        **r,
-                        "t_ai_9b": round(float(ai9[j]), 4),
-                        "t_pr_9b": round(float(pr9[j]), 4),
-                        "t_ai_m3": round(float(aim3[j]), 4),
-                        "t_pr_m3": round(float(prm3[j]), 4),
-                        "t_ai_ens": round(ens_ai, 4),
-                        "t_pr_ens": round(ens_pr, 4),
-                        "h7_u1": round(float(h7_u1[j]), 4),
-                        "h7_u2": round(float(h7_u2[j]), 4),
-                        "h7_delta_t": round(float(h7_dt[j]), 4),
-                        "teacher_disagree": round(abs(float(ai9[j]) - float(aim3[j])), 4),
-                    }
-                    gf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    n_written += 1
-                if (not smoke_test) and (n_written % 25000 < bs or n_written == len(order)):
-                    el = time.time() - t_st
-                    rate = n_written / max(1e-3, el)
-                    eta_m = (len(order) - n_written) / max(1e-3, rate) / 60.0
-                    print(f"  [v1.8.0-Stream] {n_written:,}/{len(order):,} | {rate:.0f} rows/s | ETA={eta_m:.1f}m", flush=True)
-    finally:
-        handle.remove()
-
-    return {"rows_exported": n_written, "hook_name": hook_name, "pass2_vs_final_spearman": round(sp_rho, 4)}
+    return {"meta": meta, **npz_dict}
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Train MeguvizCAC v1.8.0 Asymmetric Super-Teacher")
+    ap = argparse.ArgumentParser(description="Train MeguvizCAC v1.8.0 Dual-Loop Super-Teacher (SenseNova-Loop-9B v2 + Inkling-2-Mini v2)")
     ap.add_argument("--master-train-pool", type=Path, required=True)
     ap.add_argument("--cal-vidguard", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--ckpt-dir", type=Path, default=None)
+    ap.add_argument("--secondary-teacher", type=str, default="inkling2_mini", choices=["inkling2_mini", "bge_m3"])
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--epoch-size", type=int, default=160000)
     ap.add_argument("--v04-cap", type=int, default=14000)
     ap.add_argument("--max-len", type=int, default=512)
     ap.add_argument("--head-len", type=int, default=320)
+    ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
@@ -504,6 +747,15 @@ def main() -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        try:
+            torch.backends.cuda.enable_flash_sdp(True)
+            torch.backends.cuda.enable_mem_efficient_sdp(True)
+        except Exception:
+            pass
     amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
 
     with gzip.open(args.master_train_pool, "rt", encoding="utf-8") as f:
@@ -514,78 +766,88 @@ def main() -> None:
     cal_fit = [r for r in cal_rows if r.get("cal_role") == "fit"] or cal_rows[: len(cal_rows) // 2]
     cal_cert = [r for r in cal_rows if r.get("cal_role") == "cert"] or cal_rows[len(cal_rows) // 2 :]
 
-    tr_9b = _train_one_teacher("sensenova_loop_9b", SUPERTEACHER_BACKBONES_V140["sensenova_loop_9b"], pool_rows, cal_fit, ckpt_dir, args, device, amp_dtype, seed=20261201)
-    tr_m3 = _train_one_teacher("bge_m3", SUPERTEACHER_BACKBONES_V140["bge_m3"], pool_rows, cal_fit, ckpt_dir, args, device, amp_dtype, seed=20261302)
+    # Stage 1: SenseNova-Loop-9B v2 (exclusive 96 GB VRAM!)
+    r_9b = _run_teacher_stage(
+        "sensenova_loop_9b", SUPERTEACHER_BACKBONES_V140["sensenova_loop_9b"],
+        pool_rows, cal_fit, cal_cert, ckpt_dir, args, device, amp_dtype, seed=20261201, extract_h7=True,
+    )
 
-    # Fit ensemble weights strictly on cal_fit (w_9b >= 0.65, w_m3 >= 0.15)
+    # Stage 2: Inkling-2-Mini v2 (or fallback bge_m3) with exclusive 96 GB VRAM!
+    sec_key = str(args.secondary_teacher)
+    r_sec = _run_teacher_stage(
+        sec_key, SUPERTEACHER_BACKBONES_V140[sec_key],
+        pool_rows, cal_fit, cal_cert, ckpt_dir, args, device, amp_dtype, seed=20261302, extract_h7=False,
+    )
+
+    # Stage 3: Fit Dual-Loop Ensemble on cal_fit, Verify on cal_cert, Export 442K Pool (compresslevel=2 -> 4x faster!)
+    t_ai_9b = max(1e-3, float(r_9b["meta"]["temp_ai"]))
+    t_pr_9b = max(1e-3, float(r_9b["meta"]["temp_pr"]))
+    t_ai_sec = max(1e-3, float(r_sec["meta"]["temp_ai"]))
+    t_pr_sec = max(1e-3, float(r_sec["meta"]["temp_pr"]))
+
     y_fit = np.array([int(r["y_ai"] >= 0.5) for r in cal_fit], dtype=np.int32)
-    z9_fit = tr_9b["fit_ai"] / max(1e-3, tr_9b["temp_ai"])
-    z3_fit = tr_m3["fit_ai"] / max(1e-3, tr_m3["temp_ai"])
-    best_w9, best_sc = 0.78, -1e9
-    for w9 in (0.65, 0.70, 0.75, 0.78, 0.80, 0.85):
-        z_ens = w9 * z9_fit + (1.0 - w9) * z3_fit
-        sc = float(average_precision_score(y_fit, z_ens)) if y_fit.sum() > 0 else 0.0
+    z9_fit = r_9b["fit_ai"] / t_ai_9b
+    zs_fit = r_sec["fit_ai"] / t_ai_sec
+    w_grid = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75) if sec_key == "inkling2_mini" else (0.65, 0.70, 0.75, 0.78, 0.80, 0.85)
+    best_w9, best_sc = (0.55 if sec_key == "inkling2_mini" else 0.78), -1e9
+    for w9 in w_grid:
+        z_e = w9 * z9_fit + (1.0 - w9) * zs_fit
+        sc = float(average_precision_score(y_fit, z_e)) if y_fit.sum() > 0 else 0.0
         if sc > best_sc:
             best_sc, best_w9 = sc, w9
-    w_9b, w_m3 = float(best_w9), round(1.0 - float(best_w9), 4)
+    w_9b, w_sec = float(best_w9), round(1.0 - float(best_w9), 4)
 
-    # Evaluate on cal_cert (full AI & Promo PR/ROC/R@P95/R@P99 per model + ensemble!) + C1 Zero-PII
-    def _rec_at_p(y_b: np.ndarray, s_b: np.ndarray, tp: float) -> float:
-        if len(y_b) == 0 or y_b.sum() == 0:
-            return 0.0
-        o = np.argsort(-s_b, kind="mergesort")
-        ys = y_b[o]
-        tp_c = np.cumsum(ys)
-        pr_c = tp_c / np.arange(1, len(ys) + 1)
-        m = pr_c >= tp
-        return round(float(tp_c[m].max() / max(1, int(y_b.sum()))), 4) if np.any(m) else 0.0
-
-    def _eval_vec(y_b: np.ndarray, s_b: np.ndarray) -> dict[str, float]:
-        if len(y_b) == 0 or y_b.sum() == 0 or y_b.sum() == len(y_b):
-            return {"n": int(len(y_b)), "pos": int(y_b.sum()), "pr": 0.0, "roc": 0.0, "r95": 0.0, "r99": 0.0}
-        return {
-            "n": int(len(y_b)), "pos": int(y_b.sum()),
-            "pr": round(float(average_precision_score(y_b, s_b)), 4),
-            "roc": round(float(roc_auc_score(y_b, s_b)), 4),
-            "r95": _rec_at_p(y_b, s_b, 0.95),
-            "r99": _rec_at_p(y_b, s_b, 0.99),
-        }
-
-    cert_txts = [r["text"] for r in cal_cert]
     y_cert = np.array([int(r["y_ai"] >= 0.5) for r in cal_cert], dtype=np.int32)
-    c9, c9_pr = predict_dual_logits_v140(tr_9b["model"], tr_9b["tokenizer"], cert_txts, device, batch_size=tr_9b["eval_bs"], max_len=tr_9b["max_len"], head_len=tr_9b["head_len"], amp_dtype=amp_dtype)
-    c3, c3_pr = predict_dual_logits_v140(tr_m3["model"], tr_m3["tokenizer"], cert_txts, device, batch_size=tr_m3["eval_bs"], max_len=tr_m3["max_len"], head_len=tr_m3["head_len"], amp_dtype=amp_dtype)
-    z_cert_9b = c9 / max(1e-3, tr_9b["temp_ai"])
-    z_cert_m3 = c3 / max(1e-3, tr_m3["temp_ai"])
-    z_cert = w_9b * z_cert_9b + w_m3 * z_cert_m3
+    z9_cert = r_9b["cert_ai"] / t_ai_9b
+    zs_cert = r_sec["cert_ai"] / t_ai_sec
+    ze_cert = w_9b * z9_cert + w_sec * zs_cert
     pr_mask = np.array([float(r.get("has_pr", 0.0)) > 0.5 for r in cal_cert], dtype=bool)
     y_cert_pr = np.array([int(r.get("y_pr", 0.0) >= 0.5) for r in cal_cert], dtype=np.int32)
-    z_cert_pr = w_9b * (c9_pr / max(1e-3, tr_9b["temp_pr"])) + w_m3 * (c3_pr / max(1e-3, tr_m3["temp_pr"]))
-
-    # C1 Zero-PII check
-    body = "这是一条用于验证超级教师零泄漏的测试评论。" * 3
-    ca, _ = canonicalize_zero_pii_v150(f"回复 @短名 : {body}")
-    cb, _ = canonicalize_zero_pii_v150(f"回复 @{'超长测试用户名' * 40} : {body}")
-    p9_c1, _ = predict_dual_logits_v140(tr_9b["model"], tr_9b["tokenizer"], [ca, cb], device, batch_size=2, max_len=tr_9b["max_len"], head_len=tr_9b["head_len"], amp_dtype=amp_dtype)
-    c1_diff = float(abs(p9_c1[0] - p9_c1[1]))
-    assert c1_diff == 0.0, f"C1 Zero-PII failed: {c1_diff}"
+    ze_cert_pr = w_9b * (r_9b["cert_pr"] / t_pr_9b) + w_sec * (r_sec["cert_pr"] / t_pr_sec)
 
     out_pool = args.out_dir / "v180_superteacher_distill_pool.jsonl.gz"
-    exp_rep = _stream_export_distill_pool(tr_9b, tr_m3, w_9b, w_m3, pool_rows, out_pool, device, amp_dtype, smoke_test=args.smoke_test)
+    ai9 = r_9b["pool_ai"] / t_ai_9b
+    pr9 = r_9b["pool_pr"] / t_pr_9b
+    ais = r_sec["pool_ai"] / t_ai_sec
+    prs = r_sec["pool_pr"] / t_pr_sec
+    u1, u2, dt = r_9b["h7_u1"], r_9b["h7_u2"], r_9b["h7_delta_t"]
+
+    t_wr = time.time()
+    with gzip.open(out_pool, "wt", encoding="utf-8", compresslevel=2) as gf:
+        for i, r in enumerate(pool_rows):
+            a9, p9, a2, p2 = float(ai9[i]), float(pr9[i]), float(ais[i]), float(prs[i])
+            rec = {
+                **r,
+                "t_ai_9b": round(a9, 4),
+                "t_pr_9b": round(p9, 4),
+                "t_ai_ink": round(a2, 4),
+                "t_pr_ink": round(p2, 4),
+                "t_ai_m3": round(a2, 4),  # backward-compatible alias
+                "t_pr_m3": round(p2, 4),
+                "t_ai_ens": round(w_9b * a9 + w_sec * a2, 4),
+                "t_pr_ens": round(w_9b * p9 + w_sec * p2, 4),
+                "h7_u1": round(float(u1[i]), 4),
+                "h7_u2": round(float(u2[i]), 4),
+                "h7_delta_t": round(float(dt[i]), 4),
+                "teacher_disagree": round(abs(a9 - a2), 4),
+            }
+            gf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    print(f"[v1.8.0-Export] Wrote {len(pool_rows):,} rows to {out_pool.name} in {time.time()-t_wr:.1f}s", flush=True)
 
     metrics = {
-        "version": "v1.8.0-superteacher",
+        "version": f"v1.8.0-superteacher-9b+{sec_key}",
         "elapsed_sec": round(time.time() - t0, 2),
-        "ensemble": {"w_9b": w_9b, "w_m3": w_m3, "T_9b": round(tr_9b["temp_ai"], 4), "T_m3": round(tr_m3["temp_ai"], 4)},
+        "secondary_teacher": sec_key,
+        "ensemble": {"w_9b": w_9b, f"w_{sec_key}": w_sec, "T_9b": round(t_ai_9b, 4), f"T_{sec_key}": round(t_ai_sec, 4)},
         "cal_cert_eval": {
-            "ai_sensenova_9b": _eval_vec(y_cert, z_cert_9b),
-            "ai_bge_m3": _eval_vec(y_cert, z_cert_m3),
-            "ai_ensemble": _eval_vec(y_cert, z_cert),
-            "promo_ensemble": _eval_vec(y_cert_pr[pr_mask], z_cert_pr[pr_mask]) if pr_mask.any() else {"n": 0},
+            "ai_sensenova_9b": _eval_vec(y_cert, z9_cert),
+            f"ai_{sec_key}": _eval_vec(y_cert, zs_cert),
+            "ai_ensemble": _eval_vec(y_cert, ze_cert),
+            "promo_ensemble": _eval_vec(y_cert_pr[pr_mask], ze_cert_pr[pr_mask]) if pr_mask.any() else {"n": 0},
         },
-        "c1_zero_pii_diff": c1_diff,
-        "merge_lora_max_diff": tr_9b["merge_diff"],
-        "stream_export": exp_rep,
+        "sensenova_9b_meta": r_9b["meta"],
+        f"{sec_key}_meta": r_sec["meta"],
+        "rows_exported": len(pool_rows),
     }
     (args.out_dir / "metrics-v1.8.0-superteacher.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(metrics, ensure_ascii=False, indent=2), flush=True)

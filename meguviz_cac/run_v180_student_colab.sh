@@ -30,7 +30,7 @@ SHARED_CHARLM="${SHARED_CHARLM:-$V161_DRIVE_OUT/shared_oof_charlm_v161.pkl}"
 LOG_DRIVER="${LOG_DRIVER:-/content/log_v180_student_driver.txt}"
 
 BS="${BS:-256}"
-EVAL_BS="${EVAL_BS:-512}"
+EVAL_BS="${EVAL_BS:-1024}"
 P1_STEPS="${P1_STEPS:-3200}"
 P2_STEPS="${P2_STEPS:-4200}"
 P2_LR="${P2_LR:-1.0e-3}"
@@ -39,12 +39,12 @@ SEED="${SEED:-20261229}"
 RUN_TRACK_BASE="${RUN_TRACK_BASE:-1}"
 RUN_TRACK_PRIME="${RUN_TRACK_PRIME:-1}"
 RUN_TRACK_R0MAX="${RUN_TRACK_R0MAX:-0}"
-MPS_PARALLEL="${MPS_PARALLEL:-0}"
+MPS_PARALLEL="${MPS_PARALLEL:-1}"
 USE_COMPILE="${USE_COMPILE:-1}"
 COMPILE_MODE="${COMPILE_MODE:-default}"
 COMPILE_DYNAMIC="${COMPILE_DYNAMIC:-1}"
 AMP_BF16="${AMP_BF16:-1}"
-PREFETCH_WORKERS="${PREFETCH_WORKERS:-2}"
+PREFETCH_WORKERS="${PREFETCH_WORKERS:-4}"
 
 mkdir -p "$WORK_ROOT" "$OUT_BASE" "$OUT_PRIME" "$OUT_R0MAX" \
   "$V180_DRIVE_OUT/v1.8.0-Base" "$V180_DRIVE_OUT/v1.8.0-Prime" "$V180_DRIVE_OUT/v1.8.0-R0Max" "$WHEEL_DIR"
@@ -188,36 +188,36 @@ run_track() {
   sync_track "$ver" "$out_d"
 }
 
-# Track 1: `v1.8.0-Base` (trains & saves shared R0-Turbo v2 `H=160` if not yet on Drive!)
-if [ "$RUN_TRACK_BASE" = "1" ]; then
-  if [ -f "$SHARED_R0_V180" ]; then
-    run_track "v1.8.0-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180"
-  else
-    run_track "v1.8.0-Base" "base" "$OUT_BASE" --save-r0-ckpt "$SHARED_R0_V180"
-  fi
+# Phase 1 Shared `R0-Turbo v2` (`H=160`) trained ONCE (~1.8 min), unlocking full 96 GB MPS parallelism for Base + Prime!
+if [ ! -f "$SHARED_R0_V180" ] && ( [ "$RUN_TRACK_BASE" = "1" ] || [ "$RUN_TRACK_PRIME" = "1" ] ); then
+  echo "[$(date +%H:%M:%S)] === Pre-training Shared Born-Again R0-Turbo v2 -> $SHARED_R0_V180 ===" | tee -a "$LOG_DRIVER"
+  python3 -u -m meguviz_cac.train_v180_mesosphere_prime \
+    "${COMMON_ARGS[@]}" \
+    --version "v1.8.0-R0Shared" \
+    --arch "prime" \
+    --out "$WORK_ROOT/r0_shared" \
+    --checkpoint-dir "$WORK_ROOT/r0_shared" \
+    --save-r0-ckpt "$SHARED_R0_V180" \
+    --p1-only 2>&1 | tee "$WORK_ROOT/log_r0_shared.txt"
 fi
 
-# Track 2 (`v1.8.0-Prime`) + Track 3 (`v1.8.0-R0Max`): sequential or 96 GB CUDA MPS parallel!
-if [ "$MPS_PARALLEL" = "1" ] && [ "$RUN_TRACK_PRIME" = "1" ] && [ "$RUN_TRACK_R0MAX" = "1" ]; then
-  echo "[$(date +%H:%M:%S)] Launching Prime + R0Max in parallel (96 GB Blackwell MPS)..." | tee -a "$LOG_DRIVER"
-  R0_PRIME_ARGS=()
-  [ -f "$SHARED_R0_V180" ] && R0_PRIME_ARGS=(--init-r0-ckpt "$SHARED_R0_V180") || R0_PRIME_ARGS=(--save-r0-ckpt "$SHARED_R0_V180")
-  run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" "${R0_PRIME_ARGS[@]}" &
-  PID_P=$!
-  run_track "v1.8.0-R0Max" "r0max" "$OUT_R0MAX" &
-  PID_R=$!
-  wait "$PID_P" "$PID_R"
+# Launch ALL enabled student tracks in parallel on 96 GB Blackwell CUDA MPS (~11-14 min total!)
+if [ "$MPS_PARALLEL" = "1" ]; then
+  echo "[$(date +%H:%M:%S)] Starting CUDA MPS & launching enabled v1.8.0 student tracks in PARALLEL (96 GB Blackwell)..." | tee -a "$LOG_DRIVER"
+  nvidia-cuda-mps-control -d 2>/dev/null || true
+  PIDS=()
+  [ "$RUN_TRACK_PRIME" = "1" ] && { run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180" & PIDS+=($!); }
+  [ "$RUN_TRACK_BASE" = "1" ] && { run_track "v1.8.0-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180" & PIDS+=($!); }
+  [ "$RUN_TRACK_R0MAX" = "1" ] && { run_track "v1.8.0-R0Max" "r0max" "$OUT_R0MAX" & PIDS+=($!); }
+  FAIL=0
+  for pid in "${PIDS[@]}"; do
+    wait "$pid" || FAIL=1
+  done
+  [ "$FAIL" = "0" ] || { echo "[ERROR] One or more parallel v1.8.0 tracks failed!"; exit 1; }
 else
-  if [ "$RUN_TRACK_PRIME" = "1" ]; then
-    if [ -f "$SHARED_R0_V180" ]; then
-      run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180"
-    else
-      run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" --save-r0-ckpt "$SHARED_R0_V180"
-    fi
-  fi
-  if [ "$RUN_TRACK_R0MAX" = "1" ]; then
-    run_track "v1.8.0-R0Max" "r0max" "$OUT_R0MAX"
-  fi
+  [ "$RUN_TRACK_BASE" = "1" ] && run_track "v1.8.0-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180"
+  [ "$RUN_TRACK_PRIME" = "1" ] && run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180"
+  [ "$RUN_TRACK_R0MAX" = "1" ] && run_track "v1.8.0-R0Max" "r0max" "$OUT_R0MAX"
 fi
 
 # Combined v1.8.0 Scoreboard

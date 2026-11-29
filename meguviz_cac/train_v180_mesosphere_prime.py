@@ -618,6 +618,7 @@ def main() -> None:
     ap.add_argument("--eval-batch-size", type=int, default=512)
     ap.add_argument("--prefetch-workers", type=int, default=2)
     ap.add_argument("--no-rust-frontend", action="store_true")
+    ap.add_argument("--p1-only", action="store_true", help="Train and save shared R0-Turbo v2 checkpoint then exit cleanly (enables MPS parallel tracks!)")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
@@ -931,10 +932,28 @@ def main() -> None:
         r0_peak_lr = 1.6e-3
         opt1 = _make_adamw([{"params": list(model.rung0.parameters()), "lr": r0_peak_lr, "weight_decay": 0.01}], device)
         best_r0_sd = {k: v.detach().cpu().clone() for k, v in model.rung0.state_dict().items()}
+        n_pw_p1 = 0 if args.smoke_test else max(0, int(args.prefetch_workers))
+        p1_pool = ThreadPoolExecutor(max_workers=n_pw_p1) if n_pw_p1 > 0 else None
+        q_p1: deque = deque()
+
+        def _sub_p1(st_i: int):
+            b_r = _sample_natural_r0_batch(bs)
+            if p1_pool is not None:
+                return p1_pool.submit(_collate_v180_cpu, b_r, fcache, random.Random(args.seed + 90000 + st_i), 0.10, False, True, False, True)
+            return _collate_v180_cpu(b_r, fcache, rng, 0.10, False, True, False, True)
+
+        for si in range(1, min(p1_steps + 1, 1 + max(1, n_pw_p1 * 2))):
+            q_p1.append((si, _sub_p1(si)))
+
         for step in range(1, p1_steps + 1):
+            _, fut1 = q_p1.popleft()
+            bk1_cpu = fut1.result() if p1_pool is not None else fut1
+            nxt1 = step + max(1, n_pw_p1 * 2)
+            if nxt1 <= p1_steps:
+                q_p1.append((nxt1, _sub_p1(nxt1)))
             model.train()
             _set_opt_lr(opt1, _cosine_lr(step, p1_steps, r0_peak_lr, warmup_s=min(120, max(2, p1_steps // 10))))
-            bk = _h2d_batch_v180(_collate_v180_cpu(_sample_natural_r0_batch(bs), fcache, rng=rng, punct_jitter_prob=0.10, need_bpe=False), device)
+            bk = _h2d_batch_v180(bk1_cpu, device)
             opt1.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                 r0 = model.forward_r0(bk["c1"], bk["c2"], bk["c3"], bk["cm"], bk["cf"], bk["m6_ph"], bk["m7_surf"], bk["m7_uisr"])
@@ -976,12 +995,20 @@ def main() -> None:
                     best_r0_obj = ev["sel_obj"]
                     best_r0_sd = {k: v.detach().cpu().clone() for k, v in model.rung0.state_dict().items()}
                 print(f"  [Phase1-R0Turbo step={step}/{p1_steps}] loss={loss.item():.4f} {ev}", flush=True)
+        if p1_pool is not None:
+            p1_pool.shutdown(wait=False)
         model.rung0.load_state_dict({k: v.to(device) for k, v in best_r0_sd.items()})
         if args.save_r0_ckpt is not None:
             args.save_r0_ckpt.parent.mkdir(parents=True, exist_ok=True)
             torch.save(best_r0_sd, args.save_r0_ckpt)
+            print(f"[v1.8.0-R0] Saved shared R0-Turbo v2 -> {args.save_r0_ckpt} (best_obj={best_r0_obj:.5f})", flush=True)
+        if args.p1_only:
+            print(f"[v1.8.0-P1-ONLY DONE] elapsed={time.time()-t_all:.1f}s | best_r0_obj={best_r0_obj:.5f}", flush=True)
+            return
     else:
         best_r0_obj = _eval_quick(r0_only=True)["sel_obj"]
+        if args.p1_only:
+            return
 
     if args.freeze_r0:
         for p in model.rung0.parameters():

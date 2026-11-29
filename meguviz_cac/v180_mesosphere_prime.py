@@ -1602,7 +1602,7 @@ def export_v180_bootable_and_onnx(
 
     r0_p = out_dir / "v180_r0_turbo_fp32.onnx"
     torch.onnx.export(
-        _V180R0Export(m_cpu), (d_c1, d_c2, d_c3, d_cm, d_cf, d_m6, d_surf, d_uisr), str(r0_p),
+        _V180R0Export(m_cpu).eval(), (d_c1, d_c2, d_c3, d_cm, d_cf, d_m6, d_surf, d_uisr), str(r0_p),
         input_names=["c1", "c2", "c3", "mask", "feats", "m6_ph", "m7_surf", "m7_uisr"],
         output_names=["logit_ai_r0", "logit_promo_r0", "p_defer_ai_r0", "p_defer_pr_r0", "p_apd_safe", "z_char"],
         dynamic_axes={k: {0: "B", 1: "Lr"} for k in ("c1", "c2", "c3", "mask")} | {k: {0: "B"} for k in ("feats", "m6_ph", "m7_surf", "m7_uisr")},
@@ -1621,8 +1621,9 @@ def export_v180_bootable_and_onnx(
         d_zc = r0_pt["z_char"]
 
     t1_p = out_dir / "v180_prelude_t1_fp32.onnx"
+    m_cpu.eval()
     torch.onnx.export(
-        _V180PreludeT1Export(m_cpu),
+        _V180PreludeT1Export(m_cpu).eval(),
         (d_ids, d_msk, d_st, d_eg, d_loc, d_zc, d_sup, d_qsc, d_m6, d_surf, d_uisr), str(t1_p),
         input_names=["input_ids", "attention_mask", "style_feats", "engram_ids", "local_charlm", "z_char", "support_pairs", "quote_scope", "m6_ph", "m7_surf", "m7_uisr"],
         output_names=_T1_OUT_NAMES_V170,
@@ -1641,8 +1642,9 @@ def export_v180_bootable_and_onnx(
     step_p = out_dir / "v180_loop_step_fp32.onnx"
     d_tval = torch.ones((B,), dtype=torch.float32)
     d_dt = torch.zeros((B,), dtype=torch.float32)
+    m_cpu.eval()
     torch.onnx.export(
-        _V180LoopStepExport(m_cpu),
+        _V180LoopStepExport(m_cpu).eval(),
         (
             s1_pt["s_ai"], s1_pt["s_pr"], s1_pt["M_psd"], s1_pt["D_val"], s1_pt["W_fast"],
             s1_pt["k_ev_norm"], s1_pt["v_ev_0"], s1_pt["e_sketch"], d_msk,
@@ -1674,8 +1676,9 @@ def export_v180_bootable_and_onnx(
     d_clp = torch.randn((B, 5), dtype=torch.float32)
     d_cmeta = torch.rand((B, 5, CHUNK_META_DIM_V11), dtype=torch.float32) * 0.5
     d_cval = torch.ones((B, 5), dtype=torch.float32)
+    m_cpu.eval()
     torch.onnx.export(
-        _V180LongExport(m_cpu), (d_cea, d_cep, d_cla, d_clp, d_cmeta, d_cval), str(long_p),
+        _V180LongExport(m_cpu).eval(), (d_cea, d_cep, d_cla, d_clp, d_cmeta, d_cval), str(long_p),
         input_names=["chunk_emb_ai", "chunk_emb_pr", "chunk_lg_ai", "chunk_lg_pr", "chunk_meta", "chunk_valid"],
         output_names=["doc_logit_ai", "doc_logit_promo", "titan_surprise_max"],
         dynamic_axes={k: {0: "B", 1: "C"} for k in ("chunk_emb_ai", "chunk_emb_pr", "chunk_lg_ai", "chunk_lg_pr", "chunk_meta", "chunk_valid")},

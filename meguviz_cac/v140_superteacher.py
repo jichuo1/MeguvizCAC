@@ -142,6 +142,23 @@ SUPERTEACHER_BACKBONES_V140: dict[str, dict[str, Any]] = {
         "lora_alpha": 64,
         "grad_ckpt": True,
     },
+    "inkling2_mini": {
+        "hf_name": "thinkingmachines/Inkling-2-Mini",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": True,
+        "preserve_auto_dtype": True,
+        "param_tag": "26.4B-5.4BAct-48L-Inkling2-Mini-MoE-Loop",
+        "batch_size": 32,
+        "grad_accum": 4,
+        "eval_batch_size": 160,
+        "backbone_lr": 8.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
 }
 
 DEFAULT_MODELS_V140 = "electra_large,bge_m3,sensenova_loop_9b"
@@ -426,13 +443,16 @@ def inject_lora_v140(
         p.requires_grad_(False)
     replaced = 0
     for parent_name, parent in list(module.named_modules()):
-        # Never wrap vision towers or mHC Sinkhorn routing heads if any survived unwrapping!
+        # Never wrap vision towers, MoE experts, or mHC/message-gate routing heads!
         pnl = parent_name.lower()
-        if any(skip in pnl for skip in ("visual", "vision", "mhc", "hyper_conn", "router")):
+        if any(skip in pnl for skip in ("visual", "vision", "mhc", "hyper_conn", "router", "experts", "relative_position")):
             continue
+        parent_leaf = parent_name.split(".")[-1] if parent_name else ""
         for child_name, child in list(parent.named_children()):
+            # Match direct target leaf (SenseNova/Qwen) OR wrapper `.linear` inside q/k/v/o_proj (Inkling-2-Mini!)
+            matched = (child_name in target_names) or (child_name == "linear" and parent_leaf in target_names)
             if (
-                child_name in target_names
+                matched
                 and isinstance(child, nn.Linear)
                 and min(int(child.in_features), int(child.out_features)) >= min_dim
             ):
@@ -446,21 +466,27 @@ def inject_lora_v140(
 # ---------------------------------------------------------------------------
 
 def _unwrap_text_backbone_v140(loaded: nn.Module) -> nn.Module:
-    """Extract pure text decoder from multimodal VLMs (e.g. SenseNova-Loop-9B) & drop unused vision/lm_head!"""
+    """Extract pure text decoder from multimodal VLMs (SenseNova-Loop-9B / Inkling-2-Mini) & drop vision/lm_head!"""
     cand: nn.Module | None = None
-    # Pattern 1: SenseNovaLoopForConditionalGeneration -> .model.language_model
+    # Pattern 1: ForConditionalGeneration -> .model.language_model or .model.llm
     if hasattr(loaded, "model") and hasattr(loaded.model, "language_model") and isinstance(loaded.model.language_model, nn.Module):
         cand = loaded.model.language_model
-    # Pattern 2: SenseNovaLoopModel -> .language_model
+    elif hasattr(loaded, "model") and hasattr(loaded.model, "llm") and isinstance(loaded.model.llm, nn.Module):
+        cand = loaded.model.llm
+    # Pattern 2: Base VLM -> .language_model or .llm
     elif hasattr(loaded, "language_model") and isinstance(loaded.language_model, nn.Module):
         cand = loaded.language_model
+    elif hasattr(loaded, "llm") and isinstance(loaded.llm, nn.Module):
+        cand = loaded.llm
     # Pattern 3: AutoModelForCausalLM text-only -> .model (drops lm_head)
     elif hasattr(loaded, "lm_head") and hasattr(loaded, "model") and isinstance(loaded.model, nn.Module):
         cand = loaded.model
 
     if cand is not None:
-        has_emb = hasattr(cand, "embed_tokens") or (
-            hasattr(cand, "get_input_embeddings") and cand.get_input_embeddings() is not None
+        has_emb = (
+            hasattr(cand, "embed_tokens")
+            or hasattr(cand, "embed")
+            or (hasattr(cand, "get_input_embeddings") and cand.get_input_embeddings() is not None)
         )
         if has_emb:
             return cand
@@ -491,17 +517,39 @@ def _load_automodel_safe(
         else:
             kwargs["torch_dtype"] = load_dtype
 
-    loaders: list[Any] = [AutoModel, AutoModelForCausalLM]
+    loaders: list[Any] = []
+    am_mm = getattr(transformers, "AutoModelForMultimodalLM", None)
     am_i2t = getattr(transformers, "AutoModelForImageTextToText", None)
-    if am_i2t is not None:
-        loaders.append(am_i2t)
+    m_type = str(getattr(cfg, "model_type", "") or "").lower()
+    if m_type == "inkling2_loop":
+        # Inkling-2-Mini: strip unknown `modelopt` dict so transformers 5.24+ Inkling2LoopDequantizeExperts runs cleanly to BF16!
+        q_cfg = getattr(cfg, "quantization_config", None)
+        if isinstance(q_cfg, dict) and str(q_cfg.get("quant_method", "")).lower() == "modelopt":
+            try:
+                cfg.quantization_config = None
+            except Exception:
+                pass
+        if am_mm is not None:
+            loaders.append(am_mm)
+        if am_i2t is not None:
+            loaders.append(am_i2t)
+        loaders.extend([AutoModel, AutoModelForCausalLM])
+    else:
+        loaders.extend([AutoModel, AutoModelForCausalLM])
+        if am_mm is not None:
+            loaders.append(am_mm)
+        if am_i2t is not None:
+            loaders.append(am_i2t)
 
     last_err: Exception | None = None
     for loader_cls in loaders:
-        extras: list[dict[str, Any]] = [{"config": cfg, "attn_implementation": "sdpa"}, {"config": cfg}, {}]
-        if trust_remote_code and loader_cls is not AutoModel:
-            # Custom VLM auto_map classes (like SenseNova-Loop-9B) load cleanest without forcing config override
-            extras = [{}, {"config": cfg}]
+        if m_type == "inkling2_loop":
+            extras: list[dict[str, Any]] = [{"config": cfg, "attn_implementation": "sdpa"}, {"config": cfg}, {}]
+        else:
+            extras = [{"config": cfg, "attn_implementation": "sdpa"}, {"config": cfg}, {}]
+            if trust_remote_code and loader_cls is not AutoModel:
+                # Custom VLM auto_map classes (like SenseNova-Loop-9B) load cleanest without forcing config override
+                extras = [{}, {"config": cfg}]
         for extra in extras:
             try:
                 loaded = loader_cls.from_pretrained(hf_name, **kwargs, **extra)
@@ -543,7 +591,24 @@ class UniversalDualAxisSuperTeacherV140(nn.Module):
         self.lora_modules_count = 0
 
         if smoke_tiny:
-            if self.arch_type == "causal_lm":
+            if "inkling" in self.backbone_name.lower():
+                try:
+                    from transformers.models.inkling2_loop import modeling_inkling2_loop as m_ink
+                    cfg = m_ink.Inkling2LoopTextConfig(
+                        vocab_size=vocab_size, hidden_size=128, num_hidden_layers=6,
+                        num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+                        swa_head_dim=32, swa_num_attention_heads=4, swa_num_key_value_heads=2,
+                        local_layer_ids=[0, 1, 2, 3, 4], n_layers_per_attn_res_block=2,
+                        n_routed_experts=4, num_experts_per_tok=2, intermediate_size=64,
+                        loop_config={"core_start": 2, "core_end": 4, "num_passes": 3, "gate_rank": 16, "is_varloop": False},
+                    )
+                    self.encoder = m_ink.Inkling2LoopTextModel(cfg)
+                    h_dim = int(cfg.hidden_size)
+                except Exception:
+                    cfg = Qwen2Config(vocab_size=vocab_size, hidden_size=96, intermediate_size=192, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=512)
+                    self.encoder = Qwen2Model(cfg)
+                    h_dim = int(cfg.hidden_size)
+            elif self.arch_type == "causal_lm":
                 cfg = Qwen2Config(
                     vocab_size=vocab_size,
                     hidden_size=96,
