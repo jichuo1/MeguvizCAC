@@ -503,12 +503,35 @@ def _resolve_hidden_size_v140(cfg: Any, encoder: nn.Module) -> int:
     raise ValueError(f"Unable to determine hidden_size from config={type(cfg)} encoder={type(encoder)}")
 
 
+def _ensure_sensenova_transformers5_compat() -> None:
+    """Compat shim: transformers >= 5.24 removed `Qwen3_5ModelOutputWithPast` used by SenseNova-Loop-9B remote code."""
+    try:
+        from transformers.models.qwen3_5 import modeling_qwen3_5 as mq
+        if not hasattr(mq, "Qwen3_5ModelOutputWithPast"):
+            class _CompatQwen3_5ModelOutputWithPast(dict):
+                def __init__(self, last_hidden_state: Any = None, **kwargs: Any) -> None:
+                    super().__init__(last_hidden_state=last_hidden_state, **kwargs)
+                    self.last_hidden_state = last_hidden_state
+                    for k, v in kwargs.items():
+                        setattr(self, k, v)
+
+                def __getitem__(self, key: Any) -> Any:
+                    if isinstance(key, int):
+                        return tuple(v for v in self.values() if v is not None)[key]
+                    return super().__getitem__(key)
+
+            mq.Qwen3_5ModelOutputWithPast = _CompatQwen3_5ModelOutputWithPast  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
 def _load_automodel_safe(
     hf_name: str,
     cfg: Any,
     load_dtype: torch.dtype | str | None,
     trust_remote_code: bool = False,
 ) -> nn.Module:
+    _ensure_sensenova_transformers5_compat()
     kwargs: dict[str, Any] = {"trust_remote_code": bool(trust_remote_code)}
     if load_dtype is not None:
         major_v = int(str(transformers.__version__).split(".")[0])
