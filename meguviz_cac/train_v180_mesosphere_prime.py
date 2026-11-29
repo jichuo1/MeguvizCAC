@@ -675,7 +675,7 @@ def main() -> None:
                 cal_fit_rows.append(item)
             else:
                 cal_cert_rows.append(item)
-            if args.smoke_test and len(cal_fit_rows) >= 120 and len(cal_cert_rows) >= 120:
+            if args.smoke_test and len(cal_fit_rows) >= 600 and len(cal_cert_rows) >= 600:
                 break
         print(f"[v1.8.0-CalVidGuard] fit={len(cal_fit_rows):,}, cert={len(cal_cert_rows):,}, blocked_vids={len(blocked_vid):,}", flush=True)
     elif args.extra_cal_cert_pack is not None and args.extra_cal_cert_pack.is_file():
@@ -719,7 +719,9 @@ def main() -> None:
             is_ml_banter = ("pre_llm" in src) or ("packa" in src) or ("packh" in src) or ("packj" in src) or any(0x3040 <= ord(c) <= 0x30FF for c in txt[:120])
             is_hard = (dis >= 1.4) or (has_a > 0.5 and ya <= 0.25 and t_ai_ens >= 0.5) or (has_a > 0.5 and ya >= 0.70 and t_ai_ens <= -0.5)
             is_long = (len(txt) >= 220) or bool(r.get("is_hybrid_mixed", False))
-            g_idx = 2 if is_hard else (3 if is_long else (4 if is_ml_banter else (1 if (tier == "T0_DIAMOND_GOLD" and "v04" not in orig) else 0)))
+            # Keep grp_pools[1] strictly PURE real-Bilibili Diamond Gold (exclude v04 & confirmed_synth_ai!)
+            is_real_t0 = (tier == "T0_DIAMOND_GOLD") and ("v04" not in src) and ("synth" not in orig)
+            g_idx = 2 if is_hard else (3 if is_long else (4 if is_ml_banter else (1 if is_real_t0 else 0)))
             v180_pool.append({
                 "text": txt, "y_ai": max(0.0, min(1.0, ya)) if has_a > 0.5 else 0.0,
                 "y_pr": max(0.0, min(1.0, yp)) if has_p > 0.5 else 0.0,
@@ -857,14 +859,20 @@ def main() -> None:
     def _sample_deep_batch(bs_n: int) -> list[dict[str, Any]]:
         if not args.use_er_dro_r:
             return _sample_natural_r0_batch(bs_n)
+        # Reserve ~5% (~13 rows/batch) for Promo + Q4 human-promo positives so Promo & Q4 armor stay sharp every step!
+        n_pr_res = max(2, int(round(0.05 * bs_n)))
+        rem_bs = max(10, bs_n - n_pr_res)
         out_r = []
-        counts = np.maximum(2, np.round(dro.q * bs_n).astype(int))
-        counts[0] += max(0, bs_n - int(counts.sum()))
+        counts = np.maximum(2, np.round(dro.q * rem_bs).astype(int))
+        counts[0] += max(0, rem_bs - int(counts.sum()))
         for g in range(5):
             iw = dro.iw_for_group(g)
             for it in rng.choices(grp_pools[g], k=int(counts[g])):
                 cp = dict(it); cp["_dro_g"] = g; cp["dro_iw"] = iw
                 out_r.append(cp)
+        for it in rng.choices(d_promo, k=n_pr_res):
+            cp = dict(it); cp["dro_iw"] = 1.0
+            out_r.append(cp)
         rng.shuffle(out_r)
         return out_r[:bs_n]
 
@@ -886,13 +894,14 @@ def main() -> None:
         for g in optimizer.param_groups:
             g["lr"] = new_lr
 
-    # Stratified validation selection subset from `cal_fit_rows` (guarantees balanced AI positives for Auto-Ship-Gate!)
+    # Stratified high-resolution validation selection subset (~8K rows -> 10x lower R@P99 variance for Auto-Ship-Gate!)
     if len(cal_fit_rows) >= 200:
         s_rng = random.Random(args.seed + 77)
         cf_pos = [r for r in cal_fit_rows if float(r.get("y_ai", 0.0)) >= 0.5]
         cf_neg = [r for r in cal_fit_rows if float(r.get("y_ai", 0.0)) < 0.5]
         s_rng.shuffle(cf_pos); s_rng.shuffle(cf_neg)
-        val_sel_rows = cf_pos[: (40 if args.smoke_test else 400)] + cf_neg[: (120 if args.smoke_test else 2100)]
+        extra_val = (val_g2 + val_w3 + val_old + val_ml) if (not args.smoke_test) else []
+        val_sel_rows = cf_pos[: (40 if args.smoke_test else len(cf_pos))] + cf_neg[: (120 if args.smoke_test else 5500)] + extra_val
         s_rng.shuffle(val_sel_rows)
     else:
         val_sel_rows = val_g2
@@ -963,6 +972,8 @@ def main() -> None:
                 loss_pr = (F.binary_cross_entropy_with_logits(r0["logit_promo_r0"].float(), bk["y_pr"], reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0)
                 has_t = (bk["has_teacher"] > 0.5) & ai_v
                 l_kd = (F.binary_cross_entropy_with_logits(z_r0 / 1.5, torch.sigmoid(bk["t_ai_r0"] / 1.5), reduction="none") * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
+                has_t_any = (bk["has_teacher"] > 0.5).float()
+                l_kd_pr_r0 = (F.binary_cross_entropy_with_logits(r0["logit_promo_r0"].float() / 1.5, torch.sigmoid(bk["t_pr_lg"] / 1.5), reduction="none") * has_t_any).sum() / has_t_any.sum().clamp_min(1.0)
                 l_inv = _compute_6stratum_m7_y0_loss(z_r0, bk["y_ai"], ai_v, bk["m7_surf"])
                 l_tcbr_r0 = torch.zeros((), device=device, dtype=torch.float32)
                 if args.use_tcbr_r:
@@ -977,7 +988,7 @@ def main() -> None:
                 err_pr = ((r0["logit_promo_r0"].detach() >= 0.0).float() != (bk["y_pr"] >= 0.5).float()).float()
                 l_def = 0.20 * ((F.binary_cross_entropy_with_logits(r0["defer_ai_r0_logit"].float(), err_ai, reduction="none") * ai_v.float()).sum() / ai_v.float().sum().clamp_min(1.0)
                                 + (F.binary_cross_entropy_with_logits(r0["defer_pr_r0_logit"].float(), err_pr, reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0))
-                loss = loss_ai + 0.60 * loss_pr + 0.45 * l_kd + 0.06 * l_inv + l_tcbr_r0 + l_def
+                loss = loss_ai + 0.60 * loss_pr + 0.45 * l_kd + 0.25 * l_kd_pr_r0 + 0.06 * l_inv + l_tcbr_r0 + l_def
                 if has_cf and step % 4 == 0:
                     ch = sample_cf_mirror_batch_v140(corpus, 4 if args.smoke_test else 16, rng)
                     if ch:
@@ -1049,9 +1060,20 @@ def main() -> None:
             loss = (per_ai * ai_v.float() * iw).sum() / (ai_v.float() * iw).sum().clamp_min(1.0)
             loss = loss + 0.16 * (F.binary_cross_entropy_with_logits(od["logit_ai_r1"].float(), y_ai, reduction="none") * ai_v.float()).sum() / ai_v.float().sum().clamp_min(1.0)
             l_kd = (F.binary_cross_entropy_with_logits(z_last / 1.5, torch.sigmoid(bk["t_ai_lg"] / 1.5), reduction="none") * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
-            loss = loss + 0.35 * l_kd
+            loss = loss + 0.40 * l_kd
             l_pr = (F.binary_cross_entropy_with_logits(od["logit_promo"].float(), bk["y_pr"], reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0)
-            loss = loss + 0.55 * l_pr
+            has_t_any = (bk["has_teacher"] > 0.5).float()
+            l_kd_pr = (F.binary_cross_entropy_with_logits(od["logit_promo"].float() / 1.5, torch.sigmoid(bk["t_pr_lg"] / 1.5), reduction="none") * has_t_any).sum() / has_t_any.sum().clamp_min(1.0)
+            loss = loss + 0.55 * l_pr + 0.30 * l_kd_pr
+
+            # Supervise Promo sub4 clusters (`hard_contact/affiliate/soft_shill/self_promo`) + Era-GRL invariance!
+            sub4_m = (bk["sub4"] >= 0) & (bk["sub4"] < 4)
+            if "promo_sub4_logit" in od and int(sub4_m.sum().item()) >= 2:
+                loss = loss + 0.08 * F.cross_entropy(od["promo_sub4_logit"].float()[sub4_m], bk["sub4"][sub4_m])
+            if (not in_qat) and ("emb_ai" in od):
+                is_clean_hu = ai_v & (y_ai <= 0.20)
+                era_4 = torch.where(bk["era5"] >= 0, bk["era5"].clamp(max=3), bk["era5"])
+                loss = loss + 0.04 * era_grl(od["emb_ai"], era_4, is_clean_hu, lam=0.25)
 
             # `B2b` Hard-Margin Dual-Manifold Epistemic Energy Loss (cures P99 without hurting v3-hard!)
             if model.b2b_hopfield is not None and float(args.hop_margin_weight) > 0.0:
@@ -1152,9 +1174,12 @@ def main() -> None:
         q_fut.append((si, _submit_step(si)))
 
     opt2b = None
-    best_p2_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    best_p2_obj = -1e9
-    best_p2_ev: dict[str, Any] = {}
+    best_p2a_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    best_p2a_obj = -1e9
+    best_p2a_ev: dict[str, Any] = {}
+    best_p2b_sd: dict[str, torch.Tensor] | None = None
+    best_p2b_obj = -1e9
+    best_p2b_ev: dict[str, Any] = {}
     dro_log: list[dict[str, Any]] = []
     stage2_param_names = (
         "core.blocks.0.bcast_w", "core.blocks.0.ar_", "core.lora_", "core.step_phi_mlp",
@@ -1177,7 +1202,7 @@ def main() -> None:
 
         is_stage2 = step >= stage2_start
         if step == stage2_start:
-            model.load_state_dict({k: v.to(device) for k, v in best_p2_sd.items()})
+            model.load_state_dict({k: v.to(device) for k, v in best_p2a_sd.items()})
             if val_sel_rows:
                 t1_ref_lg = predict_student_v180(
                     model, fcache, [r["text"] for r in val_sel_rows], device, batch_size=eval_bs, outer_steps=1,
@@ -1190,7 +1215,7 @@ def main() -> None:
                 if keep_tr:
                     s2_params.append(p)
             opt2b = _make_adamw([{"params": s2_params, "lr": float(args.p2_lr) * 0.75, "weight_decay": 0.01}], device)
-            print(f"  [v1.8.0-M5 Prefix Freeze] step={step}/{p2_steps}: FROZE T1! Training {len(s2_params)} DreamCore+PNBR tensors (locked={best_p2_obj:.5f})", flush=True)
+            print(f"  [v1.8.0-M5 Prefix Freeze] step={step}/{p2_steps}: FROZE T1! Training {len(s2_params)} DreamCore+PNBR tensors (locked={best_p2a_obj:.5f})", flush=True)
 
         model.train()
         if args.freeze_r0:
@@ -1293,13 +1318,19 @@ def main() -> None:
                 if u_dro is not None:
                     dro_log.append({"step": step, **u_dro})
 
-        eval_every = max(1, p2_steps // 4)
+        eval_every = max(1, p2_steps // 10)
         if step == stage2_start - 1 or step == p2_steps or step % eval_every == 0:
             ev = _eval_quick(r0_only=False, outer_steps=(4 if is_stage2 else 1))
-            if ev["sel_obj"] >= best_p2_obj:
-                best_p2_obj = ev["sel_obj"]
-                best_p2_ev = ev
-                best_p2_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            if not is_stage2:
+                if ev["sel_obj"] >= best_p2a_obj:
+                    best_p2a_obj = ev["sel_obj"]
+                    best_p2a_ev = ev
+                    best_p2a_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            else:
+                if best_p2b_sd is None or ev["sel_obj"] >= best_p2b_obj:
+                    best_p2b_obj = ev["sel_obj"]
+                    best_p2b_ev = ev
+                    best_p2b_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             print(f"  [Phase2{'b-PNBR' if is_stage2 else 'a-T1'} step={step}/{p2_steps}] loss={loss.item():.4f} {ev}", flush=True)
 
     if pool is not None:
@@ -1312,6 +1343,10 @@ def main() -> None:
         t1_frozen_max_diff = float(np.max(np.abs(t1_after_lg - t1_ref_lg)))
         print(f"  [v1.8.0-M5 Prefix Freeze Audit] max |T1_after_2b - T1_locked| = {t1_frozen_max_diff:.2e} | proj={proj_stats}", flush=True)
 
+    # Always keep the best Phase 2b checkpoint (guarantees trained PNBR-R, H7, & halt_utility_head with 0-ULP frozen T1!)
+    best_p2_sd = best_p2b_sd if best_p2b_sd is not None else best_p2a_sd
+    best_p2_obj = best_p2b_obj if best_p2b_sd is not None else best_p2a_obj
+    best_p2_ev = best_p2b_ev if best_p2b_sd is not None else best_p2a_ev
     model.load_state_dict({k: v.to(device) for k, v in best_p2_sd.items()})
     model.core.project_r_echo_and_drv_caps(float(args.r_echo_cap), float(args.drv_fro_cap))
     fp16_master_path = ckpt_dir / f"{args.version}_fp16_master.pt"
@@ -1424,16 +1459,31 @@ def main() -> None:
     ) if args.use_eba_h else {"enabled": False, "formula": "none"}
 
     fit_fused_t4 = apply_crossview_late_fusion(p_fit["logit_ai_r0"], p_fit["logit_ai_t4"], cv_fusion)
-    t_ai = fit_scalar_temperature_v140(fit_fused_t4 - float(cv_fusion.get("prior_shift", 0.0)), y_fit_ai)
-    t_pr = fit_scalar_temperature_v140(p_fit["logit_promo_t4"], y_fit_pr) if y_fit_pr.sum() >= 8 else 1.5
+    # Fit temperature directly on `fit_fused_t4` (already natural-prior centered; NEVER subtract negative prior_shift!)
+    t_ai = fit_scalar_temperature_v140(fit_fused_t4, y_fit_ai)
+    pi_cal_ai = float(np.mean(y_fit_ai >= 0.5)) if len(y_fit_ai) > 0 else 0.05
     lut_ai_r0 = fit_smooth_ai_lut_v122(np.clip(p_fit["logit_ai_r0"], -30.0, 30.0), y_fit_ai)
-    lut_ai_full = (
-        fit_output_shifted_promo_lut_v122(np.clip(fit_fused_t4 / max(1e-3, t_ai), -30.0, 30.0), y_fit_ai, pi_nat=float(args.eba_pi_nat), shift_damp=0.55)
-        if args.use_eba_h
-        else fit_smooth_ai_lut_v122(np.clip(fit_fused_t4 / max(1e-3, t_ai), -30.0, 30.0), y_fit_ai)
-    )
-    lut_pr_r0 = fit_output_shifted_promo_lut_v122(np.clip(p_fit["logit_promo_r0"], -30.0, 30.0), y_fit_pr) if y_fit_pr.sum() >= 8 else None
-    lut_pr_full = fit_output_shifted_promo_lut_v122(np.clip(p_fit["logit_promo_t4"] / max(1e-3, t_pr), -30.0, 30.0), y_fit_pr) if y_fit_pr.sum() >= 8 else None
+    # Apply downward prior-shift ONLY if calibration split is AI-heavier than natural Bilibili (`pi_cal_ai > pi_nat`)!
+    if args.use_eba_h and pi_cal_ai > float(args.eba_pi_nat) * 1.15:
+        lut_ai_full = fit_output_shifted_promo_lut_v122(np.clip(fit_fused_t4 / max(1e-3, t_ai), -30.0, 30.0), y_fit_ai, pi_nat=float(args.eba_pi_nat), shift_damp=0.55)
+    else:
+        lut_ai_full = fit_smooth_ai_lut_v122(np.clip(fit_fused_t4 / max(1e-3, t_ai), -30.0, 30.0), y_fit_ai)
+
+    # Strictly mask Promo temperature & LUT calibration to rows with `has_pr > 0.5` (supplement with val_promo_v11 if small)!
+    pr_fit_m = np.array([float(r.get("has_pr", 0.0)) > 0.5 for r in fit_rows], dtype=bool)
+    pr_lg_r0_cal = p_fit["logit_promo_r0"][pr_fit_m]
+    pr_lg_t4_cal = p_fit["logit_promo_t4"][pr_fit_m]
+    pr_y_cal = y_fit_pr[pr_fit_m]
+    val_pr_extra = corpus.get("val_promo_v11", [])
+    if (not args.smoke_test) and len(val_pr_extra) >= 32:
+        p_vpr = predict_student_v180(model, fcache, [r["text"] for r in val_pr_extra], device, batch_size=eval_bs, outer_steps=4, use_amp=False)
+        pr_lg_r0_cal = np.concatenate([pr_lg_r0_cal, p_vpr["logit_promo_r0"]], axis=0)
+        pr_lg_t4_cal = np.concatenate([pr_lg_t4_cal, p_vpr["logit_promo_t4"]], axis=0)
+        pr_y_cal = np.concatenate([pr_y_cal, np.array([int(float(r.get("y_pr", 0.0)) >= 0.5) for r in val_pr_extra], dtype=np.int32)], axis=0)
+    min_pr_pos = 2 if args.smoke_test else 8
+    t_pr = fit_scalar_temperature_v140(pr_lg_t4_cal, pr_y_cal) if (len(pr_y_cal) >= 16 and pr_y_cal.sum() >= min_pr_pos) else 1.5
+    lut_pr_r0 = fit_output_shifted_promo_lut_v122(np.clip(pr_lg_r0_cal, -30.0, 30.0), pr_y_cal) if (len(pr_y_cal) >= 16 and pr_y_cal.sum() >= min_pr_pos) else None
+    lut_pr_full = fit_output_shifted_promo_lut_v122(np.clip(pr_lg_t4_cal / max(1e-3, t_pr), -30.0, 30.0), pr_y_cal) if (len(pr_y_cal) >= 16 and pr_y_cal.sum() >= min_pr_pos) else None
 
     cert_p_r0 = apply_spline_temp_lut(expit(np.clip(p_cert["logit_ai_r0"], -30.0, 30.0)), lut_ai_r0)
     cert_clens = np.array([len(canonicalize_zero_pii_v150(r["text"])[0]) for r in cert_rows], dtype=np.int64)

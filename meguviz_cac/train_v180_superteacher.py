@@ -86,21 +86,27 @@ def _sample_v180_curriculum_epoch(
 
     out: list[dict[str, Any]] = []
     rng.shuffle(v04_rows)
-    out.extend(v04_rows[: min(v04_cap, len(v04_rows))])
+    out.extend(v04_rows[: min(min(v04_cap, 10000), len(v04_rows))])
+    # 3x real Bilibili AI + 2x short real AI (raises real-Bili share of AI positives from 18% -> ~41%!)
+    out.extend(real_ai)
     out.extend(real_ai)
     out.extend(real_ai)
     out.extend(short_real_ai)
-    out.extend(other_ai)
+    out.extend(short_real_ai)
+    rng.shuffle(other_ai)
+    out.extend(other_ai[: min(20000, len(other_ai))])
     if ml_hu:
         rng.shuffle(ml_hu)
         out.extend(ml_hu[: min(6000, len(ml_hu))])
     if q4_hu_promo:
         rng.shuffle(q4_hu_promo)
-        out.extend(q4_hu_promo[: min(4000, len(q4_hu_promo))])
+        out.extend(q4_hu_promo[: min(5000, len(q4_hu_promo))])
 
     if t0_hu and (real_ai or other_ai):
-        ai_src = real_ai + other_ai
+        # Prioritize real Bilibili AI in online H-A / A-H / H-A-H splices so splice style matches wild Bilibili!
+        ai_src = (real_ai * 4 + other_ai[: min(8000, len(other_ai))]) if real_ai else other_ai
         rng.shuffle(t0_hu)
+        rng.shuffle(ai_src)
         n_splice = min(5000, len(t0_hu), len(ai_src))
         for i in range(n_splice):
             h_txt = t0_hu[i]["text"][:160]
@@ -117,7 +123,7 @@ def _sample_v180_curriculum_epoch(
             out.append({**t0_hu[i], "text": txt_neg, "is_hybrid_mixed": False, "has_quoted_ai": (i % 2 == 1), "y_ai": 0.0, "has_ai": 1.0, "has_pr": 0.0})
 
     rem = max(0, epoch_size - len(out))
-    n_t0_h = min(len(t0_hu), int(rem * 0.55))
+    n_t0_h = min(len(t0_hu), int(rem * 0.62))
     n_t1_h = min(len(t1_hu), rem - n_t0_h)
     rng.shuffle(t0_hu)
     rng.shuffle(t1_hu)
@@ -164,13 +170,18 @@ def _make_dynamic_token_batches(
     return batches
 
 
-def _tcbr_loss(logits: torch.Tensor, y: torch.Tensor, has_ai: torch.Tensor, trust_w: torch.Tensor, temp: float = 1.5) -> torch.Tensor:
+def _tcbr_loss(logits: torch.Tensor, y: torch.Tensor, has_ai: torch.Tensor, trust_w: torch.Tensor, cap: float = 2.5) -> torch.Tensor:
+    """Calibration-preserving bounded BCE for untrusted T1 negatives + Diamond Gold trust weighting.
+
+    For confident humans (`bce < 0.5`), `cap * tanh(bce / cap) ~= bce` (ZERO negative logit distortion!).
+    For mislabeled T1 negatives where model strongly sees AI (`bce > 3.0`), gradient smoothly saturates to ~0!
+    """
     bce = F.binary_cross_entropy_with_logits(logits, y, reduction="none")
-    is_neg = (y <= 0.25) & (trust_w < 0.95)
-    u = logits.clamp(-10.0, 10.0)
-    bounded = 4.0 * temp * torch.sigmoid(u / temp)
-    per = torch.where(is_neg, 0.5 * bce + 0.5 * bounded, bce)
-    return (per * has_ai).sum() / has_ai.sum().clamp_min(1.0)
+    is_untrusted_neg = (y <= 0.25) & (trust_w < 0.95)
+    bounded = float(cap) * torch.tanh(bce / float(cap))
+    per = torch.where(is_untrusted_neg, bounded, bce)
+    w = has_ai * trust_w.clamp(0.65, 1.35)
+    return (per * w).sum() / w.sum().clamp_min(1.0)
 
 
 def _rec_at_p(y_b: np.ndarray, s_b: np.ndarray, tp: float) -> float:
@@ -552,7 +563,8 @@ def _run_teacher_stage(
                 lp = out["logit_promo"].float()
                 loss = _tcbr_loss(la, y_ai_c, has_ai_c, tw_c)
                 if float(has_pr_c.sum().item()) > 0.5:
-                    loss = loss + 0.55 * (F.binary_cross_entropy_with_logits(lp, y_pr_c, reduction="none") * has_pr_c).sum() / has_pr_c.sum().clamp_min(1.0)
+                    w_pr = has_pr_c * torch.where(y_pr_c >= 0.5, torch.full_like(y_pr_c, 1.8), torch.ones_like(y_pr_c))
+                    loss = loss + 0.55 * (F.binary_cross_entropy_with_logits(lp, y_pr_c, reduction="none") * w_pr).sum() / w_pr.sum().clamp_min(1.0)
                 if hook_handle is not None and len(h7_captured) >= 2:
                     p1 = model.pool_tokens(h7_captured[0], mask_c, pool_mask=pmask_c)
                     p2 = model.pool_tokens(h7_captured[1], mask_c, pool_mask=pmask_c)
@@ -570,6 +582,27 @@ def _run_teacher_stage(
             else:
                 ls.backward()
             return float(loss.detach().item())
+
+        # Stratified fast validation slice from cal_fit (~3,000 rows, ~3-4s on 96 GB Blackwell) for anti-overfit checkpoint/soup selection!
+        val_rng = random.Random(seed + 555)
+        cf_p = [r for r in cal_fit if float(r.get("y_ai", 0.0)) >= 0.5]
+        cf_n = [r for r in cal_fit if float(r.get("y_ai", 0.0)) < 0.5]
+        val_rng.shuffle(cf_p); val_rng.shuffle(cf_n)
+        val_sub = cf_p[: (24 if args.smoke_test else len(cf_p))] + cf_n[: (48 if args.smoke_test else 2652)]
+        val_txts = [r["text"] for r in val_sub]
+        val_y = np.array([int(float(r.get("y_ai", 0.0)) >= 0.5) for r in val_sub], dtype=np.int32)
+        ck_snaps: list[tuple[float, str, dict[str, torch.Tensor]]] = []
+
+        def _snap_eval(tag: str) -> None:
+            if len(val_txts) < 16 or int(val_y.sum()) == 0:
+                ck_snaps.append((0.0, tag, model.trainable_state_dict(to_cpu=True)))
+                return
+            va, _ = _fast_predict_dual_async(model, tokenizer, val_txts, device, max_len, head_len, amp_dtype, prefix_ids, max_tokens=inf_max_tok, max_bs=inf_max_bs)
+            ev = _eval_vec(val_y, va)
+            sc = 0.50 * ev["pr"] + 0.25 * ev["r95"] + 0.25 * ev["r99"]
+            print(f"  [v1.8.0-ST {key} VAL {tag}] sel={sc:.4f} PR={ev['pr']} ROC={ev['roc']} R95={ev['r95']} R99={ev['r99']}", flush=True)
+            ck_snaps.append((sc, tag, model.trainable_state_dict(to_cpu=True)))
+            model.train()
 
         try:
             for ep in range(epochs):
@@ -643,15 +676,28 @@ def _run_teacher_stage(
                             loss_cnt = 0
 
                         if ep == epochs - 1 and bi == n_batches // 2:
-                            half_ep_sd = model.trainable_state_dict(to_cpu=True)
+                            _snap_eval(f"ep{ep+0.5:.1f}")
+                _snap_eval(f"ep{ep+1:.1f}")
         finally:
             if hook_handle is not None:
                 hook_handle.remove()
 
-        if half_ep_sd is not None:
-            cur_sd = model.trainable_state_dict(to_cpu=True)
-            soup_sd = {k: (0.65 * cur_sd[k].float() + 0.35 * half_ep_sd[k].float()).to(cur_sd[k].dtype) for k in cur_sd}
+        # Select strictly best among individual snapshots and top-2 same-basin soup on cal_fit_3k!
+        if len(ck_snaps) >= 2:
+            ck_snaps.sort(key=lambda x: x[0], reverse=True)
+            best_sc, best_tag, best_sd = ck_snaps[0]
+            s1, s2 = ck_snaps[0][2], ck_snaps[1][2]
+            soup_sd = {k: (0.60 * s1[k].float() + 0.40 * s2[k].float()).to(s1[k].dtype) for k in s1}
             model.load_trainable_state_dict(soup_sd)
+            if len(val_txts) >= 16 and int(val_y.sum()) > 0:
+                va_s, _ = _fast_predict_dual_async(model, tokenizer, val_txts, device, max_len, head_len, amp_dtype, prefix_ids, max_tokens=inf_max_tok, max_bs=inf_max_bs)
+                ev_s = _eval_vec(val_y, va_s)
+                sc_s = 0.50 * ev_s["pr"] + 0.25 * ev_s["r95"] + 0.25 * ev_s["r99"]
+                print(f"  [v1.8.0-ST {key} SOUP({ck_snaps[0][1]}+{ck_snaps[1][1]})] sel={sc_s:.4f} vs best({best_tag})={best_sc:.4f}", flush=True)
+                if sc_s < best_sc:
+                    model.load_trainable_state_dict(best_sd)
+        elif len(ck_snaps) == 1:
+            model.load_trainable_state_dict(ck_snaps[0][2])
 
         # Save LoRA/head checkpoint IMMEDIATELY before merging so --resume can reload cleanly!
         torch.save({"trainable_state_dict": model.trainable_state_dict(to_cpu=True)}, ckpt_path)
@@ -674,13 +720,14 @@ def _run_teacher_stage(
     c1_diff = float(abs(c1_la[0] - c1_la[1]))
     assert c1_diff == 0.0, f"C1 Zero-PII failed for {key}: {c1_diff}"
 
-    # Score cal_fit & cal_cert & full 442K pool
+    # Score cal_fit & cal_cert & full 442K pool (strictly masking Promo temp calibration to `has_pr > 0.5`!)
     fit_ai, fit_pr = _fast_predict_dual_async(model, tokenizer, [r["text"] for r in cal_fit], device, max_len, head_len, amp_dtype, prefix_ids, max_tokens=inf_max_tok, max_bs=inf_max_bs, log_tag=f"{key}-cal_fit")
     cert_ai, cert_pr = _fast_predict_dual_async(model, tokenizer, [r["text"] for r in cal_cert], device, max_len, head_len, amp_dtype, prefix_ids, max_tokens=inf_max_tok, max_bs=inf_max_bs, log_tag=f"{key}-cal_cert")
     y_fit_ai = np.array([int(r["y_ai"] >= 0.5) for r in cal_fit], dtype=np.int32)
-    y_fit_pr = np.array([int(r["y_pr"] >= 0.5) for r in cal_fit], dtype=np.int32)
+    pr_fit_m = np.array([float(r.get("has_pr", 0.0)) > 0.5 for r in cal_fit], dtype=bool)
+    y_fit_pr = np.array([int(r.get("y_pr", 0.0) >= 0.5) for r in cal_fit], dtype=np.int32)
     t_ai = float(fit_scalar_temperature_v140(fit_ai, y_fit_ai))
-    t_pr = float(fit_scalar_temperature_v140(fit_pr, y_fit_pr)) if y_fit_pr.sum() >= 8 else 1.5
+    t_pr = float(fit_scalar_temperature_v140(fit_pr[pr_fit_m], y_fit_pr[pr_fit_m])) if (pr_fit_m.any() and y_fit_pr[pr_fit_m].sum() >= 8) else 1.5
 
     npz_dict: dict[str, np.ndarray] = {
         "fit_ai": fit_ai, "fit_pr": fit_pr, "cert_ai": cert_ai, "cert_pr": cert_pr,
