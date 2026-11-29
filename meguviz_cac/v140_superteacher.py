@@ -401,6 +401,14 @@ class LoRALinearV140(nn.Module):
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5.0))
         self.merged = False
 
+    @property
+    def weight(self) -> nn.Parameter:
+        return self.base.weight
+
+    @property
+    def bias(self) -> nn.Parameter | None:
+        return self.base.bias
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_in = x
         if not torch.is_autocast_enabled() and x_in.dtype != self.base.weight.dtype:
@@ -445,7 +453,7 @@ def inject_lora_v140(
     for parent_name, parent in list(module.named_modules()):
         # Never wrap vision towers, MoE experts, or mHC/message-gate routing heads!
         pnl = parent_name.lower()
-        if any(skip in pnl for skip in ("visual", "vision", "mhc", "hyper_conn", "router", "experts", "relative_position")):
+        if any(skip in pnl for skip in ("visual", "vision", "mhc", "hyper_conn", "message_gate", "router", "experts", "relative_position")):
             continue
         parent_leaf = parent_name.split(".")[-1] if parent_name else ""
         for child_name, child in list(parent.named_children()):
@@ -623,7 +631,7 @@ class UniversalDualAxisSuperTeacherV140(nn.Module):
                         swa_head_dim=32, swa_num_attention_heads=4, swa_num_key_value_heads=2,
                         local_layer_ids=[0, 1, 2, 3, 4], n_layers_per_attn_res_block=2,
                         n_routed_experts=4, num_experts_per_tok=2, intermediate_size=64,
-                        loop_config={"core_start": 2, "core_end": 4, "num_passes": 3, "gate_rank": 16, "is_varloop": False},
+                        loop_config={"core_start": 2, "core_end": 4, "num_passes": 3, "gate_rank": 64, "is_varloop": False},
                     )
                     self.encoder = m_ink.Inkling2LoopTextModel(cfg)
                     h_dim = int(cfg.hidden_size)
