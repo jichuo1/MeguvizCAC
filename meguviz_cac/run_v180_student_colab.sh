@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# MeguvizCAC v1.8.0-MesospherePrime 3-Track Runner on Colab G4 (NVIDIA RTX PRO 6000 Blackwell 96 GB)
+#
+#   Track 1 (`v1.8.0-Base`):  Born-Again R0-Turbo v2 (H=160) + H=256/FFN=640/d_kv=128 + B2b + H7 + DynaSeam-v2
+#   Track 2 (`v1.8.0-Prime`): Flagship! Born-Again R0-Turbo v2 (H=160) + H=288/FFN=640/d_kv=128 + B2b + H7 + DynaSeam-v2
+#   Track 3 (`v1.8.0-R0Max`): R0-Heavy Ablation! R0-Turbo Max (H=192, 64K/32K) + H=256/FFN=640/d_kv=128 + B2b + H7
+#
+# Zero `nohup`, pure LF, reuses content-hash-keyed Rust v4 wheel cache + `v180_superteacher/` + `v180_data/`.
+set -euo pipefail
+
+REPO_DIR="${REPO_DIR:-/content/MeguvizCAC}"
+V11_DATA_DIR="${V11_DATA_DIR:-/content/v11_data}"
+V123_BUNDLE_DIR="${V123_BUNDLE_DIR:-/content/v123_bundle}"
+DRIVE_ROOT="${DRIVE_ROOT:-/content/drive/MyDrive/MeguvizCAC}"
+V07_DRIVE_DIR="${V07_DRIVE_DIR:-$DRIVE_ROOT/v070_omniveritas}"
+V11_DRIVE_DIR="${V11_DRIVE_DIR:-$DRIVE_ROOT/v110_omniguard}"
+V161_DATA_DIR="${V161_DATA_DIR:-$DRIVE_ROOT/v161_data}"
+V161_DRIVE_OUT="${V161_DRIVE_OUT:-$DRIVE_ROOT/v161_production}"
+V180_DATA_DIR="${V180_DATA_DIR:-$DRIVE_ROOT/v180_data}"
+V180_ST_DIR="${V180_ST_DIR:-$DRIVE_ROOT/v180_superteacher}"
+V180_DRIVE_OUT="${V180_DRIVE_OUT:-$DRIVE_ROOT/v180_production}"
+WHEEL_DIR="${WHEEL_DIR:-$DRIVE_ROOT/wheels}"
+
+WORK_ROOT="${WORK_ROOT:-/content/out_v180}"
+OUT_BASE="$WORK_ROOT/v1.8.0-Base"
+OUT_PRIME="$WORK_ROOT/v1.8.0-Prime"
+OUT_R0MAX="$WORK_ROOT/v1.8.0-R0Max"
+SHARED_R0_V180="${SHARED_R0_V180:-$V180_DRIVE_OUT/shared_r0_v180_turbo.pt}"
+SHARED_CHARLM="${SHARED_CHARLM:-$V161_DRIVE_OUT/shared_oof_charlm_v161.pkl}"
+LOG_DRIVER="${LOG_DRIVER:-/content/log_v180_student_driver.txt}"
+
+BS="${BS:-256}"
+EVAL_BS="${EVAL_BS:-512}"
+P1_STEPS="${P1_STEPS:-3200}"
+P2_STEPS="${P2_STEPS:-4200}"
+P2_LR="${P2_LR:-1.0e-3}"
+P3_QAT_STEPS="${P3_QAT_STEPS:-320}"
+SEED="${SEED:-20261229}"
+RUN_TRACK_BASE="${RUN_TRACK_BASE:-1}"
+RUN_TRACK_PRIME="${RUN_TRACK_PRIME:-1}"
+RUN_TRACK_R0MAX="${RUN_TRACK_R0MAX:-0}"
+MPS_PARALLEL="${MPS_PARALLEL:-0}"
+USE_COMPILE="${USE_COMPILE:-1}"
+COMPILE_MODE="${COMPILE_MODE:-default}"
+COMPILE_DYNAMIC="${COMPILE_DYNAMIC:-1}"
+AMP_BF16="${AMP_BF16:-1}"
+PREFETCH_WORKERS="${PREFETCH_WORKERS:-2}"
+
+mkdir -p "$WORK_ROOT" "$OUT_BASE" "$OUT_PRIME" "$OUT_R0MAX" \
+  "$V180_DRIVE_OUT/v1.8.0-Base" "$V180_DRIVE_OUT/v1.8.0-Prime" "$V180_DRIVE_OUT/v1.8.0-R0Max" "$WHEEL_DIR"
+cd "$REPO_DIR"
+export PYTHONUNBUFFERED=1
+export TOKENIZERS_PARALLELISM=true
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
+
+# 0. Ensure Python export/runtime deps on fresh Colab VM
+if ! python3 -c "import onnx, onnxruntime, onnxscript, tokenizers, scipy, sklearn" >/dev/null 2>&1; then
+  echo "[$(date +%H:%M:%S)] Installing missing Python deps..." | tee -a "$LOG_DRIVER"
+  pip install -q onnx onnxruntime onnxscript tokenizers
+fi
+
+# 1. Content-hash-keyed Rust `_meguviz_rs` v4 wheel cache
+RUST_SHA8="$(cat "$REPO_DIR/meguviz_native/Cargo.toml" "$REPO_DIR/meguviz_native/src/lib.rs" | sha256sum | cut -c1-8)"
+PY_TAG="$(python3 -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')"
+RUST_CACHE_DIR="$WHEEL_DIR/$RUST_SHA8"
+CUR_RS_SHA="$(cat /tmp/.meguviz_rs_sha8 2>/dev/null || true)"
+if [ "$CUR_RS_SHA" != "$RUST_SHA8" ] || ! python3 -c "import _meguviz_rs; assert hasattr(_meguviz_rs, 'extract_v170_uisr_and_surf_batch_rs') and hasattr(_meguviz_rs.RustOOFCharLMSet, 'extract_v170_ph16_batch')" >/dev/null 2>&1; then
+  mkdir -p "$RUST_CACHE_DIR"
+  CACHED_WHL="$(ls -1t "$RUST_CACHE_DIR"/meguviz_native-*-"${PY_TAG}"-*x86_64.whl 2>/dev/null | head -n 1 || true)"
+  if [ -n "$CACHED_WHL" ]; then
+    echo "[$(date +%H:%M:%S)] Installing cached Rust wheel (sha8=$RUST_SHA8): $CACHED_WHL" | tee -a "$LOG_DRIVER"
+    pip install -q --no-deps --force-reinstall "$CACHED_WHL"
+  else
+    echo "[$(date +%H:%M:%S)] Building Rust _meguviz_rs v4 wheel (sha8=$RUST_SHA8)..." | tee -a "$LOG_DRIVER"
+    if ! command -v cargo >/dev/null 2>&1; then
+      curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      export PATH="$HOME/.cargo/bin:$PATH"
+    fi
+    pip install -q maturin
+    TMP_WHL_DIR="$(mktemp -d)"
+    maturin build --release --manifest-path "$REPO_DIR/meguviz_native/Cargo.toml" -i "$(which python3)" -o "$TMP_WHL_DIR"
+    BUILT_WHL="$(ls -1t "$TMP_WHL_DIR"/meguviz_native-*-"${PY_TAG}"-*x86_64.whl | head -n 1)"
+    cp -f "$BUILT_WHL" "$RUST_CACHE_DIR/"
+    rm -rf "$TMP_WHL_DIR"
+    pip install -q --no-deps --force-reinstall "$RUST_CACHE_DIR/$(basename "$BUILT_WHL")"
+  fi
+  echo "$RUST_SHA8" > /tmp/.meguviz_rs_sha8
+fi
+
+# 2. Stage local fast SSD copies of bundles & v1.8.0 Super-Teacher pool + 40K Video-Guarded Cal pack
+V11_BUNDLE_ZIP="${V11_BUNDLE_ZIP:-$V11_DRIVE_DIR/v11_omniguard_all_data_bundle.zip}"
+if [ ! -f "$V11_DATA_DIR/v11_wave2_longform_gold_1200.jsonl.gz" ] && [ -f "$V11_BUNDLE_ZIP" ]; then
+  mkdir -p "$V11_DATA_DIR"
+  python3 -c "import zipfile; zipfile.ZipFile('$V11_BUNDLE_ZIP').extractall('$V11_DATA_DIR')"
+fi
+
+for zcand in "$V161_DATA_DIR/v123_all_gold_sibling_and_delta_bundle.zip" "$DRIVE_ROOT/v123_all_gold_sibling_and_delta_bundle.zip"; do
+  if [ -f "$zcand" ] && [ ! -d "$V123_BUNDLE_DIR/sibling" ]; then
+    mkdir -p "$V123_BUNDLE_DIR"
+    python3 -c "import zipfile; zipfile.ZipFile('$zcand').extractall('$V123_BUNDLE_DIR')"
+    break
+  fi
+done
+
+LOCAL_ST_POOL="/content/v180_superteacher_distill_pool.jsonl.gz"
+LOCAL_CAL_40K="/content/v180_cal_vidguard_40k.jsonl.gz"
+[ ! -f "$LOCAL_ST_POOL" ] && [ -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" ] && cp -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" "$LOCAL_ST_POOL"
+[ ! -f "$LOCAL_CAL_40K" ] && [ -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" ] && cp -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" "$LOCAL_CAL_40K"
+
+TOK_PATH="$V07_DRIVE_DIR/v0.7.0-r2-omniveritas-b4_bili_picky_bpe_12k.json"
+[ ! -f "$TOK_PATH" ] && TOK_PATH="$V11_DRIVE_DIR/bili_picky_bpe_12k.json"
+[ ! -f "$TOK_PATH" ] && TOK_PATH="$V07_DRIVE_DIR/bili_picky_bpe_12k.json"
+[ ! -f "$TOK_PATH" ] && TOK_PATH="$REPO_DIR/scratch/v160_r1_smoke/bili_picky_bpe_12k.json"
+
+COMMON_ARGS=(
+  --sibling-dir "$V123_BUNDLE_DIR/sibling"
+  --gold-v2-dir "$V123_BUNDLE_DIR/gold_v2"
+  --wave3-dir "$V123_BUNDLE_DIR/gold_v2"
+  --v11-data-dir "$V11_DATA_DIR"
+  --delta-dir "$V123_BUNDLE_DIR/delta"
+  --v07-tokenizer "$TOK_PATH"
+  --charlm-cache "$SHARED_CHARLM"
+  --batch-size "$BS"
+  --eval-batch-size "$EVAL_BS"
+  --p1-steps "$P1_STEPS"
+  --p2-steps "$P2_STEPS"
+  --p2-lr "$P2_LR"
+  --p3-qat-steps "$P3_QAT_STEPS"
+  --freeze-r0
+  --auto-ship-gate
+  --use-b2b-hopfield
+  --use-m6-ph
+  --use-m7-cnma-uisr
+  --use-discourse-ops
+  --lardo-w8-core
+  --use-tcbr-r
+  --use-er-dro-r
+  --use-eba-h
+  --fit-titanguard
+  --iut-alpha-max 0.015
+  --iut-max-fnr-stratum 0.015
+  --prefetch-workers "$PREFETCH_WORKERS"
+  --seed "$SEED"
+)
+[ -f "$LOCAL_ST_POOL" ] && COMMON_ARGS+=(--v180-distill-pool "$LOCAL_ST_POOL")
+[ -f "$LOCAL_CAL_40K" ] && COMMON_ARGS+=(--v180-cal-pack "$LOCAL_CAL_40K")
+[ "$USE_COMPILE" = "1" ] && COMMON_ARGS+=(--compile --compile-mode "$COMPILE_MODE")
+[ "$COMPILE_DYNAMIC" = "1" ] && COMMON_ARGS+=(--compile-dynamic) || COMMON_ARGS+=(--no-compile-dynamic)
+[ "$AMP_BF16" = "1" ] && COMMON_ARGS+=(--amp-bf16) || COMMON_ARGS+=(--no-amp-bf16)
+
+sync_track() {
+  local ver="$1"
+  local src="$2"
+  local dst="$V180_DRIVE_OUT/$ver"
+  mkdir -p "$dst"
+  cp -f "$src/metrics-${ver}.json" "$dst/" || true
+  cp -f "$src/${ver}_fp16_master.pt" "$dst/" || true
+  cp -f "$src/meguvizcac-${ver}-bootable-v10-prime.zip" "$dst/" || true
+  cp -f "$src/meguvizcac-${ver}-4stage-onnx-fp32exact.zip" "$dst/" || true
+  # Package single-file full archive for 1-click download & local blind showdown
+  python3 - "$src" "$dst/meguvizcac-${ver}-full.zip" <<'PYZIP'
+import sys, zipfile
+from pathlib import Path
+src, out_z = Path(sys.argv[1]), Path(sys.argv[2])
+keep = (".mgvz", ".json", ".bin", ".onnx")
+with zipfile.ZipFile(out_z, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for p in sorted(src.iterdir()):
+        if p.is_file() and p.suffix in keep:
+            zf.write(p, arcname=p.name)
+PYZIP
+  echo "[$(date +%H:%M:%S)] Synced $ver -> $dst (incl. meguvizcac-${ver}-full.zip)" | tee -a "$LOG_DRIVER"
+}
+
+run_track() {
+  local ver="$1"
+  local arch="$2"
+  local out_d="$3"
+  shift 3
+  echo "[$(date +%H:%M:%S)] === Launching $ver (arch=$arch) ===" | tee -a "$LOG_DRIVER"
+  python3 -u -m meguviz_cac.train_v180_mesosphere_prime \
+    "${COMMON_ARGS[@]}" \
+    --version "$ver" \
+    --arch "$arch" \
+    --out "$out_d" \
+    --checkpoint-dir "$out_d" \
+    "$@" 2>&1 | tee "$WORK_ROOT/log_${ver}.txt"
+  sync_track "$ver" "$out_d"
+}
+
+# Track 1: `v1.8.0-Base` (trains & saves shared R0-Turbo v2 `H=160` if not yet on Drive!)
+if [ "$RUN_TRACK_BASE" = "1" ]; then
+  if [ -f "$SHARED_R0_V180" ]; then
+    run_track "v1.8.0-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180"
+  else
+    run_track "v1.8.0-Base" "base" "$OUT_BASE" --save-r0-ckpt "$SHARED_R0_V180"
+  fi
+fi
+
+# Track 2 (`v1.8.0-Prime`) + Track 3 (`v1.8.0-R0Max`): sequential or 96 GB CUDA MPS parallel!
+if [ "$MPS_PARALLEL" = "1" ] && [ "$RUN_TRACK_PRIME" = "1" ] && [ "$RUN_TRACK_R0MAX" = "1" ]; then
+  echo "[$(date +%H:%M:%S)] Launching Prime + R0Max in parallel (96 GB Blackwell MPS)..." | tee -a "$LOG_DRIVER"
+  R0_PRIME_ARGS=()
+  [ -f "$SHARED_R0_V180" ] && R0_PRIME_ARGS=(--init-r0-ckpt "$SHARED_R0_V180") || R0_PRIME_ARGS=(--save-r0-ckpt "$SHARED_R0_V180")
+  run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" "${R0_PRIME_ARGS[@]}" &
+  PID_P=$!
+  run_track "v1.8.0-R0Max" "r0max" "$OUT_R0MAX" &
+  PID_R=$!
+  wait "$PID_P" "$PID_R"
+else
+  if [ "$RUN_TRACK_PRIME" = "1" ]; then
+    if [ -f "$SHARED_R0_V180" ]; then
+      run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180"
+    else
+      run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" --save-r0-ckpt "$SHARED_R0_V180"
+    fi
+  fi
+  if [ "$RUN_TRACK_R0MAX" = "1" ]; then
+    run_track "v1.8.0-R0Max" "r0max" "$OUT_R0MAX"
+  fi
+fi
+
+# Combined v1.8.0 Scoreboard
+python3 - <<'PY' "$V180_DRIVE_OUT"
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+board = {}
+for ver in ("v1.8.0-Base", "v1.8.0-Prime", "v1.8.0-R0Max"):
+    mp = root / ver / f"metrics-{ver}.json"
+    if mp.is_file():
+        d = json.loads(mp.read_text(encoding="utf-8"))
+        board[ver] = {
+            "arch": d.get("arch"), "params": d.get("total_params"),
+            "bootable_mib": d.get("export", {}).get("bootable_mib"),
+            "forb_ops": d.get("export", {}).get("forbidden_ops_total"),
+            "ci": f"{d.get('v180_ci_gates', {}).get('passed_count')}/{d.get('v180_ci_gates', {}).get('total_count')}",
+            "r0_obj": d.get("phase1_r0_best_obj"), "p2_val": d.get("phase2_best_val"),
+            "winner": d.get("v180_config", {}).get("auto_ship_winner"),
+            "elapsed_s": d.get("elapsed_seconds"),
+        }
+(root / "v180_comparison.json").write_text(json.dumps(board, ensure_ascii=False, indent=2), encoding="utf-8")
+print("[v1.8.0 Scoreboard]", json.dumps(board, ensure_ascii=False, indent=2))
+PY
