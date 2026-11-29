@@ -523,24 +523,15 @@ def _run_teacher_stage(
     # Auto-tuned dynamic token-budget config for 96 GB Blackwell G4 vs 80 GB A100 (ZERO OOM, max Tensor-Core saturation!)
     total_vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
     is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
-    # With Triton `flash-linear-attention` installed, SenseNova-Loop-9B runs `grad_ckpt=False` cleanly at ~48 GB VRAM (~1.45x faster!);
-    # if `fla` is unavailable or for 26.4B Inkling-2-Mini (53 GB weights), keep `grad_ckpt=True`!
-    has_fla = False
-    try:
-        import fla  # noqa: F401
-        has_fla = True
-    except Exception:
-        has_fla = False
-    use_grad_ckpt = (not args.smoke_test) and (key == "inkling2_mini" or (key == "sensenova_loop_9b" and not has_fla))
+    # Both 9B (56 eff layers w/ FP32 mHC residual streams) and 26.4B Inkling-2-Mini MUST use grad_ckpt=True on 80-96GB;
+    # with grad_ckpt=True, 9B only uses ~28-40 GB so we saturate Tensor Cores with huge single-pass batches (max_tok=16384, max_bs=128)!
+    use_grad_ckpt = (not args.smoke_test) and (key in ("sensenova_loop_9b", "inkling2_mini"))
     if use_grad_ckpt:
         model.enable_gradient_checkpointing()
     if args.smoke_test:
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 1024, 8, 2048, 32, 8
     elif key == "sensenova_loop_9b":
-        if use_grad_ckpt:
-            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (8192, 64, 24576, 256, 128) if is_80g_tier else (12288, 96, 32768, 320, 128)
-        else:
-            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (4096, 48, 24576, 256, 128) if is_80g_tier else (6144, 64, 32768, 320, 128)
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (16384, 128, 32768, 256, 128) if is_80g_tier else (20480, 128, 40960, 320, 128)
     elif key == "inkling2_mini":
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 64, 16384, 160, 128) if is_80g_tier else (10240, 80, 32768, 256, 128)
     else:
