@@ -536,7 +536,11 @@ def _run_teacher_stage(
     elif key == "gemma4_31b":
         # 31.3B dense (~56.4 GB text-only BF16): compact train tokens + frame-clean OOM halving fits 80 GB A100 cleanly!
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (4096, 48, 16384, 128, 128) if is_80g_tier else (8192, 64, 24576, 192, 128)
-    elif key == "gemma4_12b":
+    elif key in ("mistral_small_24b", "ernie45_21b_moe"):
+        # 21.9B-24.0B (~44-47 GB BF16): spacious 30+ GB headroom on A100 80 GB!
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (8192, 64, 20480, 160, 128) if is_80g_tier else (12288, 96, 32768, 256, 128)
+    elif key in ("gemma4_12b", "nemotron_nano_12b", "phi4_14b"):
+        # 12B-14.7B dense/hybrid-SSM (~24-29 GB BF16)
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (12288, 96, 24576, 192, 128) if is_80g_tier else (16384, 128, 32768, 256, 128)
     elif key in ("embeddinggemma_2", "mmbert_base", "bge_m3"):
         # Sub-1B Full-FT bidirectional encoders: massive single-pass batches saturate A100 Tensor Cores (~10-15 min total!)

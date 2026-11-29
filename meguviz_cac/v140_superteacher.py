@@ -271,6 +271,70 @@ SUPERTEACHER_BACKBONES_V140: dict[str, dict[str, Any]] = {
         "lora_alpha": 64,
         "grad_ckpt": True,
     },
+    "nemotron_nano_12b": {
+        "hf_name": "nvidia/NVIDIA-Nemotron-Nano-12B-v2",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.24 `nemotron_h` Hybrid Mamba-2 + Attention!
+        "param_tag": "12.3B-62L-NemotronH-Mamba2-SSM",
+        "batch_size": 24,
+        "grad_accum": 5,
+        "eval_batch_size": 128,
+        "backbone_lr": 8.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
+    "mistral_small_24b": {
+        "hf_name": "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.24 `mistral3` -> unwraps pure 23.5B text tower!
+        "param_tag": "24.0B-40L-Mistral3.2-Dense",
+        "batch_size": 16,
+        "grad_accum": 8,
+        "eval_batch_size": 96,
+        "backbone_lr": 6.5e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
+    "ernie45_21b_moe": {
+        "hf_name": "baidu/ERNIE-4.5-21B-A3B-PT",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.24 `ernie4_5_moe` 64-Expert Chinese MoE!
+        "param_tag": "21.9B-3BAct-28L-ERNIE4.5-MoE",
+        "batch_size": 24,
+        "grad_accum": 5,
+        "eval_batch_size": 160,
+        "backbone_lr": 8.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
+    "phi4_14b": {
+        "hf_name": "microsoft/phi-4",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.24 `phi3` (fused qkv_proj + gate_up_proj!)
+        "param_tag": "14.7B-40L-Phi4-Synthetic-Dense",
+        "batch_size": 24,
+        "grad_accum": 5,
+        "eval_batch_size": 128,
+        "backbone_lr": 7.5e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
 }
 
 DEFAULT_MODELS_V140 = "electra_large,bge_m3,sensenova_loop_9b"
@@ -278,15 +342,17 @@ DEFAULT_MODELS_V140 = "electra_large,bge_m3,sensenova_loop_9b"
 CAUSAL_TASK_PREFIX_V140 = "判断评论是否为AI生成或商业推广：\n"
 
 LORA_TARGET_LEAF_NAMES_V140 = frozenset({
-    # Standard Full-Attention & FFN projections
+    # Standard Full-Attention & FFN projections (incl. fused Phi-4 `qkv_proj` & `gate_up_proj`)
     "q_proj",
     "k_proj",
     "v_proj",
     "o_proj",
+    "qkv_proj",
     "gate_proj",
     "up_proj",
+    "gate_up_proj",
     "down_proj",
-    # Hybrid Linear-Attention / Gated-DeltaNet projections (SenseNova-Loop-9B!)
+    # Hybrid Linear-Attention / Gated-DeltaNet / Mamba-2 SSM projections (SenseNova-Loop-9B + Nemotron-H!)
     "in_proj",
     "in_proj_qkv",
     "in_proj_qkvz",
@@ -683,8 +749,8 @@ def _load_automodel_safe(
         if am_i2t is not None:
             loaders.append(am_i2t)
         loaders.extend([AutoModel, AutoModelForCausalLM])
-    elif m_type in ("gemma4", "gemma4_unified", "embedding_gemma2"):
-        # Multimodal Gemma4 / EmbeddingGemma2: prefer AutoModel (no lm_head!) or MultimodalLM -> unwrap pure text tower!
+    elif m_type in ("gemma4", "gemma4_unified", "embedding_gemma2", "mistral3"):
+        # Multimodal Gemma4 / EmbeddingGemma2 / Mistral3: prefer AutoModel (no lm_head!) -> unwrap pure text tower!
         loaders.append(AutoModel)
         if am_mm is not None:
             loaders.append(am_mm)
