@@ -497,13 +497,14 @@ def _run_teacher_stage(
     # Auto-tuned dynamic token-budget config for 96 GB Blackwell G4 vs 80 GB A100 (ZERO OOM, max Tensor-Core saturation!)
     total_vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
     is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
-    use_grad_ckpt = bool(key == "inkling2_mini") and (not args.smoke_test)
+    # Enable gradient checkpointing for BOTH 9B (56 eff layers w/ Gated-DeltaNet) and 26.4B Inkling-2-Mini -> ~28-60 GB peak!
+    use_grad_ckpt = bool(key in ("sensenova_loop_9b", "inkling2_mini")) and (not args.smoke_test)
     if use_grad_ckpt:
         model.enable_gradient_checkpointing()
     if args.smoke_test:
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 1024, 8, 2048, 32, 8
     elif key == "sensenova_loop_9b":
-        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 48, 24576, 256, 128) if is_80g_tier else (8192, 64, 32768, 320, 128)
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (8192, 64, 24576, 256, 128) if is_80g_tier else (12288, 96, 32768, 320, 128)
     elif key == "inkling2_mini":
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 64, 16384, 160, 128) if is_80g_tier else (10240, 80, 32768, 256, 128)
     else:
@@ -644,15 +645,36 @@ def _run_teacher_stage(
                         y_pr_t, has_pr_t, tw_t = y_pr.to(device, non_blocking=True), has_pr.to(device, non_blocking=True), tw.to(device, non_blocking=True)
                         w_sc = float(bsz) / float(target_eff_bs)
 
-                        # OOM-proof forward/backward (auto-halves microbatch if a rare 512-tok batch spikes VRAM!)
+                        # OOM-proof forward/backward (exits exception frame first so autograd graph is 100% freed before halving!)
+                        oom_hit = False
                         try:
                             lv = _fwd_bwd_chunk(ids_t, mask_t, pmask_t, y_ai_t, has_ai_t, y_pr_t, has_pr_t, tw_t, w_sc)
                         except torch.cuda.OutOfMemoryError:
+                            oom_hit = True
+                        if oom_hit:
+                            h7_captured.clear()
+                            gc.collect()
                             torch.cuda.empty_cache()
-                            mid = max(1, bsz // 2)
-                            lv1 = _fwd_bwd_chunk(ids_t[:mid], mask_t[:mid], pmask_t[:mid], y_ai_t[:mid], has_ai_t[:mid], y_pr_t[:mid], has_pr_t[:mid], tw_t[:mid], float(mid) / float(target_eff_bs))
-                            lv2 = _fwd_bwd_chunk(ids_t[mid:], mask_t[mid:], pmask_t[mid:], y_ai_t[mid:], has_ai_t[mid:], y_pr_t[mid:], has_pr_t[mid:], tw_t[mid:], float(bsz - mid) / float(target_eff_bs)) if mid < bsz else lv1
-                            lv = 0.5 * (lv1 + lv2)
+                            sub_bs = max(1, bsz // 2)
+                            lvs: list[float] = []
+                            st_c = 0
+                            while st_c < bsz:
+                                ed_c = min(bsz, st_c + sub_bs)
+                                try:
+                                    lvs.append(_fwd_bwd_chunk(
+                                        ids_t[st_c:ed_c], mask_t[st_c:ed_c], pmask_t[st_c:ed_c],
+                                        y_ai_t[st_c:ed_c], has_ai_t[st_c:ed_c], y_pr_t[st_c:ed_c], has_pr_t[st_c:ed_c], tw_t[st_c:ed_c],
+                                        float(ed_c - st_c) / float(target_eff_bs),
+                                    ))
+                                    st_c = ed_c
+                                except torch.cuda.OutOfMemoryError:
+                                    h7_captured.clear()
+                                    gc.collect()
+                                    torch.cuda.empty_cache()
+                                    if sub_bs <= 1:
+                                        raise
+                                    sub_bs = max(1, sub_bs // 2)
+                            lv = float(np.mean(lvs)) if lvs else 0.0
 
                         loss_sum += lv
                         loss_cnt += 1

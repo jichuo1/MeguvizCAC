@@ -33,7 +33,11 @@ if ! python3 -c "import transformers, accelerate, sentencepiece, scipy, sklearn,
   echo "[$(date +%H:%M:%S)] Installing/upgrading transformers (>=5.24), onnx, onnxruntime, tokenizers & deps..." | tee -a "$LOG_FILE"
   pip install -q -U "transformers>=5.24.0" accelerate sentencepiece protobuf scipy scikit-learn onnx onnxruntime onnxscript tokenizers
 fi
-# Optional fast CUDA causal-conv1d kernel (speeds up BOTH SenseNova-Loop-9B & Inkling-2-Mini ~1.5x; non-fatal!)
+# Optional fast CUDA/Triton kernels: causal-conv1d (9B + Inkling-2-Mini) & flash-linear-attention (3-5x faster 9B Gated-DeltaNet + 5x lower VRAM!)
+if ! python3 -c "import fla" >/dev/null 2>&1; then
+  echo "[$(date +%H:%M:%S)] Installing flash-linear-attention (pure Triton -> 3-5x faster SenseNova-Loop-9B)..." | tee -a "$LOG_FILE"
+  pip install -q flash-linear-attention 2>/dev/null || true
+fi
 if ! python3 -c "import causal_conv1d" >/dev/null 2>&1; then
   pip install -q causal-conv1d --no-build-isolation 2>/dev/null || true
 fi
