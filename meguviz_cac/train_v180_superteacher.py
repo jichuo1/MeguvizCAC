@@ -21,6 +21,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import gzip
+import hashlib
 import json
 import math
 import random
@@ -523,9 +524,7 @@ def _run_teacher_stage(
     # Auto-tuned dynamic token-budget config for 96 GB Blackwell G4 vs 80 GB A100 (ZERO OOM, max Tensor-Core saturation!)
     total_vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
     is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
-    # Both 9B (56 eff layers w/ FP32 mHC residual streams) and 26.4B Inkling-2-Mini MUST use grad_ckpt=True on 80-96GB;
-    # with grad_ckpt=True, 9B only uses ~28-40 GB so we saturate Tensor Cores with huge single-pass batches (max_tok=16384, max_bs=128)!
-    use_grad_ckpt = (not args.smoke_test) and (key in ("sensenova_loop_9b", "inkling2_mini"))
+    use_grad_ckpt = (not args.smoke_test) and bool(spec.get("grad_ckpt", False))
     if use_grad_ckpt:
         model.enable_gradient_checkpointing()
     if args.smoke_test:
@@ -534,8 +533,17 @@ def _run_teacher_stage(
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (16384, 128, 32768, 256, 128) if is_80g_tier else (20480, 128, 40960, 320, 128)
     elif key == "inkling2_mini":
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 64, 16384, 160, 128) if is_80g_tier else (10240, 80, 32768, 256, 128)
+    elif key == "gemma4_31b":
+        # 31.3B dense (~56.4 GB text-only BF16): compact train tokens + frame-clean OOM halving fits 80 GB A100 cleanly!
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (4096, 48, 16384, 128, 128) if is_80g_tier else (8192, 64, 24576, 192, 128)
+    elif key == "gemma4_12b":
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (12288, 96, 24576, 192, 128) if is_80g_tier else (16384, 128, 32768, 256, 128)
+    elif key in ("embeddinggemma_2", "mmbert_base", "bge_m3"):
+        # Sub-1B Full-FT bidirectional encoders: massive single-pass batches saturate A100 Tensor Cores (~10-15 min total!)
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (24576, 128, 49152, 384, 128) if is_80g_tier else (32768, 128, 65536, 512, 128)
     else:
-        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (16384, 128, 32768, 256, 128) if is_80g_tier else (24576, 192, 49152, 384, 128)
+        # 7.5B-9.4B dense LoRA (Qwen3-Embedding-8B, Hunyuan-7B, GLM-4-9B): ~15-19 GB weights -> huge batches!
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (16384, 128, 32768, 256, 128) if is_80g_tier else (24576, 128, 49152, 384, 128)
 
     loaded_from_ckpt = False
     if args.resume and (not args.smoke_test) and ckpt_path.is_file():
@@ -847,13 +855,183 @@ def _run_teacher_stage(
     return {"meta": meta, **npz_dict}
 
 
+def _teacher_seed(key: str) -> int:
+    fixed = {"sensenova_loop_9b": 20261201, "inkling2_mini": 20261302}
+    if key in fixed:
+        return fixed[key]
+    return 20260000 + (int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:6], 16) % 900000)
+
+
+def _is_short_or_multiscript(text: str) -> bool:
+    s = str(text or "")
+    if len(s) < 28:
+        return True
+    non_cjk_alpha = sum(1 for ch in s if ("\u0041" <= ch <= "\u007a") or ("\u0400" <= ch <= "\u04ff") or ("\u3040" <= ch <= "\u30ff") or ch == "\u200b")
+    return non_cjk_alpha >= 6
+
+
+def _fit_simplex_weights_bce(Z: np.ndarray, y: np.ndarray, l2_reg: float = 0.05) -> np.ndarray:
+    """Convex non-negative simplex stacking weights minimizing L2-regularized BCE on calibrated logits."""
+    k = Z.shape[1]
+    if k == 1 or len(y) < 8 or y.sum() == 0 or y.sum() == len(y):
+        return np.full((k,), 1.0 / max(1, k), dtype=np.float64)
+    from scipy.optimize import minimize
+
+    unif = np.full((k,), 1.0 / k, dtype=np.float64)
+    Zf = np.asarray(Z, dtype=np.float64)
+    yf = np.asarray(y, dtype=np.float64)
+
+    def _obj(params: np.ndarray) -> float:
+        theta = params[:k]
+        bias = params[k]
+        ex = np.exp(theta - np.max(theta))
+        w = ex / np.sum(ex)
+        s = Zf @ w + bias
+        bce = float(np.mean(np.logaddexp(0.0, s) - yf * s))
+        return bce + float(l2_reg) * float(np.sum((w - unif) ** 2))
+
+    res = minimize(_obj, np.zeros((k + 1,), dtype=np.float64), method="BFGS", options={"maxiter": 120})
+    theta_opt = res.x[:k]
+    ex = np.exp(theta_opt - np.max(theta_opt))
+    w = ex / np.sum(ex)
+    return w.astype(np.float64)
+
+
+def _axis_sel_score(y: np.ndarray, s: np.ndarray, axis: str) -> float:
+    if len(y) < 4 or y.sum() == 0 or y.sum() == len(y):
+        return 0.0
+    ev = _eval_vec(y, s)
+    if axis == "ai":
+        return 0.50 * ev["pr"] + 0.25 * ev["r95"] + 0.25 * ev["r99"]
+    return float(ev["pr"])
+
+
+def _fit_multiteacher_fusion(
+    keys: list[str],
+    Z_fit: np.ndarray,
+    y_fit: np.ndarray,
+    rows_fit: list[dict[str, Any]],
+    axis: str = "ai",
+    valid_mask: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Video-grouped 5-Fold OOF simplex stacking with strict monotonicity guard + verified regime gating."""
+    k = len(keys)
+    mask = np.ones((len(y_fit),), dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    Zm = np.asarray(Z_fit[mask], dtype=np.float64)
+    ym = np.asarray(y_fit[mask], dtype=np.int32)
+    rm = [rows_fit[i] for i in range(len(rows_fit)) if mask[i]]
+    if k == 1 or len(ym) < 16 or ym.sum() < 4:
+        w0 = np.full((k,), 1.0 / max(1, k), dtype=np.float64)
+        return {"weights": w0, "regime_gated": False, "w_short_ml": w0, "w_std": w0, "oof_score": 0.0, "mode": "fallback_uniform"}
+
+    # Video-grouped 5-fold assignment (strictly zero video leakage between train & val folds!)
+    folds = np.array([
+        int(hashlib.md5(str(r.get("aid") or r.get("video_id") or r.get("bvid") or idx).encode("utf-8")).hexdigest()[:8], 16) % 5
+        for idx, r in enumerate(rm)
+    ], dtype=np.int32)
+
+    best_name, best_oof, best_w = "single_0", -1e9, np.eye(k, dtype=np.float64)[0]
+
+    # 1. Single-teacher baselines (guarantees monotonicity: ensemble NEVER degrades best single teacher!)
+    single_oofs: list[tuple[float, int]] = []
+    for j in range(k):
+        sc = _axis_sel_score(ym, Zm[:, j], axis)
+        single_oofs.append((sc, j))
+        if sc > best_oof:
+            best_oof, best_name = sc, f"single_{keys[j]}"
+            best_w = np.eye(k, dtype=np.float64)[j]
+
+    # 2. Top-2 pair grid (guarantees ensemble >= best 2-teacher blend!)
+    single_oofs.sort(reverse=True)
+    if k >= 2:
+        j1, j2 = single_oofs[0][1], single_oofs[1][1]
+        for w1 in (0.50, 0.60, 0.70, 0.80, 0.85, 0.90):
+            s_pair = w1 * Zm[:, j1] + (1.0 - w1) * Zm[:, j2]
+            sc = _axis_sel_score(ym, s_pair, axis)
+            if sc > best_oof:
+                best_oof, best_name = sc, f"pair_{keys[j1]}+{keys[j2]}({w1:.2f})"
+                w_cand = np.zeros((k,), dtype=np.float64)
+                w_cand[j1], w_cand[j2] = w1, 1.0 - w1
+                best_w = w_cand
+
+    # 3. Full K-teacher Video-Grouped 5-Fold OOF L2-regularized simplex stacking
+    for lam in (0.0, 0.02, 0.08, 0.25, 0.80):
+        oof_pred = np.zeros((len(ym),), dtype=np.float64)
+        for fd in range(5):
+            tr = folds != fd
+            va = folds == fd
+            if not va.any():
+                continue
+            w_fd = _fit_simplex_weights_bce(Zm[tr], ym[tr], l2_reg=lam)
+            oof_pred[va] = Zm[va] @ w_fd
+        sc = _axis_sel_score(ym, oof_pred, axis)
+        if sc > best_oof:
+            best_oof, best_name = sc, f"simplex_l2_{lam}"
+            best_w = _fit_simplex_weights_bce(Zm, ym, l2_reg=lam)
+
+    # 4. Optional regime-aware gating (short/multiscript vs standard) — activate ONLY if OOF lifts >= +0.0010!
+    reg_flag = np.array([_is_short_or_multiscript(r.get("text", "")) for r in rm], dtype=bool)
+    regime_gated = False
+    w_short_ml, w_std = best_w.copy(), best_w.copy()
+    if int(reg_flag.sum()) >= 120 and int((~reg_flag).sum()) >= 120 and int(ym[reg_flag].sum()) >= 10 and int(ym[~reg_flag].sum()) >= 10:
+        for lam in (0.05, 0.20, 0.60):
+            oof_rg = np.zeros((len(ym),), dtype=np.float64)
+            for fd in range(5):
+                tr = folds != fd
+                va = folds == fd
+                if not va.any():
+                    continue
+                ws = _fit_simplex_weights_bce(Zm[tr & reg_flag], ym[tr & reg_flag], l2_reg=lam)
+                wl = _fit_simplex_weights_bce(Zm[tr & (~reg_flag)], ym[tr & (~reg_flag)], l2_reg=lam)
+                va_s = va & reg_flag
+                va_l = va & (~reg_flag)
+                if va_s.any():
+                    oof_rg[va_s] = Zm[va_s] @ ws
+                if va_l.any():
+                    oof_rg[va_l] = Zm[va_l] @ wl
+            sc_rg = _axis_sel_score(ym, oof_rg, axis)
+            if sc_rg >= best_oof + 0.0010:
+                best_oof, best_name = sc_rg, f"regime_gated_l2_{lam}"
+                regime_gated = True
+                w_short_ml = _fit_simplex_weights_bce(Zm[reg_flag], ym[reg_flag], l2_reg=lam)
+                w_std = _fit_simplex_weights_bce(Zm[~reg_flag], ym[~reg_flag], l2_reg=lam)
+
+    return {
+        "weights": best_w,
+        "regime_gated": regime_gated,
+        "w_short_ml": w_short_ml,
+        "w_std": w_std,
+        "oof_score": round(float(best_oof), 5),
+        "mode": best_name,
+    }
+
+
+def _apply_fusion(Z: np.ndarray, rows: list[dict[str, Any]], fusion: dict[str, Any]) -> np.ndarray:
+    Zf = np.asarray(Z, dtype=np.float64)
+    if not fusion.get("regime_gated", False):
+        return (Zf @ np.asarray(fusion["weights"], dtype=np.float64)).astype(np.float32)
+    reg = np.array([_is_short_or_multiscript(r.get("text", "")) for r in rows], dtype=bool)
+    out = np.empty((len(rows),), dtype=np.float64)
+    if reg.any():
+        out[reg] = Zf[reg] @ np.asarray(fusion["w_short_ml"], dtype=np.float64)
+    if (~reg).any():
+        out[~reg] = Zf[~reg] @ np.asarray(fusion["w_std"], dtype=np.float64)
+    return out.astype(np.float32)
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Train MeguvizCAC v1.8.0 Dual-Loop Super-Teacher (SenseNova-Loop-9B v2 + Inkling-2-Mini v2)")
+    ap = argparse.ArgumentParser(description="Train MeguvizCAC v1.8.0 Multi-Teacher Super-Teacher Array (2/4/8 Heterogeneous Teachers)")
     ap.add_argument("--master-train-pool", type=Path, required=True)
     ap.add_argument("--cal-vidguard", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--ckpt-dir", type=Path, default=None)
-    ap.add_argument("--secondary-teacher", type=str, default="inkling2_mini", choices=["inkling2_mini", "bge_m3"])
+    ap.add_argument(
+        "--teachers",
+        type=str,
+        default="sensenova_loop_9b,inkling2_mini,embeddinggemma_2,mmbert_base",
+        help="Comma-separated ordered teacher keys from SUPERTEACHER_BACKBONES_V140 (first sensenova_loop_9b extracts H7).",
+    )
+    ap.add_argument("--secondary-teacher", type=str, default=None, help="Legacy alias; overrides --teachers to sensenova_loop_9b,<secondary> if set.")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--epoch-size", type=int, default=84000)
     ap.add_argument("--v04-cap", type=int, default=5000)
@@ -862,6 +1040,13 @@ def main() -> None:
     ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
+
+    if args.secondary_teacher:
+        teacher_keys = ["sensenova_loop_9b", str(args.secondary_teacher).strip()]
+    else:
+        teacher_keys = [k.strip() for k in str(args.teachers).split(",") if k.strip()]
+    for tk in teacher_keys:
+        assert tk in SUPERTEACHER_BACKBONES_V140, f"Unknown teacher key: {tk} (valid: {sorted(SUPERTEACHER_BACKBONES_V140.keys())})"
 
     t0 = time.time()
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -888,87 +1073,110 @@ def main() -> None:
     cal_fit = [r for r in cal_rows if r.get("cal_role") == "fit"] or cal_rows[: len(cal_rows) // 2]
     cal_cert = [r for r in cal_rows if r.get("cal_role") == "cert"] or cal_rows[len(cal_rows) // 2 :]
 
-    # Stage 1: SenseNova-Loop-9B v2 (exclusive 96 GB VRAM!)
-    r_9b = _run_teacher_stage(
-        "sensenova_loop_9b", SUPERTEACHER_BACKBONES_V140["sensenova_loop_9b"],
-        pool_rows, cal_fit, cal_cert, ckpt_dir, args, device, amp_dtype, seed=20261201, extract_h7=True,
-    )
+    print(f"[v1.8.0-Array] Launching {len(teacher_keys)}-Teacher Super-Teacher Array: {teacher_keys}", flush=True)
+    results: dict[str, dict[str, Any]] = {}
+    for tk in teacher_keys:
+        results[tk] = _run_teacher_stage(
+            tk, SUPERTEACHER_BACKBONES_V140[tk],
+            pool_rows, cal_fit, cal_cert, ckpt_dir, args, device, amp_dtype,
+            seed=_teacher_seed(tk), extract_h7=(tk == "sensenova_loop_9b"),
+        )
 
-    # Stage 2: Inkling-2-Mini v2 (or fallback bge_m3) with exclusive 96 GB VRAM!
-    sec_key = str(args.secondary_teacher)
-    r_sec = _run_teacher_stage(
-        sec_key, SUPERTEACHER_BACKBONES_V140[sec_key],
-        pool_rows, cal_fit, cal_cert, ckpt_dir, args, device, amp_dtype, seed=20261302, extract_h7=False,
-    )
+    # Calibrate each teacher independently on cal_fit (clamped >= 0.35 to preserve well-behaved scale)
+    temps_ai = {tk: max(0.35, float(results[tk]["meta"]["temp_ai"])) for tk in teacher_keys}
+    temps_pr = {tk: max(0.35, float(results[tk]["meta"]["temp_pr"])) for tk in teacher_keys}
 
-    # Stage 3: Fit Dual-Loop Ensemble on cal_fit, Verify on cal_cert, Export 442K Pool (compresslevel=2 -> 4x faster!)
-    t_ai_9b = max(1e-3, float(r_9b["meta"]["temp_ai"]))
-    t_pr_9b = max(1e-3, float(r_9b["meta"]["temp_pr"]))
-    t_ai_sec = max(1e-3, float(r_sec["meta"]["temp_ai"]))
-    t_pr_sec = max(1e-3, float(r_sec["meta"]["temp_pr"]))
+    Z_fit_ai = np.column_stack([results[tk]["fit_ai"] / temps_ai[tk] for tk in teacher_keys]).astype(np.float64)
+    Z_cert_ai = np.column_stack([results[tk]["cert_ai"] / temps_ai[tk] for tk in teacher_keys]).astype(np.float64)
+    Z_pool_ai = np.column_stack([results[tk]["pool_ai"] / temps_ai[tk] for tk in teacher_keys]).astype(np.float64)
 
-    y_fit = np.array([int(r["y_ai"] >= 0.5) for r in cal_fit], dtype=np.int32)
-    z9_fit = r_9b["fit_ai"] / t_ai_9b
-    zs_fit = r_sec["fit_ai"] / t_ai_sec
-    w_grid = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75) if sec_key == "inkling2_mini" else (0.65, 0.70, 0.75, 0.78, 0.80, 0.85)
-    best_w9, best_sc = (0.55 if sec_key == "inkling2_mini" else 0.78), -1e9
-    for w9 in w_grid:
-        z_e = w9 * z9_fit + (1.0 - w9) * zs_fit
-        sc = float(average_precision_score(y_fit, z_e)) if y_fit.sum() > 0 else 0.0
-        if sc > best_sc:
-            best_sc, best_w9 = sc, w9
-    w_9b, w_sec = float(best_w9), round(1.0 - float(best_w9), 4)
+    Z_fit_pr = np.column_stack([results[tk]["fit_pr"] / temps_pr[tk] for tk in teacher_keys]).astype(np.float64)
+    Z_cert_pr = np.column_stack([results[tk]["cert_pr"] / temps_pr[tk] for tk in teacher_keys]).astype(np.float64)
+    Z_pool_pr = np.column_stack([results[tk]["pool_pr"] / temps_pr[tk] for tk in teacher_keys]).astype(np.float64)
 
-    y_cert = np.array([int(r["y_ai"] >= 0.5) for r in cal_cert], dtype=np.int32)
-    z9_cert = r_9b["cert_ai"] / t_ai_9b
-    zs_cert = r_sec["cert_ai"] / t_ai_sec
-    ze_cert = w_9b * z9_cert + w_sec * zs_cert
-    pr_mask = np.array([float(r.get("has_pr", 0.0)) > 0.5 for r in cal_cert], dtype=bool)
+    y_fit_ai = np.array([int(r["y_ai"] >= 0.5) for r in cal_fit], dtype=np.int32)
+    y_cert_ai = np.array([int(r["y_ai"] >= 0.5) for r in cal_cert], dtype=np.int32)
+    pr_fit_m = np.array([float(r.get("has_pr", 0.0)) > 0.5 for r in cal_fit], dtype=bool)
+    y_fit_pr = np.array([int(r.get("y_pr", 0.0) >= 0.5) for r in cal_fit], dtype=np.int32)
+    pr_cert_m = np.array([float(r.get("has_pr", 0.0)) > 0.5 for r in cal_cert], dtype=bool)
     y_cert_pr = np.array([int(r.get("y_pr", 0.0) >= 0.5) for r in cal_cert], dtype=np.int32)
-    ze_cert_pr = w_9b * (r_9b["cert_pr"] / t_pr_9b) + w_sec * (r_sec["cert_pr"] / t_pr_sec)
+
+    # Independent per-axis Video-Grouped 5-Fold OOF stacking with strict monotonicity guard!
+    fus_ai = _fit_multiteacher_fusion(teacher_keys, Z_fit_ai, y_fit_ai, cal_fit, axis="ai")
+    fus_pr = _fit_multiteacher_fusion(teacher_keys, Z_fit_pr, y_fit_pr, cal_fit, axis="promo", valid_mask=pr_fit_m)
+
+    ze_cert_ai = _apply_fusion(Z_cert_ai, cal_cert, fus_ai)
+    ze_cert_pr = _apply_fusion(Z_cert_pr, cal_cert, fus_pr)
+    ze_pool_ai = _apply_fusion(Z_pool_ai, pool_rows, fus_ai)
+    ze_pool_pr = _apply_fusion(Z_pool_pr, pool_rows, fus_pr)
+    pool_disagree = np.std(Z_pool_ai, axis=1) if len(teacher_keys) > 2 else np.abs(Z_pool_ai[:, 0] - Z_pool_ai[:, -1])
+
+    # H7 early-exit distillation signal (sourced from SenseNova-Loop-9B when present)
+    if "sensenova_loop_9b" in results and "h7_u1" in results["sensenova_loop_9b"]:
+        u1 = results["sensenova_loop_9b"]["h7_u1"]
+        u2 = results["sensenova_loop_9b"]["h7_u2"]
+        dt = results["sensenova_loop_9b"]["h7_delta_t"]
+    else:
+        u1 = np.zeros((len(pool_rows),), dtype=np.float32)
+        u2 = np.zeros((len(pool_rows),), dtype=np.float32)
+        dt = np.zeros((len(pool_rows),), dtype=np.float32)
+
+    idx_9b = teacher_keys.index("sensenova_loop_9b") if "sensenova_loop_9b" in teacher_keys else 0
+    idx_sec = teacher_keys.index("inkling2_mini") if "inkling2_mini" in teacher_keys else min(1, len(teacher_keys) - 1)
 
     out_pool = args.out_dir / "v180_superteacher_distill_pool.jsonl.gz"
-    ai9 = r_9b["pool_ai"] / t_ai_9b
-    pr9 = r_9b["pool_pr"] / t_pr_9b
-    ais = r_sec["pool_ai"] / t_ai_sec
-    prs = r_sec["pool_pr"] / t_pr_sec
-    u1, u2, dt = r_9b["h7_u1"], r_9b["h7_u2"], r_9b["h7_delta_t"]
-
     t_wr = time.time()
     with gzip.open(out_pool, "wt", encoding="utf-8", compresslevel=2) as gf:
         for i, r in enumerate(pool_rows):
-            a9, p9, a2, p2 = float(ai9[i]), float(pr9[i]), float(ais[i]), float(prs[i])
-            rec = {
+            rec: dict[str, Any] = {
                 **r,
-                "t_ai_9b": round(a9, 4),
-                "t_pr_9b": round(p9, 4),
-                "t_ai_ink": round(a2, 4),
-                "t_pr_ink": round(p2, 4),
-                "t_ai_m3": round(a2, 4),  # backward-compatible alias
-                "t_pr_m3": round(p2, 4),
-                "t_ai_ens": round(w_9b * a9 + w_sec * a2, 4),
-                "t_pr_ens": round(w_9b * p9 + w_sec * p2, 4),
+                "t_ai_9b": round(float(Z_pool_ai[i, idx_9b]), 4),
+                "t_pr_9b": round(float(Z_pool_pr[i, idx_9b]), 4),
+                "t_ai_ink": round(float(Z_pool_ai[i, idx_sec]), 4),
+                "t_pr_ink": round(float(Z_pool_pr[i, idx_sec]), 4),
+                "t_ai_m3": round(float(Z_pool_ai[i, idx_sec]), 4),  # backward-compatible alias
+                "t_pr_m3": round(float(Z_pool_pr[i, idx_sec]), 4),
+                "t_ai_ens": round(float(ze_pool_ai[i]), 4),
+                "t_pr_ens": round(float(ze_pool_pr[i]), 4),
                 "h7_u1": round(float(u1[i]), 4),
                 "h7_u2": round(float(u2[i]), 4),
                 "h7_delta_t": round(float(dt[i]), 4),
-                "teacher_disagree": round(abs(a9 - a2), 4),
+                "teacher_disagree": round(float(pool_disagree[i]), 4),
             }
+            for j, tk in enumerate(teacher_keys):
+                rec[f"t_ai_{tk}"] = round(float(Z_pool_ai[i, j]), 4)
+                rec[f"t_pr_{tk}"] = round(float(Z_pool_pr[i, j]), 4)
             gf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    print(f"[v1.8.0-Export] Wrote {len(pool_rows):,} rows to {out_pool.name} in {time.time()-t_wr:.1f}s", flush=True)
+    print(f"[v1.8.0-Export] Wrote {len(pool_rows):,} rows ({len(teacher_keys)} teachers) to {out_pool.name} in {time.time()-t_wr:.1f}s", flush=True)
+
+    cert_eval: dict[str, Any] = {}
+    for j, tk in enumerate(teacher_keys):
+        cert_eval[f"ai_{tk}"] = _eval_vec(y_cert_ai, Z_cert_ai[:, j])
+        if pr_cert_m.any():
+            cert_eval[f"promo_{tk}"] = _eval_vec(y_cert_pr[pr_cert_m], Z_cert_pr[pr_cert_m, j])
+    cert_eval["ai_ensemble"] = _eval_vec(y_cert_ai, ze_cert_ai)
+    cert_eval["promo_ensemble"] = _eval_vec(y_cert_pr[pr_cert_m], ze_cert_pr[pr_cert_m]) if pr_cert_m.any() else {"n": 0}
 
     metrics = {
-        "version": f"v1.8.0-superteacher-9b+{sec_key}",
+        "version": f"v1.8.0-superteacher-{len(teacher_keys)}T-" + "+".join(teacher_keys),
         "elapsed_sec": round(time.time() - t0, 2),
-        "secondary_teacher": sec_key,
-        "ensemble": {"w_9b": w_9b, f"w_{sec_key}": w_sec, "T_9b": round(t_ai_9b, 4), f"T_{sec_key}": round(t_ai_sec, 4)},
-        "cal_cert_eval": {
-            "ai_sensenova_9b": _eval_vec(y_cert, z9_cert),
-            f"ai_{sec_key}": _eval_vec(y_cert, zs_cert),
-            "ai_ensemble": _eval_vec(y_cert, ze_cert),
-            "promo_ensemble": _eval_vec(y_cert_pr[pr_mask], ze_cert_pr[pr_mask]) if pr_mask.any() else {"n": 0},
+        "teachers": teacher_keys,
+        "fusion_ai": {
+            "mode": fus_ai["mode"],
+            "oof_sel": fus_ai["oof_score"],
+            "regime_gated": bool(fus_ai["regime_gated"]),
+            "weights": {tk: round(float(fus_ai["weights"][j]), 4) for j, tk in enumerate(teacher_keys)},
+            "temps_ai": {tk: round(float(temps_ai[tk]), 4) for tk in teacher_keys},
         },
-        "sensenova_9b_meta": r_9b["meta"],
-        f"{sec_key}_meta": r_sec["meta"],
+        "fusion_promo": {
+            "mode": fus_pr["mode"],
+            "oof_pr": fus_pr["oof_score"],
+            "regime_gated": bool(fus_pr["regime_gated"]),
+            "weights": {tk: round(float(fus_pr["weights"][j]), 4) for j, tk in enumerate(teacher_keys)},
+            "temps_pr": {tk: round(float(temps_pr[tk]), 4) for tk in teacher_keys},
+        },
+        "cal_cert_eval": cert_eval,
+        "teacher_metas": {tk: results[tk]["meta"] for tk in teacher_keys},
         "rows_exported": len(pool_rows),
     }
     (args.out_dir / "metrics-v1.8.0-superteacher.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")

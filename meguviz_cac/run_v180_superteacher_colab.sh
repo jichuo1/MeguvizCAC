@@ -13,7 +13,7 @@ V180_ST_DRIVE="${V180_ST_DRIVE:-$DRIVE_ROOT/v180_superteacher}"
 WORK_ROOT="${WORK_ROOT:-/content/out_v180_superteacher}"
 LOG_FILE="${LOG_FILE:-$WORK_ROOT/log_v180_superteacher.txt}"
 
-SECONDARY_TEACHER="${SECONDARY_TEACHER:-inkling2_mini}"
+TEACHERS="${TEACHERS:-sensenova_loop_9b,inkling2_mini,embeddinggemma_2,mmbert_base}"
 EPOCHS="${EPOCHS:-1}"
 EPOCH_SIZE="${EPOCH_SIZE:-84000}"
 V04_CAP="${V04_CAP:-5000}"
@@ -47,13 +47,13 @@ CAL_VG="/content/v180_cal_vidguard_40k.jsonl.gz"
 if [ -f "$V180_DATA_DIR/v180_master_train_pool.jsonl.gz" ]; then cp -u "$V180_DATA_DIR/v180_master_train_pool.jsonl.gz" "$MASTER_POOL"; fi
 if [ -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" ]; then cp -u "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" "$CAL_VG"; fi
 
-echo "[$(date +%H:%M:%S)] === Launching v1.8.0 Dual-Loop Super-Teacher (SenseNova-Loop-9B v2 + $SECONDARY_TEACHER) ===" | tee -a "$LOG_FILE"
+echo "[$(date +%H:%M:%S)] === Launching v1.8.0 Multi-Teacher Super-Teacher Array ($TEACHERS) ===" | tee -a "$LOG_FILE"
 python3 -u -m meguviz_cac.train_v180_superteacher \
   --master-train-pool "$MASTER_POOL" \
   --cal-vidguard "$CAL_VG" \
   --out-dir "$WORK_ROOT" \
   --ckpt-dir "$V180_ST_DRIVE/checkpoints" \
-  --secondary-teacher "$SECONDARY_TEACHER" \
+  --teachers "$TEACHERS" \
   --epochs "$EPOCHS" \
   --epoch-size "$EPOCH_SIZE" \
   --v04-cap "$V04_CAP" \

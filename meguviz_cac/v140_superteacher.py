@@ -159,6 +159,118 @@ SUPERTEACHER_BACKBONES_V140: dict[str, dict[str, Any]] = {
         "lora_alpha": 64,
         "grad_ckpt": True,
     },
+    "embeddinggemma_2": {
+        "hf_name": "google/embeddinggemma-2",
+        "arch_type": "encoder",
+        "ft_mode": "full",
+        "trust_remote_code": False,
+        "param_tag": "744M-TextBidir-Gemma4-Encoder",
+        "batch_size": 64,
+        "grad_accum": 2,
+        "eval_batch_size": 256,
+        "backbone_lr": 2.5e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 0.92,
+        "lora_r": 0,
+        "lora_alpha": 0,
+        "grad_ckpt": False,
+    },
+    "mmbert_base": {
+        "hf_name": "jhu-clsp/mmBERT-base",
+        "arch_type": "encoder",
+        "ft_mode": "full",
+        "trust_remote_code": False,
+        "param_tag": "307M-ModernBERT-1800Lang-Bidir",
+        "batch_size": 64,
+        "grad_accum": 2,
+        "eval_batch_size": 256,
+        "backbone_lr": 3.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 0.92,
+        "lora_r": 0,
+        "lora_alpha": 0,
+        "grad_ckpt": False,
+    },
+    "qwen3_embedding_8b": {
+        "hf_name": "Qwen/Qwen3-Embedding-8B",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,
+        "param_tag": "7.57B-36L-Qwen3-Embedding-Dense",
+        "batch_size": 32,
+        "grad_accum": 4,
+        "eval_batch_size": 160,
+        "backbone_lr": 8.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
+    "hunyuan_7b": {
+        "hf_name": "tencent/Hunyuan-7B-Instruct",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,
+        "param_tag": "7.50B-32L-Hunyuan-V1-Dense",
+        "batch_size": 32,
+        "grad_accum": 4,
+        "eval_batch_size": 160,
+        "backbone_lr": 8.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
+    "glm4_9b": {
+        "hf_name": "zai-org/GLM-4-9B-0414",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,
+        "param_tag": "9.40B-40L-GLM4-0414-Dense",
+        "batch_size": 32,
+        "grad_accum": 4,
+        "eval_batch_size": 160,
+        "backbone_lr": 8.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
+    "gemma4_12b": {
+        "hf_name": "google/gemma-4-12B-it",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,
+        "param_tag": "12.0B-48L-Gemma4-Unified-Dense",
+        "batch_size": 24,
+        "grad_accum": 5,
+        "eval_batch_size": 128,
+        "backbone_lr": 7.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
+    "gemma4_31b": {
+        "hf_name": "google/gemma-4-31B-it",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,
+        "param_tag": "31.3B-60L-Gemma4-Flagship-Dense",
+        "batch_size": 16,
+        "grad_accum": 8,
+        "eval_batch_size": 96,
+        "backbone_lr": 6.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
 }
 
 DEFAULT_MODELS_V140 = "electra_large,bge_m3,sensenova_loop_9b"
@@ -502,7 +614,13 @@ def _unwrap_text_backbone_v140(loaded: nn.Module) -> nn.Module:
 
 
 def _resolve_hidden_size_v140(cfg: Any, encoder: nn.Module) -> int:
+    # Handle encoders with an explicit output projection (e.g. EmbeddingGemma2TextModel: hidden_size=512 -> embedding_dim=768!)
+    ep = getattr(encoder, "embedding_projection", None)
+    if ep is not None and getattr(ep, "out_features", None):
+        return int(ep.out_features)
     for obj in (getattr(encoder, "config", None), getattr(cfg, "text_config", None), cfg):
+        if obj is not None and getattr(obj, "embedding_dim", None) and "embedding_gemma" in str(getattr(obj, "model_type", "")).lower():
+            return int(obj.embedding_dim)
         if obj is not None and getattr(obj, "hidden_size", None):
             return int(obj.hidden_size)
     emb = encoder.get_input_embeddings() if hasattr(encoder, "get_input_embeddings") else None
@@ -565,6 +683,14 @@ def _load_automodel_safe(
         if am_i2t is not None:
             loaders.append(am_i2t)
         loaders.extend([AutoModel, AutoModelForCausalLM])
+    elif m_type in ("gemma4", "gemma4_unified", "embedding_gemma2"):
+        # Multimodal Gemma4 / EmbeddingGemma2: prefer AutoModel (no lm_head!) or MultimodalLM -> unwrap pure text tower!
+        loaders.append(AutoModel)
+        if am_mm is not None:
+            loaders.append(am_mm)
+        if am_i2t is not None:
+            loaders.append(am_i2t)
+        loaders.append(AutoModelForCausalLM)
     else:
         loaders.extend([AutoModel, AutoModelForCausalLM])
         if am_mm is not None:
@@ -639,6 +765,33 @@ class UniversalDualAxisSuperTeacherV140(nn.Module):
                     cfg = Qwen2Config(vocab_size=vocab_size, hidden_size=96, intermediate_size=192, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=512)
                     self.encoder = Qwen2Model(cfg)
                     h_dim = int(cfg.hidden_size)
+            elif "embeddinggemma" in self.backbone_name.lower():
+                try:
+                    from transformers.models.embedding_gemma2 import modeling_embedding_gemma2 as m_eg2
+                    cfg = m_eg2.EmbeddingGemma2TextConfig(
+                        vocab_size=vocab_size, hidden_size=96, intermediate_size=192, embedding_dim=128,
+                        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=24,
+                    )
+                    self.encoder = m_eg2.EmbeddingGemma2TextModel(cfg)
+                    h_dim = _resolve_hidden_size_v140(cfg, self.encoder)
+                except Exception:
+                    cfg = BertConfig(vocab_size=vocab_size, hidden_size=96, num_hidden_layers=2, num_attention_heads=4, intermediate_size=192, max_position_embeddings=512)
+                    self.encoder = BertModel(cfg, add_pooling_layer=False)
+                    h_dim = int(cfg.hidden_size)
+            elif "mmbert" in self.backbone_name.lower():
+                try:
+                    from transformers.models.modernbert import modeling_modernbert as m_mb
+                    cfg = m_mb.ModernBertConfig(
+                        vocab_size=vocab_size, hidden_size=96, intermediate_size=192,
+                        num_hidden_layers=2, num_attention_heads=4, max_position_embeddings=512,
+                        pad_token_id=0, cls_token_id=2, sep_token_id=1, bos_token_id=2, eos_token_id=1,
+                    )
+                    self.encoder = m_mb.ModernBertModel(cfg)
+                    h_dim = int(cfg.hidden_size)
+                except Exception:
+                    cfg = BertConfig(vocab_size=vocab_size, hidden_size=96, num_hidden_layers=2, num_attention_heads=4, intermediate_size=192, max_position_embeddings=512)
+                    self.encoder = BertModel(cfg, add_pooling_layer=False)
+                    h_dim = int(cfg.hidden_size)
             elif self.arch_type == "causal_lm":
                 cfg = Qwen2Config(
                     vocab_size=vocab_size,
@@ -668,12 +821,16 @@ class UniversalDualAxisSuperTeacherV140(nn.Module):
                 cfg.use_cache = False
             if hasattr(cfg, "text_config") and hasattr(cfg.text_config, "use_cache"):
                 cfg.text_config.use_cache = False
+            # Full-FT encoders MUST keep FP32 master weights (even if HF config.dtype is bfloat16, e.g. embeddinggemma-2!)
+            eff_load_dtype = load_dtype if ft_mode == "lora" else torch.float32
             self.encoder = _load_automodel_safe(
                 backbone_name_or_path,
                 cfg,
-                load_dtype if ft_mode == "lora" else None,
+                eff_load_dtype,
                 trust_remote_code=self.trust_remote_code,
             )
+            if ft_mode == "full":
+                self.encoder = self.encoder.float()
             h_dim = _resolve_hidden_size_v140(cfg, self.encoder)
 
         # Inspect forward signature once so `use_cache=False` is passed safely on any custom backbone
