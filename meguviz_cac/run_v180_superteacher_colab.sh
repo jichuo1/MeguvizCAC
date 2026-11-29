@@ -25,15 +25,13 @@ cd "$REPO_DIR"
 export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=true
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export HF_XET_HIGH_PERFORMANCE=1
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
-# Ensure transformers >= 5.24 (native Inkling2LoopTextModel + NVFP4/MXFP8 dequant) & fast download deps!
-if ! python3 -c "import transformers, accelerate, sentencepiece, scipy, sklearn, hf_transfer; from transformers.models.inkling2_loop import modeling_inkling2_loop" >/dev/null 2>&1; then
-  echo "[$(date +%H:%M:%S)] Upgrading transformers (>=5.24 for Inkling-2-Mini) & deps..." | tee -a "$LOG_FILE"
-  pip install -q -U "transformers>=5.24.0" accelerate sentencepiece protobuf scipy scikit-learn hf_transfer
-fi
-if python3 -c "import hf_transfer" >/dev/null 2>&1; then
-  export HF_HUB_ENABLE_HF_TRANSFER=1
+# Ensure transformers >= 5.24 (native Inkling2LoopTextModel + NVFP4/MXFP8 dequant) & runtime deps!
+if ! python3 -c "import transformers, accelerate, sentencepiece, scipy, sklearn, onnx, onnxruntime, tokenizers; from transformers.models.inkling2_loop import modeling_inkling2_loop" >/dev/null 2>&1; then
+  echo "[$(date +%H:%M:%S)] Installing/upgrading transformers (>=5.24), onnx, onnxruntime, tokenizers & deps..." | tee -a "$LOG_FILE"
+  pip install -q -U "transformers>=5.24.0" accelerate sentencepiece protobuf scipy scikit-learn onnx onnxruntime onnxscript tokenizers
 fi
 # Optional fast CUDA causal-conv1d kernel (speeds up BOTH SenseNova-Loop-9B & Inkling-2-Mini ~1.5x; non-fatal!)
 if ! python3 -c "import causal_conv1d" >/dev/null 2>&1; then
