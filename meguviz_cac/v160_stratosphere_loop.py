@@ -296,8 +296,8 @@ def apply_crossview_late_fusion(
     """
     if not fusion_cfg or not bool(fusion_cfg.get("enabled", False)):
         return np.asarray(logit_deep, dtype=np.float32)
-    a = np.clip(np.asarray(logit_r0, dtype=np.float32), np.float32(-10.0), np.float32(10.0))
-    b = np.clip(np.asarray(logit_deep, dtype=np.float32), np.float32(-10.0), np.float32(10.0))
+    a = np.clip(np.asarray(logit_r0, dtype=np.float32), np.float32(-30.0), np.float32(30.0))
+    b = np.clip(np.asarray(logit_deep, dtype=np.float32), np.float32(-30.0), np.float32(30.0))
     w_a = np.float32(max(0.0, float(fusion_cfg.get("w_a", fusion_cfg.get("w0", 0.0)))))
     w_b = np.float32(max(0.0, float(fusion_cfg.get("w_b", fusion_cfg.get("w1", 1.0)))))
     bias = np.float32(float(fusion_cfg.get("bias", 0.0)))
@@ -315,8 +315,8 @@ def verify_eba_h_fp32_monotonicity(
 ) -> dict[str, Any]:
     """Verify 0 single-ULP FP32 monotonicity violations across `n_pairs` adjacent `(a, b)` pairs."""
     rng = np.random.default_rng(seed)
-    a = rng.uniform(-9.5, 9.5, size=n_pairs).astype(np.float32)
-    b = rng.uniform(-9.5, 9.5, size=n_pairs).astype(np.float32)
+    a = rng.uniform(-25.0, 25.0, size=n_pairs).astype(np.float32)
+    b = rng.uniform(-25.0, 25.0, size=n_pairs).astype(np.float32)
     a_next = np.nextafter(a, np.float32(np.inf))
     b_next = np.nextafter(b, np.float32(np.inf))
     f0 = apply_crossview_late_fusion(a, b, fusion_cfg)
@@ -350,43 +350,49 @@ def fit_crossview_eba_h_fusion(
     logit_deep: np.ndarray,
     y_bin: np.ndarray,
     pi_nat: float = 0.05,
-    m_pos_grid: tuple[float, ...] = (0.8, 1.2, 1.6, 2.0),
-    m_neg_grid: tuple[float, ...] = (1.0, 1.5, 2.0, 2.5),
+    m_pos_grid: tuple[float, ...] = (4.0, 5.5, 7.0),
+    m_neg_grid: tuple[float, ...] = (4.0, 5.5, 7.0),
     reg_c: float = 1.0,
     n_folds: int = 5,
     cert_r0: np.ndarray | None = None,
     cert_deep: np.ndarray | None = None,
     cert_y: np.ndarray | None = None,
+    min_w_a: float = 0.20,
+    min_w_b: float = 0.55,
 ) -> dict[str, Any]:
-    """v1.6.2 M2 Prior-Matched `EBA-H` Hard Bounded Residual Arbitration (`0` FP32 ULP violations!).
+    """v1.6.2 / v1.7.1 M2 Prior-Matched `EBA-H` Hard Bounded Residual Arbitration (`0` FP32 ULP violations!).
 
-    1. Fits strictly monotone `(w_a >= 0, w_b >= 0, bias_cal)` on the fitting split.
+    1. Fits strictly monotone `(w_a >= min_w_a, w_b >= min_w_b, bias_cal)` on the fitting split using
+       class-balanced BCE so an easy-negative-heavy `cal_rows` split cannot starve Deep (`w_b -> 0`)!
     2. Applies exact Bayes prior shift `bias_nat = bias_cal + logit(pi_nat) - logit(pi_cal)`
        to eliminate the `+1.2688` AI-heavy `cal_rows` bias FP bug on double-negative humans!
     3. Grid-searches `(m_pos, m_neg)` on disjoint certification/OOF predictions for top-tail P99+P95+PR.
     """
-    a = np.clip(np.asarray(logit_r0, dtype=np.float64), -10.0, 10.0)
-    b = np.clip(np.asarray(logit_deep, dtype=np.float64), -10.0, 10.0)
+    a = np.clip(np.asarray(logit_r0, dtype=np.float64), -30.0, 30.0)
+    b = np.clip(np.asarray(logit_deep, dtype=np.float64), -30.0, 30.0)
     y = np.asarray(y_bin, dtype=np.float64)
     n = len(y)
     if n < 32 or y.sum() < 8 or (n - y.sum()) < 8:
         return {
             "enabled": False, "formula": "eba_h",
             "w_a": 0.0, "w_b": 1.0, "w0": 0.0, "w1": 1.0,
-            "bias": 0.0, "bias_cal": 0.0, "m_pos": 1.6, "m_neg": 2.0,
+            "bias": 0.0, "bias_cal": 0.0, "m_pos": 2.4, "m_neg": 3.0,
             "pi_cal": 0.5, "pi_nat": float(pi_nat), "prior_shift": 0.0,
         }
 
-    wa_f, wb_f, bias_cal = _fit_monotone_linear_pair(a, b, y, reg_c=reg_c)
+    wa_f, wb_f, bias_cal = _fit_monotone_linear_pair(
+        a, b, y, reg_c=reg_c, min_w_a=min_w_a, min_w_b=min_w_b, class_balanced=True
+    )
     pi_cal = float(np.clip(np.mean(y >= 0.5), 1e-4, 1.0 - 1e-4))
     pi_n = float(np.clip(float(pi_nat), 1e-4, 0.50))
-    prior_shift = float(sp_logit(pi_n) - sp_logit(pi_cal))
+    # Since class-balanced fitting targets 50/50 prior, shift directly from 0.5 to pi_nat!
+    prior_shift = float(sp_logit(pi_n) - sp_logit(0.5))
     bias_nat = float(max(-4.0, min(3.0, bias_cal + prior_shift)))
 
     # Select `(m_pos, m_neg)` on disjoint cert split when supplied, else strict K-fold OOF linear predictions!
     if cert_r0 is not None and cert_deep is not None and cert_y is not None and len(cert_y) >= 24:
-        ev_a = np.clip(np.asarray(cert_r0, dtype=np.float32), np.float32(-10.0), np.float32(10.0))
-        ev_b = np.clip(np.asarray(cert_deep, dtype=np.float32), np.float32(-10.0), np.float32(10.0))
+        ev_a = np.clip(np.asarray(cert_r0, dtype=np.float32), np.float32(-30.0), np.float32(30.0))
+        ev_b = np.clip(np.asarray(cert_deep, dtype=np.float32), np.float32(-30.0), np.float32(30.0))
         ev_y = (np.asarray(cert_y) >= 0.5).astype(np.int32)
         ev_lin = (np.float32(wa_f) * ev_a + np.float32(wb_f) * ev_b + np.float32(bias_nat)).astype(np.float32)
     else:
@@ -408,9 +414,10 @@ def fit_crossview_eba_h_fusion(
             if tr.sum() < 16 or y[tr].sum() < 4 or (tr.sum() - y[tr].sum()) < 4:
                 ev_lin[va] = ev_b[va]
                 continue
-            wak, wbk, bsk = _fit_monotone_linear_pair(a[tr], b[tr], y[tr], reg_c=reg_c)
-            pk = float(np.clip(np.mean(y[tr] >= 0.5), 1e-4, 1.0 - 1e-4))
-            bsk_nat = float(max(-4.0, min(3.0, bsk + float(sp_logit(pi_n) - sp_logit(pk)))))
+            wak, wbk, bsk = _fit_monotone_linear_pair(
+                a[tr], b[tr], y[tr], reg_c=reg_c, min_w_a=min_w_a, min_w_b=min_w_b, class_balanced=True
+            )
+            bsk_nat = float(max(-4.0, min(3.0, bsk + float(sp_logit(pi_n) - sp_logit(0.5)))))
             ev_lin[va] = (np.float32(wak) * ev_a[va] + np.float32(wbk) * ev_b[va] + np.float32(bsk_nat)).astype(np.float32)
 
     best_mp, best_mn, best_sc = float(m_pos_grid[0]), float(m_neg_grid[0]), -1e9
@@ -493,30 +500,46 @@ def kadane_focal_window_py(
 
 
 def _fit_monotone_linear_pair(
-    a: np.ndarray, b: np.ndarray, y: np.ndarray, reg_c: float = 1.0
+    a: np.ndarray,
+    b: np.ndarray,
+    y: np.ndarray,
+    reg_c: float = 1.0,
+    min_w_a: float = 0.0,
+    min_w_b: float = 0.0,
+    class_balanced: bool = False,
 ) -> tuple[float, float, float]:
-    """Fit `bias + w_a * a + w_b * b` with `w_a >= 0, w_b >= 0` via exact softplus reparameterization."""
+    """Fit `bias + w_a * a + w_b * b` with `w_a >= min_w_a, w_b >= min_w_b` via exact softplus reparameterization."""
     at = torch.from_numpy(a).float()
     bt = torch.from_numpy(b).float()
     yt = torch.from_numpy(y).float()
-    raw_wa = torch.tensor(math.log(math.expm1(0.35)), dtype=torch.float32, requires_grad=True)
-    raw_wb = torch.tensor(math.log(math.expm1(0.65)), dtype=torch.float32, requires_grad=True)
+    if class_balanced:
+        n_pos = float((yt >= 0.5).sum().clamp_min(1).item())
+        n_neg = float((yt < 0.5).sum().clamp_min(1).item())
+        sw = torch.where(yt >= 0.5, torch.full_like(yt, 0.5 / n_pos), torch.full_like(yt, 0.5 / n_neg))
+    else:
+        sw = torch.full_like(yt, 1.0 / float(max(1, len(y))))
+    init_a = max(0.05, 0.35 - float(min_w_a))
+    init_b = max(0.05, 0.65 - float(min_w_b))
+    raw_wa = torch.tensor(math.log(math.expm1(init_a)), dtype=torch.float32, requires_grad=True)
+    raw_wb = torch.tensor(math.log(math.expm1(init_b)), dtype=torch.float32, requires_grad=True)
     bias = torch.zeros((), dtype=torch.float32, requires_grad=True)
     opt = torch.optim.LBFGS([raw_wa, raw_wb, bias], lr=0.5, max_iter=80)
 
     def _closure():
         opt.zero_grad()
-        wa = F.softplus(raw_wa)
-        wb = F.softplus(raw_wb)
+        wa = float(min_w_a) + F.softplus(raw_wa)
+        wb = float(min_w_b) + F.softplus(raw_wb)
         lg = bias + wa * at + wb * bt
-        reg = (0.5 / max(1e-3, reg_c)) * ((wa - 0.30) ** 2 + (wb - 0.70) ** 2 + 0.25 * (bias ** 2))
-        loss = F.binary_cross_entropy_with_logits(lg, yt) + reg / float(len(y))
+        # Scale-consistent Gaussian prior (not vanished by 1/N!) so cross-view balance is preserved cleanly.
+        reg = (0.06 / max(1e-3, reg_c)) * ((wa - 0.32) ** 2 + (wb - 0.68) ** 2 + 0.15 * (bias ** 2))
+        bce = (F.binary_cross_entropy_with_logits(lg, yt, reduction="none") * sw).sum()
+        loss = bce + reg
         loss.backward()
         return loss
 
     opt.step(_closure)
-    wa_f = float(F.softplus(raw_wa).detach().item())
-    wb_f = float(F.softplus(raw_wb).detach().item())
+    wa_f = float((float(min_w_a) + F.softplus(raw_wa)).detach().item())
+    wb_f = float((float(min_w_b) + F.softplus(raw_wb)).detach().item())
     bs_f = float(max(-3.0, min(3.0, float(bias.detach().item()))))
     return wa_f, wb_f, bs_f
 

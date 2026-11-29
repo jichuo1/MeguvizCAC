@@ -1147,10 +1147,14 @@ def main() -> None:
     lut_pr_r0 = fit_output_shifted_promo_lut_v122(np.clip(p_cal["logit_promo_r0"][fit_mask], -30.0, 30.0), y_cal_pr[fit_mask]) if y_cal_pr[fit_mask].sum() >= 8 else None
     lut_pr_full = fit_output_shifted_promo_lut_v122(np.clip(p_cal["logit_promo_t4"][fit_mask] / max(1e-3, t_pr), -30.0, 30.0), y_cal_pr[fit_mask]) if y_cal_pr[fit_mask].sum() >= 8 else None
 
-    # FIXED `expit(...)` BEFORE `apply_spline_temp_lut` -> unlocks genuine ~30-40% certified M8 IUT R0 exit!
-    cert_p_r0 = apply_spline_temp_lut(expit(np.clip(p_cert["logit_ai_r0"], -30.0, 30.0)), lut_ai_r0)
-    cert_clens = np.array([len(canonicalize_zero_pii_v150(r["text"])[0]) for r in cert_rows], dtype=np.int64)
-    r0_ai_pol = fit_iut_stratified_r0_policy_v170(cert_p_r0, p_cert["p_defer_ai_r0"], p_cert["p_apd_safe"], cert_clens, y_cert_ai, alpha_max=float(args.iut_alpha_max))
+    # FIXED `expit(...)` BEFORE `apply_spline_temp_lut` + certify M8 IUT on natural-distribution `cal_rows[cert_mask]`
+    # (NOT AI-inflated `extra_cal_cert_rows`!) with strict `alpha_max <= 0.02` so obvious human comments exit safely!
+    iut_cal_p_r0 = apply_spline_temp_lut(expit(np.clip(p_cal["logit_ai_r0"][cert_mask], -30.0, 30.0)), lut_ai_r0)
+    iut_cal_clens = np.array([len(canonicalize_zero_pii_v150(cal_rows[i]["text"])[0]) for i in np.where(cert_mask)[0]], dtype=np.int64)
+    r0_ai_pol = fit_iut_stratified_r0_policy_v170(
+        iut_cal_p_r0, p_cal["p_defer_ai_r0"][cert_mask], p_cal["p_apd_safe"][cert_mask],
+        iut_cal_clens, y_cal_ai[cert_mask], alpha_max=min(0.02, float(args.iut_alpha_max)),
+    )
     print(f"[v1.7.1 IUT R0 Policy] enabled={r0_ai_pol['enabled']} overall_exit={r0_ai_pol['overall_exit_rate']*100:.1f}% max_cp95_ub={r0_ai_pol['iut_max_cp95_ub']}", flush=True)
 
     manifest = {

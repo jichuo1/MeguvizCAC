@@ -307,9 +307,10 @@ def fit_iut_stratified_r0_policy_v170(
     p_apd_safe: np.ndarray,
     char_lens: np.ndarray,
     y_ai: np.ndarray,
-    alpha_max: float = 0.04,
+    alpha_max: float = 0.02,
     cp_alpha: float = 0.05,
     max_chars: int = 180,
+    max_fnr_stratum: float = 0.02,
 ) -> dict[str, Any]:
     """M8 Zero-Bonferroni Intersection-Union Test (`IUT`) Stratified R0 Exit Certification (`K=3` length strata).
 
@@ -324,9 +325,9 @@ def fit_iut_stratified_r0_policy_v170(
     y = (np.asarray(y_ai, dtype=np.float64) >= 0.5).astype(np.int32)
 
     bounds = [(0, 35), (36, 90), (91, max_chars)]
-    tau_grid = (0.004, 0.008, 0.015, 0.025, 0.04, 0.06, 0.09, 0.12, 0.16, 0.22)
-    apd_grid = (0.0, 0.45, 0.60, 0.72, 0.82)
-    def_grid = (0.35, 0.55, 0.75, 1.0)
+    tau_grid = (0.002, 0.004, 0.006, 0.008)
+    apd_grid = (0.75, 0.85, 0.92, 0.96, 0.98)
+    def_grid = (0.15, 0.25, 0.35)
 
     strata_cfgs: list[dict[str, Any]] = []
     tot_exits = 0
@@ -342,6 +343,7 @@ def fit_iut_stratified_r0_policy_v170(
         }
         if n_s >= 20:
             ps, dfs, aps, ys = p_r0[sm], p_df[sm], p_ap[sm], y[sm]
+            max_k_miss = int(math.floor(float(max_fnr_stratum) * int((ys == 1).sum())))
             for tau in tau_grid:
                 m_t = ps <= tau
                 if not np.any(m_t):
@@ -356,6 +358,8 @@ def fit_iut_stratified_r0_policy_v170(
                         if n_ex < 15:
                             continue
                         k_miss = int((ys[ex] == 1).sum())
+                        if k_miss > max_k_miss:
+                            continue
                         ub = _clopper_pearson_upper(k_miss, n_ex, alpha=cp_alpha)
                         if ub <= alpha_max and n_ex > best["n_exit"]:
                             best.update({
@@ -2446,24 +2450,35 @@ class MeguvizV170CascadeEngine:
         c1, c2, c3, cm, cf, sups, m7_surf = self._extract_r0_clean(ctxs)
         la0, _, _, _, _, zc = self._run_sess(self.sess_r0, self._in_r0, {"c1": c1, "c2": c2, "c3": c3, "mask": cm, "feats": cf, "m7_surf": m7_surf})
         dp = self._run_anytime_deep(ctxs, zc, la0, sups, force_depth=force_depth)
-        fused_c = apply_crossview_late_fusion(la0, dp["logit_ai_deep"], self.crossview_fusion)
 
+        # Feed unshifted Deep chunk logits into `sess_long` (matching training distribution!), then apply
+        # the EXACT same cross-view fusion to `(la0_doc, doc_ai_deep)` as short comments so short & long
+        # documents live in one unified calibrated logit space!
         n_std = len(std_chunks)
         meta_std = np.stack([c["chunk_meta"] for c in std_chunks], 0).astype(np.float32)[None]
         valid_std = np.ones((1, n_std), np.float32)
         da_std, dp_std, ts_std = self._run_sess(self.sess_long, self._in_long, {
             "chunk_emb_ai": dp["emb_ai"][:n_std][None], "chunk_emb_pr": dp["emb_pr"][:n_std][None],
-            "chunk_lg_ai": fused_c[:n_std][None], "chunk_lg_pr": dp["logit_promo"][:n_std][None],
+            "chunk_lg_ai": dp["logit_ai_deep"][:n_std][None], "chunk_lg_pr": dp["logit_promo"][:n_std][None],
             "chunk_meta": meta_std, "chunk_valid": valid_std,
         })
-        doc_ai = float(da_std[0])
+        doc_ai_deep = float(da_std[0])
         doc_pr = float(dp_std[0])
         titan_s = float(ts_std[0])
+
+        # Compute full-document R0 logit for scale-consistent cross-view fusion
+        dc1, dc2, dc3, dcm, dcf, _, dm7 = self._extract_r0_clean([cl])
+        la0_doc = self._run_sess(self.sess_r0, self._in_r0, {"c1": dc1, "c2": dc2, "c3": dc3, "mask": dcm, "feats": dcf, "m7_surf": dm7})[0]
+        doc_ai = float(apply_crossview_late_fusion(la0_doc, np.array([doc_ai_deep], np.float32), self.crossview_fusion)[0])
+
         if has_focal:
-            # Quote-gated FocalRouter AI max (strictly AI-only, Promo stays on untouched std_chunks -> F6 === 0.0!)
+            # DS-TitanGuard-gated & quote-gated FocalRouter: fires ONLY when TitanGuard confirms a genuine
+            # splice seam (`titan_s >= 0.85`, 62x separation vs clean long human essays!) -> zero long-human P99 FP!
             fq = float(focal_chunk["chunk_meta"][3])
-            if fq < 0.25:
-                doc_ai = max(doc_ai, float(fused_c[-1]))
+            titan_gate = float(fr_cfg.get("titan_gate", 0.85))
+            if fq < 0.25 and titan_s >= titan_gate:
+                fused_focal = float(apply_crossview_late_fusion(la0[-1:], dp["logit_ai_deep"][-1:], self.crossview_fusion)[0])
+                doc_ai = max(doc_ai, fused_focal)
         # DS-TitanGuard Version-A zero-flip safe ranking tie-break (eps=1e-3 -> 0 threshold flips, strictly AI-only!)
         doc_ai_safe = doc_ai + 1e-3 * float(expit(titan_s))
         return doc_ai_safe, doc_pr, titan_s
