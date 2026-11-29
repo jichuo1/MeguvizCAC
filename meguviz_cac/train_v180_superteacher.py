@@ -249,10 +249,23 @@ def _fast_predict_dual_async(
             if nxt < len(batches):
                 q.append(pool.submit(_tok, batches[nxt]))
                 nxt += 1
-            with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                out = model(ids.to(device, non_blocking=True), mask.to(device, non_blocking=True), pmask.to(device, non_blocking=True))
-            la = out["logit_ai"].float().cpu().numpy()
-            lp = out["logit_promo"].float().cpu().numpy()
+            def _inf_chunk(i_t: torch.Tensor, m_t: torch.Tensor, pm_t: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+                with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+                    o_c = model(i_t, m_t, pm_t)
+                return o_c["logit_ai"].float().cpu().numpy(), o_c["logit_promo"].float().cpu().numpy()
+
+            ids_t, mask_t, pmask_t = ids.to(device, non_blocking=True), mask.to(device, non_blocking=True), pmask.to(device, non_blocking=True)
+            try:
+                la, lp = _inf_chunk(ids_t, mask_t, pmask_t)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                mid = max(1, int(ids_t.shape[0]) // 2)
+                la1, lp1 = _inf_chunk(ids_t[:mid], mask_t[:mid], pmask_t[:mid])
+                if mid < int(ids_t.shape[0]):
+                    la2, lp2 = _inf_chunk(ids_t[mid:], mask_t[mid:], pmask_t[mid:])
+                    la, lp = np.concatenate([la1, la2], axis=0), np.concatenate([lp1, lp2], axis=0)
+                else:
+                    la, lp = la1, lp1
             for j, oi in enumerate(idxs):
                 out_ai[oi] = la[j]
                 out_pr[oi] = lp[j]
@@ -481,18 +494,20 @@ def _run_teacher_stage(
     epochs = 1 if args.smoke_test else int(args.epochs)
     prefix_ids = _get_cached_prefix_ids(tokenizer, arch_type)
 
-    # Dynamic token-budget config tuned for 96 GB Blackwell RTX PRO 6000 (ZERO OOM, max Tensor-Core saturation!)
+    # Auto-tuned dynamic token-budget config for 96 GB Blackwell G4 vs 80 GB A100 (ZERO OOM, max Tensor-Core saturation!)
+    total_vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
+    is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
     use_grad_ckpt = bool(key == "inkling2_mini") and (not args.smoke_test)
     if use_grad_ckpt:
         model.enable_gradient_checkpointing()
     if args.smoke_test:
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 1024, 8, 2048, 32, 8
     elif key == "sensenova_loop_9b":
-        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 8192, 64, 32768, 320, 128
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 48, 24576, 256, 128) if is_80g_tier else (8192, 64, 32768, 320, 128)
     elif key == "inkling2_mini":
-        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 10240, 80, 32768, 256, 128
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 64, 16384, 160, 128) if is_80g_tier else (10240, 80, 32768, 256, 128)
     else:
-        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 24576, 192, 49152, 384, 128
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (16384, 128, 32768, 256, 128) if is_80g_tier else (24576, 192, 49152, 384, 128)
 
     loaded_from_ckpt = False
     if args.resume and (not args.smoke_test) and ckpt_path.is_file():
