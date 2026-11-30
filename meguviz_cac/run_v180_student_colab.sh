@@ -18,24 +18,25 @@ V161_DATA_DIR="${V161_DATA_DIR:-$DRIVE_ROOT/v161_data}"
 V161_DRIVE_OUT="${V161_DRIVE_OUT:-$DRIVE_ROOT/v161_production}"
 V180_DATA_DIR="${V180_DATA_DIR:-$DRIVE_ROOT/v180_data}"
 V180_ST_DIR="${V180_ST_DIR:-$DRIVE_ROOT/v180_superteacher}"
-V180_DRIVE_OUT="${V180_DRIVE_OUT:-$DRIVE_ROOT/v180_production}"
+VERSION_PREFIX="${VERSION_PREFIX:-v1.8.1}"
+V180_DRIVE_OUT="${V180_DRIVE_OUT:-$DRIVE_ROOT/v181_production}"
 WHEEL_DIR="${WHEEL_DIR:-$DRIVE_ROOT/wheels}"
 
-WORK_ROOT="${WORK_ROOT:-/content/out_v180}"
-OUT_BASE="$WORK_ROOT/v1.8.0-Base"
-OUT_PRIME="$WORK_ROOT/v1.8.0-Prime"
-OUT_R0MAX="$WORK_ROOT/v1.8.0-R0Max"
-SHARED_R0_V180="${SHARED_R0_V180:-$V180_DRIVE_OUT/shared_r0_v180_turbo.pt}"
+WORK_ROOT="${WORK_ROOT:-/content/out_v181}"
+OUT_BASE="$WORK_ROOT/${VERSION_PREFIX}-Base"
+OUT_PRIME="$WORK_ROOT/${VERSION_PREFIX}-Prime"
+OUT_R0MAX="$WORK_ROOT/${VERSION_PREFIX}-R0Max"
+SHARED_R0_V180="${SHARED_R0_V180:-$V180_DRIVE_OUT/shared_r0_${VERSION_PREFIX}_turbo.pt}"
 SHARED_CHARLM="${SHARED_CHARLM:-$V161_DRIVE_OUT/shared_oof_charlm_v161.pkl}"
-LOG_DRIVER="${LOG_DRIVER:-/content/log_v180_student_driver.txt}"
+LOG_DRIVER="${LOG_DRIVER:-/content/log_${VERSION_PREFIX}_student_driver.txt}"
 
 BS="${BS:-256}"
 EVAL_BS="${EVAL_BS:-1024}"
-P1_STEPS="${P1_STEPS:-3200}"
+P1_STEPS="${P1_STEPS:-4000}"
 P2_STEPS="${P2_STEPS:-4200}"
 P2_LR="${P2_LR:-1.0e-3}"
 P3_QAT_STEPS="${P3_QAT_STEPS:-320}"
-SEED="${SEED:-20261229}"
+SEED="${SEED:-20261231}"
 RUN_TRACK_BASE="${RUN_TRACK_BASE:-1}"
 RUN_TRACK_PRIME="${RUN_TRACK_PRIME:-1}"
 RUN_TRACK_R0MAX="${RUN_TRACK_R0MAX:-0}"
@@ -47,7 +48,7 @@ AMP_BF16="${AMP_BF16:-1}"
 PREFETCH_WORKERS="${PREFETCH_WORKERS:-4}"
 
 mkdir -p "$WORK_ROOT" "$OUT_BASE" "$OUT_PRIME" "$OUT_R0MAX" \
-  "$V180_DRIVE_OUT/v1.8.0-Base" "$V180_DRIVE_OUT/v1.8.0-Prime" "$V180_DRIVE_OUT/v1.8.0-R0Max" "$WHEEL_DIR"
+  "$V180_DRIVE_OUT/${VERSION_PREFIX}-Base" "$V180_DRIVE_OUT/${VERSION_PREFIX}-Prime" "$V180_DRIVE_OUT/${VERSION_PREFIX}-R0Max" "$WHEEL_DIR"
 cd "$REPO_DIR"
 export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=true
@@ -105,7 +106,7 @@ done
 
 LOCAL_ST_POOL="/content/v180_superteacher_distill_pool.jsonl.gz"
 LOCAL_CAL_40K="/content/v180_cal_vidguard_40k.jsonl.gz"
-if [ -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" ]; then cp -u "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" "$LOCAL_ST_POOL"; fi
+if [ -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" ]; then cp -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" "$LOCAL_ST_POOL"; fi
 if [ -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" ]; then cp -u "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" "$LOCAL_CAL_40K"; fi
 
 TOK_PATH="$V07_DRIVE_DIR/v0.7.0-r2-omniveritas-b4_bili_picky_bpe_12k.json"
@@ -188,12 +189,12 @@ run_track() {
   sync_track "$ver" "$out_d"
 }
 
-# Phase 1 Shared `R0-Turbo v2` (`H=160`) trained ONCE (~1.8 min), unlocking full 96 GB MPS parallelism for Base + Prime!
+# Phase 1 Shared `R0-Turbo v2` (`H=160`) trained ONCE (~2 min)
 if [ ! -f "$SHARED_R0_V180" ] && ( [ "$RUN_TRACK_BASE" = "1" ] || [ "$RUN_TRACK_PRIME" = "1" ] ); then
   echo "[$(date +%H:%M:%S)] === Pre-training Shared Born-Again R0-Turbo v2 -> $SHARED_R0_V180 ===" | tee -a "$LOG_DRIVER"
   python3 -u -m meguviz_cac.train_v180_mesosphere_prime \
     "${COMMON_ARGS[@]}" \
-    --version "v1.8.0-R0Shared" \
+    --version "${VERSION_PREFIX}-R0Shared" \
     --arch "prime" \
     --out "$WORK_ROOT/r0_shared" \
     --checkpoint-dir "$WORK_ROOT/r0_shared" \
@@ -201,32 +202,32 @@ if [ ! -f "$SHARED_R0_V180" ] && ( [ "$RUN_TRACK_BASE" = "1" ] || [ "$RUN_TRACK_
     --p1-only 2>&1 | tee "$WORK_ROOT/log_r0_shared.txt"
 fi
 
-# Launch ALL enabled student tracks in parallel on 96 GB Blackwell CUDA MPS (~11-14 min total!)
+# Launch ALL enabled student tracks
 if [ "$MPS_PARALLEL" = "1" ]; then
-  echo "[$(date +%H:%M:%S)] Starting CUDA MPS & launching enabled v1.8.0 student tracks in PARALLEL (96 GB Blackwell)..." | tee -a "$LOG_DRIVER"
+  echo "[$(date +%H:%M:%S)] Starting CUDA MPS & launching enabled ${VERSION_PREFIX} student tracks in PARALLEL..." | tee -a "$LOG_DRIVER"
   nvidia-cuda-mps-control -d 2>/dev/null || true
   PIDS=()
-  [ "$RUN_TRACK_PRIME" = "1" ] && { run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180" & PIDS+=($!); }
-  [ "$RUN_TRACK_BASE" = "1" ] && { run_track "v1.8.0-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180" & PIDS+=($!); }
-  [ "$RUN_TRACK_R0MAX" = "1" ] && { run_track "v1.8.0-R0Max" "r0max" "$OUT_R0MAX" & PIDS+=($!); }
+  [ "$RUN_TRACK_PRIME" = "1" ] && { run_track "${VERSION_PREFIX}-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180" & PIDS+=($!); }
+  [ "$RUN_TRACK_BASE" = "1" ] && { run_track "${VERSION_PREFIX}-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180" & PIDS+=($!); }
+  [ "$RUN_TRACK_R0MAX" = "1" ] && { run_track "${VERSION_PREFIX}-R0Max" "r0max" "$OUT_R0MAX" & PIDS+=($!); }
   FAIL=0
   for pid in "${PIDS[@]}"; do
     wait "$pid" || FAIL=1
   done
-  [ "$FAIL" = "0" ] || { echo "[ERROR] One or more parallel v1.8.0 tracks failed!"; exit 1; }
+  [ "$FAIL" = "0" ] || { echo "[ERROR] One or more parallel ${VERSION_PREFIX} tracks failed!"; exit 1; }
 else
-  [ "$RUN_TRACK_BASE" = "1" ] && run_track "v1.8.0-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180"
-  [ "$RUN_TRACK_PRIME" = "1" ] && run_track "v1.8.0-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180"
-  [ "$RUN_TRACK_R0MAX" = "1" ] && run_track "v1.8.0-R0Max" "r0max" "$OUT_R0MAX"
+  [ "$RUN_TRACK_BASE" = "1" ] && run_track "${VERSION_PREFIX}-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180"
+  [ "$RUN_TRACK_PRIME" = "1" ] && run_track "${VERSION_PREFIX}-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180"
+  [ "$RUN_TRACK_R0MAX" = "1" ] && run_track "${VERSION_PREFIX}-R0Max" "r0max" "$OUT_R0MAX"
 fi
 
-# Combined v1.8.0 Scoreboard
-python3 - <<'PY' "$V180_DRIVE_OUT"
+# Combined Scoreboard
+python3 - <<'PY' "$V180_DRIVE_OUT" "$VERSION_PREFIX"
 import json, sys
 from pathlib import Path
-root = Path(sys.argv[1])
+root, pfx = Path(sys.argv[1]), sys.argv[2]
 board = {}
-for ver in ("v1.8.0-Base", "v1.8.0-Prime", "v1.8.0-R0Max"):
+for ver in (f"{pfx}-Base", f"{pfx}-Prime", f"{pfx}-R0Max"):
     mp = root / ver / f"metrics-{ver}.json"
     if mp.is_file():
         d = json.loads(mp.read_text(encoding="utf-8"))
@@ -239,6 +240,6 @@ for ver in ("v1.8.0-Base", "v1.8.0-Prime", "v1.8.0-R0Max"):
             "winner": d.get("v180_config", {}).get("auto_ship_winner"),
             "elapsed_s": d.get("elapsed_seconds"),
         }
-(root / "v180_comparison.json").write_text(json.dumps(board, ensure_ascii=False, indent=2), encoding="utf-8")
-print("[v1.8.0 Scoreboard]", json.dumps(board, ensure_ascii=False, indent=2))
+(root / f"{pfx}_comparison.json").write_text(json.dumps(board, ensure_ascii=False, indent=2), encoding="utf-8")
+print(f"[{pfx} Scoreboard]", json.dumps(board, ensure_ascii=False, indent=2))
 PY

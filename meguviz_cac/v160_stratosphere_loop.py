@@ -389,12 +389,52 @@ def fit_crossview_eba_h_fusion(
     prior_shift = float(sp_logit(pi_n) - sp_logit(0.5))
     bias_nat = float(max(-4.0, min(3.0, bias_cal + prior_shift)))
 
-    # Select `(m_pos, m_neg)` on disjoint cert split when supplied, else strict K-fold OOF linear predictions!
+    # Select `(w_a, w_b, m_pos, m_neg)` on disjoint cert split when supplied (monotonicity guard vs R0 & Deep!),
+    # else strict K-fold OOF linear predictions!
+    best_wa, best_wb, best_bias_cal, best_bias_nat = wa_f, wb_f, bias_cal, bias_nat
+    best_mp, best_mn, best_sc = float(m_pos_grid[0]), float(m_neg_grid[0]), -1e9
     if cert_r0 is not None and cert_deep is not None and cert_y is not None and len(cert_y) >= 24:
         ev_a = np.clip(np.asarray(cert_r0, dtype=np.float32), np.float32(-30.0), np.float32(30.0))
         ev_b = np.clip(np.asarray(cert_deep, dtype=np.float32), np.float32(-30.0), np.float32(30.0))
         ev_y = (np.asarray(cert_y) >= 0.5).astype(np.int32)
-        ev_lin = (np.float32(wa_f) * ev_a + np.float32(wb_f) * ev_b + np.float32(bias_nat)).astype(np.float32)
+
+        def _fit_bias_for_pair(wa_c: float, wb_c: float) -> tuple[float, float]:
+            comb = wa_c * a + wb_c * b
+            pos_m = y >= 0.5
+            n_pos_f, n_neg_f = max(1.0, float(pos_m.sum())), max(1.0, float((~pos_m).sum()))
+            sw = np.where(pos_m, 0.5 / n_pos_f, 0.5 / n_neg_f)
+            b_hat = float(bias_cal)
+            for _ in range(12):
+                p = expit(np.clip(comb + b_hat, -30.0, 30.0))
+                g = float(np.sum(sw * (p - y)))
+                h = float(np.sum(sw * p * (1.0 - p))) + 1e-4
+                step_b = max(-2.0, min(2.0, g / h))
+                b_hat -= step_b
+                if abs(step_b) < 1e-4:
+                    break
+            b_nat = float(max(-4.0, min(3.0, b_hat + prior_shift)))
+            return b_hat, b_nat
+
+        # Always include the fitted monotone pair + monotone ratio guard grid (including pure R0 / pure Deep bounds!)
+        cand_pairs: list[tuple[float, float, float, float]] = [(wa_f, wb_f, bias_cal, bias_nat)]
+        for wa_g, wb_g in ((0.15, 0.85), (0.30, 0.70), (0.50, 0.50), (0.70, 0.30), (0.85, 0.15), (0.0, 1.0), (1.0, 0.0)):
+            bc_g, bn_g = _fit_bias_for_pair(wa_g, wb_g)
+            cand_pairs.append((wa_g, wb_g, bc_g, bn_g))
+        mp_opts = tuple(dict.fromkeys([*m_pos_grid, 12.0]))
+        mn_opts = tuple(dict.fromkeys([*m_neg_grid, 12.0]))
+        for wa_c, wb_c, bc_c, bn_c in cand_pairs:
+            ev_lin = (np.float32(wa_c) * ev_a + np.float32(wb_c) * ev_b + np.float32(bn_c)).astype(np.float32)
+            for mp in mp_opts:
+                mp32 = np.float32(max(0.0, float(mp)))
+                for mn in mn_opts:
+                    mn32 = np.float32(max(0.0, float(mn)))
+                    f_cand = np.minimum(ev_a + mp32, np.maximum(ev_a - mn32, ev_lin)).astype(np.float32)
+                    pr_c, r95_c, r99_c = _rank_pr_r95_r99(ev_y, f_cand)
+                    sc = 0.45 * pr_c + 0.30 * r95_c + 0.25 * r99_c - 0.0002 * (float(mp) + float(mn))
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_wa, best_wb, best_bias_cal, best_bias_nat = wa_c, wb_c, bc_c, bn_c
+                        best_mp, best_mn = float(mp), float(mn)
     else:
         ev_a = a.astype(np.float32)
         ev_b = b.astype(np.float32)
@@ -420,17 +460,17 @@ def fit_crossview_eba_h_fusion(
             bsk_nat = float(max(-4.0, min(3.0, bsk + float(sp_logit(pi_n) - sp_logit(0.5)))))
             ev_lin[va] = (np.float32(wak) * ev_a[va] + np.float32(wbk) * ev_b[va] + np.float32(bsk_nat)).astype(np.float32)
 
-    best_mp, best_mn, best_sc = float(m_pos_grid[0]), float(m_neg_grid[0]), -1e9
-    for mp in m_pos_grid:
-        mp32 = np.float32(max(0.0, float(mp)))
-        for mn in m_neg_grid:
-            mn32 = np.float32(max(0.0, float(mn)))
-            f_cand = np.minimum(ev_a + mp32, np.maximum(ev_a - mn32, ev_lin)).astype(np.float32)
-            pr_c, r95_c, r99_c = _rank_pr_r95_r99(ev_y, f_cand)
-            # Mild parsimony tie-breaker favoring tighter Deep excursion caps when metrics tie
-            sc = 0.40 * pr_c + 0.35 * r99_c + 0.25 * r95_c - 0.0005 * (float(mp) + float(mn))
-            if sc > best_sc:
-                best_sc, best_mp, best_mn = sc, float(mp), float(mn)
+        for mp in m_pos_grid:
+            mp32 = np.float32(max(0.0, float(mp)))
+            for mn in m_neg_grid:
+                mn32 = np.float32(max(0.0, float(mn)))
+                f_cand = np.minimum(ev_a + mp32, np.maximum(ev_a - mn32, ev_lin)).astype(np.float32)
+                pr_c, r95_c, r99_c = _rank_pr_r95_r99(ev_y, f_cand)
+                sc = 0.45 * pr_c + 0.30 * r95_c + 0.25 * r99_c - 0.0002 * (float(mp) + float(mn))
+                if sc > best_sc:
+                    best_sc, best_mp, best_mn = sc, float(mp), float(mn)
+
+    wa_f, wb_f, bias_cal, bias_nat = best_wa, best_wb, best_bias_cal, best_bias_nat
 
     cfg = {
         "enabled": True,

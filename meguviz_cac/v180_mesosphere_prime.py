@@ -853,6 +853,8 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
         self.halt_utility_head = nn.Sequential(
             nn.Linear(AI_END_V130 * 2 + 6, 48), nn.SiLU(), nn.Linear(48, 1), nn.Softplus()
         )
+        # Initialize halt bias negative (~softplus(-2.5)=0.079) so confident T1 samples quickly learn < 0.015!
+        nn.init.constant_(self.halt_utility_head[-2].bias, -2.5)
         self.long_agg = DSTitanGuardAggregatorV180(AI_END_V130, PR_EMB_DIM_V130, sa_dim=64)
 
         self._compiled_r0: Any = None
@@ -1279,6 +1281,15 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
         if freeze_t1_prefix:
             with torch.no_grad():
                 s1 = fn_t1(input_ids, attention_mask, style_feats, engram_ids, loc_eff, zc_in, support_pairs, quote_scope, m6_eff, m7_surf, m7_uisr, return_diagnostics=return_diagnostics)
+            # v1.8.1 Fix: recompute `u_halt_t1` WITH grad on detached T1 features so `halt_utility_head` trains
+            # during Phase 2b while T1 logits/embeddings stay 0-ULP frozen!
+            s1 = dict(s1)
+            s1["u_halt_t1"] = self._predict_utility(
+                s1["emb_ai_t1"], torch.zeros_like(s1["emb_ai_t1"]),
+                s1["logit_ai_t1"], s1["logit_ai_r1"],
+                torch.zeros((B,), device=input_ids.device, dtype=s1["emb_ai_t1"].dtype),
+                s1["g_sup"],
+            )
         elif detach_b2b_query:
             s1 = self.forward_prelude_and_t1(input_ids, attention_mask, style_feats, engram_ids, loc_eff, zc_in, support_pairs, quote_scope, m6_eff, m7_surf, m7_uisr, return_diagnostics=return_diagnostics, detach_b2b_query=True)
         else:
@@ -2001,7 +2012,15 @@ class MeguvizV180CascadeEngine:
             unc = (p_cur >= float(self.step_policy.get("uncertain_lo", 0.12))) & (p_cur <= float(self.step_policy.get("uncertain_hi", 0.88)))
             return unc | (cur_u >= float(self.step_policy.get("u_halt_thresh", 0.015)))
 
-        ai_active = _need_more_ai(lg_ai, o1["u_halt_t1"], 1) | (np.abs(np.clip(lg_r0_ai, -6.0, 6.0) - np.clip(lg_ai, -6.0, 6.0)) >= float(self.step_policy.get("disagree_dt_thresh", 1.35)))
+        # v1.8.1 Fix: only trigger loop deepening on genuine sign/probability disagreement (NOT when R0=-4.8 & T1=-3.7 both say Human!)
+        p_r0_sig = expit(np.clip(lg_r0_ai, -12.0, 12.0))
+        p_t1_sig = expit(np.clip(lg_ai, -12.0, 12.0))
+        disagree_prob_thr = float(self.step_policy.get("disagree_prob_thresh", 0.22))
+        true_disagree = ((lg_r0_ai * lg_ai) < 0.0) | (
+            (np.abs(p_r0_sig - p_t1_sig) >= disagree_prob_thr)
+            & (np.abs(np.clip(lg_r0_ai, -6.0, 6.0) - np.clip(lg_ai, -6.0, 6.0)) >= float(self.step_policy.get("disagree_dt_thresh", 1.35)))
+        )
+        ai_active = _need_more_ai(lg_ai, o1["u_halt_t1"], 1) | true_disagree
         pr_active = np.ones((bs,), dtype=bool) if (force_depth is not None) else ((self._prob_pr(lg_pr) >= 0.08) & (self._prob_pr(lg_pr) <= 0.92))
 
         cur_ai, cur_pr, cur_M, cur_D, cur_W = o1["s_ai"], o1["s_pr"], o1["M_psd"], o1["D_val"], o1["W_fast"]

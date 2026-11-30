@@ -85,7 +85,7 @@ from .v180_mesosphere_prime import (
 _META_F32_KEYS_V180 = (
     "y_ai", "y_pr", "has_ai", "has_pr", "has_teacher", "kd_w",
     "t_ai_lg", "t_ai_r0", "t_pr_lg", "h7_delta_t", "has_h7",
-    "hard_neg", "hard_fn", "trust_neg", "dro_iw",
+    "hard_neg", "hard_fn", "trust_neg", "dro_iw", "hard_w", "teacher_conf",
 )
 
 
@@ -207,6 +207,8 @@ def _collate_v180_cpu(
             meta_f[12, j] = float(r.get("hard_fn", 0.0))
             meta_f[13, j] = float(r.get("trust_neg", 0.0))
             meta_f[14, j] = float(r.get("dro_iw", 1.0))
+            meta_f[15, j] = float(r.get("hard_w", 1.0))
+            meta_f[16, j] = float(r.get("teacher_conf", 0.0))
             era5[j] = int(r.get("era5", -1))
             sub4[j] = int(r.get("sub4", -1))
             dro_g[j] = int(r.get("_dro_g", 0))
@@ -275,7 +277,9 @@ class ExcessRiskGroupDROR5:
         if self.ref_risk is None:
             self.ref_risk = cur.copy()
             return {"q": [round(float(x), 4) for x in self.q], "excess": [0.0] * len(self.q), "kl": 0.0}
-        excess = np.maximum(0.0, cur - self.ref_risk)
+        # v1.8.1 Fix: slow EMA baseline + relative group gap so ER-DRO-R adapts continuously instead of freezing at step 50!
+        self.ref_risk = 0.85 * self.ref_risk + 0.15 * cur
+        excess = np.maximum(0.0, cur - np.minimum(self.ref_risk, float(np.median(cur))))
         q_raw = self.q * np.exp(self.eta * np.clip(excess, 0.0, 2.0))
         q_raw /= q_raw.sum()
         if q_raw[2] > self.hard_cap:
@@ -565,7 +569,7 @@ def main() -> None:
 
     # Schedules
     ap.add_argument("--batch-size", type=int, default=256)
-    ap.add_argument("--p1-steps", type=int, default=3200)
+    ap.add_argument("--p1-steps", type=int, default=4000)
     ap.add_argument("--apd-steps", type=int, default=400)
     ap.add_argument("--p2-steps", type=int, default=4200)
     ap.add_argument("--p2-lr", type=float, default=1.0e-3)
@@ -574,6 +578,16 @@ def main() -> None:
     ap.add_argument("--qat-lr", type=float, default=4.0e-5)
     ap.add_argument("--skip-qat", action="store_true")
     ap.add_argument("--auto-ship-gate", action=argparse.BooleanOptionalAction, default=True)
+
+    # v1.8.1 Anti-Dilution Synthetic Caps & Real-Bilibili Upsampling (fixes 96% synth AI flood + length shortcut!)
+    ap.add_argument("--v04-cap", type=int, default=3500, help="Length-stratified cap on v04_confirmed_ai_plugin rows")
+    ap.add_argument("--v08-synth-cap", type=int, default=3500, help="Length-stratified cap on v08_pack1_A_committee_synth_ai rows")
+    ap.add_argument("--other-synth-cap", type=int, default=9000, help="Length-stratified cap on other confirmed_synth_ai rows")
+    ap.add_argument("--real-ai-upsample", type=int, default=4, help="Upsample factor for real Bilibili AI rows")
+    ap.add_argument("--short-real-ai-upsample", type=int, default=6, help="Total upsample factor for short (<=65c) real Bilibili AI rows")
+    ap.add_argument("--r0-kd-weight", type=float, default=0.75, help="Phase 1 R0 soft-KD weight from Super-Teacher array")
+    ap.add_argument("--deep-kd-weight", type=float, default=0.80, help="Phase 2a Deep soft-KD weight from Super-Teacher array")
+    ap.add_argument("--logit-huber-weight", type=float, default=0.06, help="Smooth Huber logit distillation weight on low-disagreement teacher consensus")
 
     # Losses, H7 Process Supervision, M7 6-Stratum, M8 IUT, M9 Caps
     ap.add_argument("--use-tcbr-r", action=argparse.BooleanOptionalAction, default=True)
@@ -691,9 +705,30 @@ def main() -> None:
             if 0.0 <= ya_c <= 1.0:
                 cal_cert_rows.append({"text": ct, "y_ai": ya_c, "y_pr": float(cr.get("y_pr", 0.0))})
 
-    # Load primary `v180_superteacher_distill_pool.jsonl.gz` (with H7 deltas & teacher disagreement!) or fallback
+    # Load primary `v180_superteacher_distill_pool.jsonl.gz` (with v1.8.1 Anti-Dilution Synthetic Cap + Real-Bili Upsampling!)
+    def _cap_len_stratified(rows_in: list[dict[str, Any]], cap: int, r_rng: random.Random) -> list[dict[str, Any]]:
+        if cap <= 0 or len(rows_in) <= cap:
+            return list(rows_in)
+        buckets: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: [], 3: [], 4: []}
+        for row in rows_in:
+            L = len(row["text"])
+            bi = 0 if L < 30 else (1 if L < 50 else (2 if L < 150 else (3 if L < 300 else 4)))
+            buckets[bi].append(row)
+        non_empty = [b for b in buckets.values() if b]
+        per_b = max(1, cap // max(1, len(non_empty)))
+        sel, rem = [], []
+        for b in non_empty:
+            r_rng.shuffle(b)
+            sel.extend(b[:per_b])
+            rem.extend(b[per_b:])
+        if len(sel) < cap and rem:
+            r_rng.shuffle(rem)
+            sel.extend(rem[: cap - len(sel)])
+        return sel[:cap]
+
     v180_pool: list[dict[str, Any]] = []
     if args.v180_distill_pool is not None and args.v180_distill_pool.is_file():
+        raw_v04, raw_v08_synth, raw_other_synth, raw_real_ai, raw_other = [], [], [], [], []
         for r in read_jsonl_any_v140(args.v180_distill_pool):
             txt = str(r.get("text", "") or "").strip()
             if not txt:
@@ -715,27 +750,69 @@ def main() -> None:
             tier = str(r.get("tier", "T1"))
             orig = str(r.get("origin_type", "") or "").lower()
             src = str(r.get("eff_ai_source", "") or "").lower()
-            kd_w = tw * math.exp(-0.15 * abs(dis)) if tier != "T0_DIAMOND_GOLD" else tw
+            is_v04 = "v04_confirmed_ai_plugin" in src
+            is_v08_s = "v08_pack1_a_committee_synth" in src
+            is_synth_ai = (has_a > 0.5 and ya >= 0.5) and (is_v04 or is_v08_s or ("synth" in orig))
+            is_real_ai = (has_a > 0.5 and ya >= 0.5) and (not is_synth_ai)
+            is_real_t0 = (tier == "T0_DIAMOND_GOLD") and (not is_synth_ai) and ("v04" not in src)
+
+            kd_w = tw * math.exp(-0.12 * abs(dis)) if not is_real_t0 else tw
+            # Trust 12-teacher soft labels strongly on T1/synthetic; keep full hard supervision on real Bili Diamond Gold!
+            hard_w = 1.0 if is_real_t0 else (0.35 if is_synth_ai else 0.55)
+            t_conf = 1.0 if abs(dis) < 1.25 else max(0.25, math.exp(-0.35 * (abs(dis) - 1.25)))
             is_ml_banter = ("pre_llm" in src) or ("packa" in src) or ("packh" in src) or ("packj" in src) or any(0x3040 <= ord(c) <= 0x30FF for c in txt[:120])
-            is_hard = (dis >= 1.4) or (has_a > 0.5 and ya <= 0.25 and t_ai_ens >= 0.5) or (has_a > 0.5 and ya >= 0.70 and t_ai_ens <= -0.5)
+            # v1.8.1 Fix: NEVER upsample teacher-disagreed noisy synthetic positives into hard_frontier!
+            is_hard_neg = (has_a > 0.5 and ya <= 0.25 and t_ai_ens >= 0.5)
+            is_hard_fn = is_real_ai and (ya >= 0.70 and t_ai_ens <= -0.3)
+            is_hard = is_hard_neg or is_hard_fn or ((not is_synth_ai) and dis >= 1.4)
             is_long = (len(txt) >= 220) or bool(r.get("is_hybrid_mixed", False))
-            # Keep grp_pools[1] strictly PURE real-Bilibili Diamond Gold (exclude v04 & confirmed_synth_ai!)
-            is_real_t0 = (tier == "T0_DIAMOND_GOLD") and ("v04" not in src) and ("synth" not in orig)
             g_idx = 2 if is_hard else (3 if is_long else (4 if is_ml_banter else (1 if is_real_t0 else 0)))
-            v180_pool.append({
+            row_obj = {
                 "text": txt, "y_ai": max(0.0, min(1.0, ya)) if has_a > 0.5 else 0.0,
                 "y_pr": max(0.0, min(1.0, yp)) if has_p > 0.5 else 0.0,
                 "has_ai": has_a, "has_pr": has_p, "has_teacher": 1.0, "kd_w": kd_w,
+                "hard_w": hard_w, "teacher_conf": t_conf,
                 "t_ai_lg": t_ai_ens, "t_ai_r0": t_r0_tgt, "t_pr_lg": t_pr_ens,
                 "h7_delta_t": float(r.get("h7_delta_t", 0.0)), "has_h7": 1.0 if ("h7_delta_t" in r) else 0.0,
-                "hard_neg": 1.0 if (is_hard and ya <= 0.25) else 0.0,
-                "hard_fn": 1.0 if (is_hard and ya >= 0.70) else 0.0,
-                "trust_neg": 1.0 if (has_a > 0.5 and ya <= 0.20 and tier == "T0_DIAMOND_GOLD") else 0.0,
+                "hard_neg": 1.0 if is_hard_neg else 0.0,
+                "hard_fn": 1.0 if is_hard_fn else 0.0,
+                "trust_neg": 1.0 if (has_a > 0.5 and ya <= 0.20 and is_real_t0) else 0.0,
                 "era5": int(r.get("era5", -1)), "sub4": int(r.get("sub4", -1)), "_dro_g": g_idx,
-            })
-            if args.smoke_test and len(v180_pool) >= 600:
+                "_is_synth_ai": is_synth_ai, "_is_real_ai": is_real_ai,
+            }
+            if is_v04:
+                raw_v04.append(row_obj)
+            elif is_v08_s:
+                raw_v08_synth.append(row_obj)
+            elif is_synth_ai:
+                raw_other_synth.append(row_obj)
+            elif is_real_ai:
+                raw_real_ai.append(row_obj)
+            else:
+                raw_other.append(row_obj)
+            if args.smoke_test and (len(raw_v04) + len(raw_v08_synth) + len(raw_other_synth) + len(raw_real_ai) + len(raw_other)) >= 600:
                 break
-        print(f"[v1.8.0-SuperTeacherPool] Loaded {len(v180_pool):,} zero-leak rows (H7 process targets active!)", flush=True)
+
+        cap_rng = random.Random(args.seed + 181)
+        sel_v04 = _cap_len_stratified(raw_v04, int(args.v04_cap), cap_rng)
+        sel_v08 = _cap_len_stratified(raw_v08_synth, int(args.v08_synth_cap), cap_rng)
+        sel_oth_s = _cap_len_stratified(raw_other_synth, int(args.other_synth_cap), cap_rng)
+        up_real: list[dict[str, Any]] = []
+        n_up_std = max(1, int(args.real_ai_upsample))
+        n_up_sh = max(n_up_std, int(args.short_real_ai_upsample))
+        for rr in raw_real_ai:
+            k_rep = n_up_sh if len(rr["text"]) <= 65 else n_up_std
+            up_real.extend([rr] * k_rep)
+        v180_pool = raw_other + sel_v04 + sel_v08 + sel_oth_s + up_real
+        cap_rng.shuffle(v180_pool)
+        n_synth_kept = len(sel_v04) + len(sel_v08) + len(sel_oth_s)
+        n_synth_raw = len(raw_v04) + len(raw_v08_synth) + len(raw_other_synth)
+        print(
+            f"[v1.8.1-AntiDilutionPool] Loaded {len(v180_pool):,} zero-leak rows | "
+            f"SynthAI capped {n_synth_raw:,}->{n_synth_kept:,} (v04={len(sel_v04):,}, v08={len(sel_v08):,}, oth={len(sel_oth_s):,}) | "
+            f"RealBiliAI upsampled {len(raw_real_ai):,}->{len(up_real):,} | Human/Other={len(raw_other):,}",
+            flush=True,
+        )
     elif args.distill_pool is not None and args.distill_pool.is_file():
         v180_pool = _load_v140_distill_pool(args.distill_pool, blocked_sha, smoke_test=args.smoke_test)
         for r in v180_pool:
@@ -844,24 +921,36 @@ def main() -> None:
         flush=True,
     )
 
-    # Build 5-group ER-DRO-R pools
+    # Build 5-group ER-DRO-R pools + v1.8.1 Medium-Long Human Armor pool (destroys len>=50 shortcut!)
     grp_pools = [[r for r in all_train if int(r.get("_dro_g", 0)) == g] or all_train for g in range(5)]
     dro = ExcessRiskGroupDROR5()
     d_promo = [r for r in all_train if float(r.get("y_pr", 0.0)) >= 0.5 or float(r.get("t_pr_lg", -5.0)) >= 0.5] or all_train
+    medlong_hu = [r for r in all_train if float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 1.0)) <= 0.20 and len(r["text"]) >= 45] or all_train
+    print(
+        f"[v1.8.1-Pools] grp_sizes={[len(g) for g in grp_pools]} | medlong_hu(>=45c)={len(medlong_hu):,} | promo={len(d_promo):,}",
+        flush=True,
+    )
 
     def _sample_natural_r0_batch(bs_n: int) -> list[dict[str, Any]]:
-        n_nat, n_gold, n_ml = int(bs_n * 0.50), int(bs_n * 0.22), int(bs_n * 0.14)
-        n_pr = max(4, bs_n - n_nat - n_gold - n_ml)
-        out_r = rng.choices(all_train, k=n_nat) + rng.choices(grp_pools[1], k=n_gold) + rng.choices(grp_pools[4], k=n_ml) + rng.choices(d_promo, k=n_pr)
+        n_nat, n_gold, n_mlh, n_ml = int(bs_n * 0.42), int(bs_n * 0.18), int(bs_n * 0.18), int(bs_n * 0.10)
+        n_pr = max(4, bs_n - n_nat - n_gold - n_mlh - n_ml)
+        out_r = (
+            rng.choices(all_train, k=n_nat)
+            + rng.choices(grp_pools[1], k=n_gold)
+            + rng.choices(medlong_hu, k=n_mlh)
+            + rng.choices(grp_pools[4], k=n_ml)
+            + rng.choices(d_promo, k=n_pr)
+        )
         rng.shuffle(out_r)
         return out_r[:bs_n]
 
     def _sample_deep_batch(bs_n: int) -> list[dict[str, Any]]:
         if not args.use_er_dro_r:
             return _sample_natural_r0_batch(bs_n)
-        # Reserve ~5% (~13 rows/batch) for Promo + Q4 human-promo positives so Promo & Q4 armor stay sharp every step!
+        # Reserve ~5% for Promo/Q4 + ~14% for Medium-Long Human Armor so len>=50 stays human-anchored every step!
         n_pr_res = max(2, int(round(0.05 * bs_n)))
-        rem_bs = max(10, bs_n - n_pr_res)
+        n_mlh_res = max(4, int(round(0.14 * bs_n)))
+        rem_bs = max(10, bs_n - n_pr_res - n_mlh_res)
         out_r = []
         counts = np.maximum(2, np.round(dro.q * rem_bs).astype(int))
         counts[0] += max(0, rem_bs - int(counts.sum()))
@@ -870,6 +959,9 @@ def main() -> None:
             for it in rng.choices(grp_pools[g], k=int(counts[g])):
                 cp = dict(it); cp["_dro_g"] = g; cp["dro_iw"] = iw
                 out_r.append(cp)
+        for it in rng.choices(medlong_hu, k=n_mlh_res):
+            cp = dict(it); cp["dro_iw"] = 1.0
+            out_r.append(cp)
         for it in rng.choices(d_promo, k=n_pr_res):
             cp = dict(it); cp["dro_iw"] = 1.0
             out_r.append(cp)
@@ -916,14 +1008,23 @@ def main() -> None:
             r0_only=r0_only, use_amp=use_amp, amp_dtype=amp_dtype, precollated=pre_val_r0 if r0_only else pre_val_dp,
         )
         y_v = np.array([int(r.get("y_ai", 0.0) >= 0.5) for r in val_sel_rows], dtype=np.int32)
+        lens_v = np.array([len(r["text"]) for r in val_sel_rows], dtype=np.int32)
         key = "logit_ai_r0" if r0_only else f"logit_ai_t{outer_steps}"
         m = _eval_bin(y_v, p[key])
         res = {"sel_obj": round(0.50 * m["pr"] + 0.25 * m["r95"] + 0.25 * m["r99"], 5), "pr": m["pr"], "r95": m["r95"], "r99": m["r99"]}
+        # v1.8.1 Telemetry: separate Short (<50c) vs MedLong (>=50c) PR so any length shortcut is spotted immediately!
+        sh_m, ml_m = (lens_v < 50), (lens_v >= 50)
+        if sh_m.any() and y_v[sh_m].sum() >= 3 and (y_v[sh_m] == 0).sum() >= 3:
+            res["sh_pr"] = round(float(average_precision_score(y_v[sh_m], p[key][sh_m])), 4)
+        if ml_m.any() and y_v[ml_m].sum() >= 3 and (y_v[ml_m] == 0).sum() >= 3:
+            res["ml_pr"] = round(float(average_precision_score(y_v[ml_m], p[key][ml_m])), 4)
         if not r0_only and outer_steps >= 4:
             m1 = _eval_bin(y_v, p["logit_ai_t1"])
             p_t1 = expit(np.clip(p["logit_ai_t1"], -20, 20))
             d14 = p[f"logit_ai_t{outer_steps}"] - p["logit_ai_t1"]
             res.update({"t1_pr": m1["pr"], "t4_minus_t1_pr": round(m["pr"] - m1["pr"], 4), "B_cert": round(float(np.mean((y_v - p_t1) * d14) - 0.125 * np.mean(d14 ** 2)), 5)})
+            if "u_halt_t1" in p:
+                res["u_t1_med"] = round(float(np.median(p["u_halt_t1"])), 4)
         return res
 
     bs = 64 if args.smoke_test else int(args.batch_size)
@@ -968,10 +1069,13 @@ def main() -> None:
                 r0 = model.forward_r0(bk["c1"], bk["c2"], bk["c3"], bk["cm"], bk["cf"], bk["m6_ph"], bk["m7_surf"], bk["m7_uisr"])
                 z_r0 = r0["logit_ai_r0"].float()
                 ai_v, pr_v = bk["has_ai"] > 0.5, bk["has_pr"] > 0.5
-                loss_ai = (F.binary_cross_entropy_with_logits(z_r0, bk["y_ai"], reduction="none") * ai_v.float()).sum() / ai_v.float().sum().clamp_min(1.0)
+                hw_ai = ai_v.float() * bk["hard_w"]
+                loss_ai = (F.binary_cross_entropy_with_logits(z_r0, bk["y_ai"], reduction="none") * hw_ai).sum() / hw_ai.sum().clamp_min(1.0)
                 loss_pr = (F.binary_cross_entropy_with_logits(r0["logit_promo_r0"].float(), bk["y_pr"], reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0)
                 has_t = (bk["has_teacher"] > 0.5) & ai_v
                 l_kd = (F.binary_cross_entropy_with_logits(z_r0 / 1.5, torch.sigmoid(bk["t_ai_r0"] / 1.5), reduction="none") * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
+                tc_w = has_t.float() * bk["teacher_conf"]
+                l_hub_r0 = (F.smooth_l1_loss(z_r0.clamp(-7.0, 7.0), bk["t_ai_r0"].clamp(-7.0, 7.0), reduction="none") * tc_w).sum() / tc_w.sum().clamp_min(1.0)
                 has_t_any = (bk["has_teacher"] > 0.5).float()
                 l_kd_pr_r0 = (F.binary_cross_entropy_with_logits(r0["logit_promo_r0"].float() / 1.5, torch.sigmoid(bk["t_pr_lg"] / 1.5), reduction="none") * has_t_any).sum() / has_t_any.sum().clamp_min(1.0)
                 l_inv = _compute_6stratum_m7_y0_loss(z_r0, bk["y_ai"], ai_v, bk["m7_surf"])
@@ -983,12 +1087,12 @@ def main() -> None:
                     top_tr = torch.topk(torch.where(tr_m, z_r0, torch.full_like(z_r0, -1e9)), k=min(k_c, len(z_r0)), largest=True).values
                     l_tr = F.softplus(top_tr + 1.5).clamp_max(4.0).mean() * (tr_m.sum() >= 4).float()
                     l_un = (4.0 * torch.sigmoid((z_r0 + 1.0) * 0.5) * un_m.float()).sum() / un_m.float().sum().clamp_min(1.0)
-                    l_tcbr_r0 = 0.08 * (0.75 * l_tr + 0.25 * l_un)
+                    l_tcbr_r0 = 0.04 * (0.75 * l_tr + 0.25 * l_un)
                 err_ai = ((z_r0.detach() >= 0.0).float() != (bk["y_ai"] >= 0.5).float()).float()
                 err_pr = ((r0["logit_promo_r0"].detach() >= 0.0).float() != (bk["y_pr"] >= 0.5).float()).float()
                 l_def = 0.20 * ((F.binary_cross_entropy_with_logits(r0["defer_ai_r0_logit"].float(), err_ai, reduction="none") * ai_v.float()).sum() / ai_v.float().sum().clamp_min(1.0)
                                 + (F.binary_cross_entropy_with_logits(r0["defer_pr_r0_logit"].float(), err_pr, reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0))
-                loss = loss_ai + 0.60 * loss_pr + 0.45 * l_kd + 0.25 * l_kd_pr_r0 + 0.06 * l_inv + l_tcbr_r0 + l_def
+                loss = loss_ai + 0.60 * loss_pr + float(args.r0_kd_weight) * l_kd + float(args.logit_huber_weight) * l_hub_r0 + 0.30 * l_kd_pr_r0 + 0.06 * l_inv + l_tcbr_r0 + l_def
                 if has_cf and step % 4 == 0:
                     ch = sample_cf_mirror_batch_v140(corpus, 4 if args.smoke_test else 16, rng)
                     if ch:
@@ -1057,14 +1161,17 @@ def main() -> None:
 
         if not is_stage2:
             per_ai = F.binary_cross_entropy_with_logits(z_last, y_ai, reduction="none")
-            loss = (per_ai * ai_v.float() * iw).sum() / (ai_v.float() * iw).sum().clamp_min(1.0)
-            loss = loss + 0.16 * (F.binary_cross_entropy_with_logits(od["logit_ai_r1"].float(), y_ai, reduction="none") * ai_v.float()).sum() / ai_v.float().sum().clamp_min(1.0)
+            hw_ai = ai_v.float() * iw * bk["hard_w"]
+            loss = (per_ai * hw_ai).sum() / hw_ai.sum().clamp_min(1.0)
+            loss = loss + 0.16 * (F.binary_cross_entropy_with_logits(od["logit_ai_r1"].float(), y_ai, reduction="none") * hw_ai).sum() / hw_ai.sum().clamp_min(1.0)
             l_kd = (F.binary_cross_entropy_with_logits(z_last / 1.5, torch.sigmoid(bk["t_ai_lg"] / 1.5), reduction="none") * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
-            loss = loss + 0.40 * l_kd
+            tc_w = has_t.float() * bk["teacher_conf"]
+            l_hub = (F.smooth_l1_loss(z_last.clamp(-7.0, 7.0), bk["t_ai_lg"].clamp(-7.0, 7.0), reduction="none") * tc_w).sum() / tc_w.sum().clamp_min(1.0)
+            loss = loss + float(args.deep_kd_weight) * l_kd + float(args.logit_huber_weight) * l_hub
             l_pr = (F.binary_cross_entropy_with_logits(od["logit_promo"].float(), bk["y_pr"], reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0)
             has_t_any = (bk["has_teacher"] > 0.5).float()
             l_kd_pr = (F.binary_cross_entropy_with_logits(od["logit_promo"].float() / 1.5, torch.sigmoid(bk["t_pr_lg"] / 1.5), reduction="none") * has_t_any).sum() / has_t_any.sum().clamp_min(1.0)
-            loss = loss + 0.55 * l_pr + 0.30 * l_kd_pr
+            loss = loss + 0.55 * l_pr + 0.35 * l_kd_pr
 
             # Supervise Promo sub4 clusters (`hard_contact/affiliate/soft_shill/self_promo`) + Era-GRL invariance!
             sub4_m = (bk["sub4"] >= 0) & (bk["sub4"] < 4)
@@ -1075,12 +1182,14 @@ def main() -> None:
                 era_4 = torch.where(bk["era5"] >= 0, bk["era5"].clamp(max=3), bk["era5"])
                 loss = loss + 0.04 * era_grl(od["emb_ai"], era_4, is_clean_hu, lam=0.25)
 
-            # `B2b` Hard-Margin Dual-Manifold Epistemic Energy Loss (cures P99 without hurting v3-hard!)
+            # v1.8.1 Fix: Smooth calibrated BCE + Teacher KD on `B2b` Hopfield gap (replaces hard +/-1.2 hinge that collapsed Deep into a binary step!)
             if model.b2b_hopfield is not None and float(args.hop_margin_weight) > 0.0:
                 hw = od["hop_witness"].float()
-                e_h, d_gap = hw[:, 0], hw[:, 2]
-                l_hm = torch.where(y_bin >= 0.5, F.relu(1.2 - d_gap), F.relu(1.2 + d_gap) + 0.04 * F.relu(e_h + 0.25))
-                loss = loss + float(args.hop_margin_weight) * (l_hm * ai_v.float()).sum() / ai_v.float().sum().clamp_min(1.0)
+                e_h, e_a, d_gap = hw[:, 0], hw[:, 1], hw[:, 2]
+                l_hop_h = (F.binary_cross_entropy_with_logits(d_gap * 2.0, y_ai, reduction="none") * hw_ai).sum() / hw_ai.sum().clamp_min(1.0)
+                l_hop_kd = (F.binary_cross_entropy_with_logits(d_gap * 2.0, torch.sigmoid(bk["t_ai_lg"] / 1.5), reduction="none") * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
+                l_hop_reg = 0.01 * (e_h.pow(2) + e_a.pow(2)).mean()
+                loss = loss + float(args.hop_margin_weight) * (0.50 * l_hop_h + 0.50 * l_hop_kd + l_hop_reg)
 
             # 6-Stratum `M7 Y=0` Conditional Distribution Invariance (`ZH_s/m/l, JA_kana, EN_latin, Mixed`!)
             if float(args.cnma_inv_weight) > 0.0:
@@ -1088,14 +1197,16 @@ def main() -> None:
         else:
             # Phase 2b: Exact 0-ULP Prefix-Frozen Protected `PNBR-R` + `H7` Layer-27 Process-Delta Supervision!
             per_ai = F.binary_cross_entropy_with_logits(z_last, y_ai, reduction="none")
+            hw_ai = ai_v.float() * iw * bk["hard_w"]
             loss = torch.zeros((), device=device, dtype=torch.float32)
             for ti in range(1, len(lgs)):
                 zt, zp = lgs[ti].float(), lgs[ti - 1].detach().float()
-                l_t = (F.binary_cross_entropy_with_logits(zt, y_ai, reduction="none") * ai_v.float() * iw).sum() / (ai_v.float() * iw).sum().clamp_min(1.0)
+                l_t = (F.binary_cross_entropy_with_logits(zt, y_ai, reduction="none") * hw_ai).sum() / hw_ai.sum().clamp_min(1.0)
+                l_t_kd = (F.binary_cross_entropy_with_logits(zt / 1.5, torch.sigmoid(bk["t_ai_lg"] / 1.5), reduction="none") * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
                 dl = zt - zp
                 fc, dc = zp - zp.mean(), dl - dl.mean()
                 corr = (fc * dc).sum() / (fc.norm() * dc.norm() + 1e-6)
-                loss = loss + (0.50 * l_t + 0.03 * corr.pow(2))
+                loss = loss + (0.35 * l_t + 0.25 * l_t_kd + 0.03 * corr.pow(2))
 
             # H7 SenseNova-Loop-9B Layer-27 Pass-1->Pass-2 Process-Delta Alignment!
             if float(args.h7_proc_weight) > 0.0 and len(lgs) >= 2:
@@ -1108,9 +1219,14 @@ def main() -> None:
 
             ptp = model.core.sketch_P.float().T @ model.core.sketch_P.float()
             loss = loss + 0.01 * (ptp - torch.eye(SKETCH_R_V170, device=device)).pow(2).sum()
-            if od.get("u_halt_steps"):
-                u_tgt = (lgs[-1].detach().float() - lgs[0].detach().float()).abs().clamp(0.0, 2.0) * 0.25
-                loss = loss + 0.10 * F.smooth_l1_loss(od["u_halt_steps"][0].float(), u_tgt)
+            # v1.8.1 Fix: supervise ALL `u_halt_steps` (t1, t2, t3) with L1 so confident T1 samples drop < 0.015!
+            u_steps = od.get("u_halt_steps") or []
+            if u_steps:
+                l_u_tot = torch.zeros((), device=device, dtype=torch.float32)
+                for ui, u_pred in enumerate(u_steps[:-1] if len(u_steps) > 1 else u_steps):
+                    u_tgt = (lgs[-1].detach().float() - lgs[min(ui, len(lgs) - 1)].detach().float()).abs().clamp(0.0, 2.0) * 0.25
+                    l_u_tot = l_u_tot + F.l1_loss(u_pred.float(), u_tgt)
+                loss = loss + 0.30 * l_u_tot / max(1, len(u_steps) - 1 if len(u_steps) > 1 else 1)
 
         if args.use_tcbr_r and (not in_qat) and float(args.cvar_weight) > 0.0:
             hu_m = ai_v & (y_ai <= 0.20)
@@ -1454,9 +1570,20 @@ def main() -> None:
     mn_grid = tuple(float(x) for x in args.eba_m_neg_grid.split(",") if x.strip())
     cv_fusion = fit_crossview_eba_h_fusion(
         p_fit["logit_ai_r0"], p_fit["logit_ai_t4"], y_fit_ai, pi_nat=float(args.eba_pi_nat),
-        m_pos_grid=mp_grid, m_neg_grid=mn_grid, min_w_a=0.20, min_w_b=0.55,
+        m_pos_grid=mp_grid, m_neg_grid=mn_grid, min_w_a=0.15, min_w_b=0.15,
         cert_r0=p_cert["logit_ai_r0"], cert_deep=p_cert["logit_ai_t4"], cert_y=y_cert_ai,
     ) if args.use_eba_h else {"enabled": False, "formula": "none"}
+    if len(y_cert_ai) >= 16 and y_cert_ai.sum() >= 2:
+        cert_fused = apply_crossview_late_fusion(p_cert["logit_ai_r0"], p_cert["logit_ai_t4"], cv_fusion)
+        ev_r0_c = _eval_bin(y_cert_ai, p_cert["logit_ai_r0"])
+        ev_dp_c = _eval_bin(y_cert_ai, p_cert["logit_ai_t4"])
+        ev_fu_c = _eval_bin(y_cert_ai, cert_fused)
+        print(
+            f"  [v1.8.1-CertAudit] R0(PR={ev_r0_c['pr']},R95={ev_r0_c['r95']}) | "
+            f"Deep(PR={ev_dp_c['pr']},R95={ev_dp_c['r95']}) | "
+            f"Fused(PR={ev_fu_c['pr']},R95={ev_fu_c['r95']},w={cv_fusion.get('w_a')}/{cv_fusion.get('w_b')})",
+            flush=True,
+        )
 
     fit_fused_t4 = apply_crossview_late_fusion(p_fit["logit_ai_r0"], p_fit["logit_ai_t4"], cv_fusion)
     # Fit temperature directly on `fit_fused_t4` (already natural-prior centered; NEVER subtract negative prior_shift!)
@@ -1505,11 +1632,25 @@ def main() -> None:
         "rung0_pr_ltt_policy": {"enabled": False, "tau_promo": 0.015, "defer_max": 0.35, "max_chars": 180},
         "crossview_late_fusion": cv_fusion,
         "long_focal_router": {"enabled": bool(args.use_kadane_focal_router), "win_chars": 160, "max_chunks": 6, "lambda": 0.92, "titan_gate": 0.85},
-        "anytime_step_policy": {"enabled": True, "max_infer_steps": 4, "u_halt_thresh": 0.015, "disagree_dt_thresh": 1.35, "uncertain_lo": 0.12, "uncertain_hi": 0.88, "t1_exit_enabled": True},
+        "anytime_step_policy": {"enabled": True, "max_infer_steps": 4, "u_halt_thresh": 0.015, "disagree_dt_thresh": 1.35, "disagree_prob_thresh": 0.22, "uncertain_lo": 0.12, "uncertain_hi": 0.88, "t1_exit_enabled": True},
     }
     export_rep = export_v180_bootable_and_onnx(model, args.v07_tokenizer, manifest, out_dir, args.version, charlm=full_charlm)
     eng = MeguvizV180CascadeEngine(out_dir, threads=4, r0_threads=2)
     ci_gates = run_v180_ci_gates(model, tokenizer, export_rep, out_dir, device, charlm=full_charlm, engine=eng)
+    # v1.8.1 Non-Blind Synthetic Sanity Audit (T1 exit% + synthetic human/AI probes; ZERO OjinjinBench!)
+    _syn_probes = [
+        ("H_casual", "笑死我了，这个插件装完直接起飞[doge]", 0),
+        ("H_tech", "节点参考Blender材质节点这个思路挺对，接口丑不丑先不说，能白盒点开看子代理在干啥就很难得。", 0),
+        ("H_milk_tea", "我今天下午去楼下买奶茶，排队排了半个小时结果前面那个人一口气点了二十杯，老板手都摇冒烟了，不过最后喝了一口味道还不错。", 0),
+        ("H_gpu_paste", "刚才自己动手把显卡驱动重装了一遍，顺手把散热硅脂换成了相变片，烤鸡半小时温度从86度降到了69度，风扇声音也安静多了。", 0),
+        ("A_concise", "渲染省人眼不省token，卡片留在上下文里每轮重读，画得越漂亮账越贵", 1),
+        ("A_aphorism", "要的不是一次点击，是整只手。给权限容易，收回来难。", 1),
+        ("A_recap", "373行字幕读完：前两步重在定位边界，最后一步才是真正决定通过率的关键——慢一点反而不容易返工。", 1),
+    ]
+    _sp_out = eng.predict_batch([x[1] for x in _syn_probes], max_batch=16, force_full=False)
+    _sp_ok = sum(int((1 if o["prob_ai"] >= 0.5 else 0) == exp) for o, (_, _, exp) in zip(_sp_out, _syn_probes))
+    _sp_rungs = [int(o["exit_rung_ai"]) for o in _sp_out]
+    print(f"  [v1.8.1-SynthSanity] passed={_sp_ok}/{len(_syn_probes)} | rungs={_sp_rungs}", flush=True)
     phase_timings["export_and_28ci_sec"] = round(time.time() - t_phase, 2)
 
     p_t1_c = expit(np.clip(p_cert["logit_ai_t1"], -20, 20))
