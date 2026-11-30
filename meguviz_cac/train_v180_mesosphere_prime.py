@@ -73,6 +73,7 @@ from .v180_mesosphere_prime import (
     MeguvizV180CascadeEngine,
     MeguvizV180MesospherePrimeModel,
     apply_mgvz10_quant_roundtrip_inplace_v180,
+    build_pruned_electra_rtd_tokenizer,
     export_v180_bootable_and_onnx,
     run_v180_ci_gates,
 )
@@ -579,12 +580,20 @@ def main() -> None:
     ap.add_argument("--skip-qat", action="store_true")
     ap.add_argument("--auto-ship-gate", action=argparse.BooleanOptionalAction, default=True)
 
-    # v1.8.1 Anti-Dilution Synthetic Caps & Real-Bilibili Upsampling (fixes 96% synth AI flood + length shortcut!)
+    # v1.8.1 / v1.8.2 Anti-Dilution Synthetic Caps, Language Reserve, Natural-Anchored Deep & Pretrained RTD Stem
     ap.add_argument("--v04-cap", type=int, default=3500, help="Length-stratified cap on v04_confirmed_ai_plugin rows")
     ap.add_argument("--v08-synth-cap", type=int, default=3500, help="Length-stratified cap on v08_pack1_A_committee_synth_ai rows")
     ap.add_argument("--other-synth-cap", type=int, default=9000, help="Length-stratified cap on other confirmed_synth_ai rows")
+    ap.add_argument("--en-synth-reserve", type=int, default=1500, help="Reserve EN/Latin-heavy synthetic AI rows inside synth cap (fixes M05/M06/P02)")
     ap.add_argument("--real-ai-upsample", type=int, default=4, help="Upsample factor for real Bilibili AI rows")
     ap.add_argument("--short-real-ai-upsample", type=int, default=6, help="Total upsample factor for short (<=65c) real Bilibili AI rows")
+    ap.add_argument("--deep-natural-frac", type=float, default=0.65, help="Fraction of natural-stream rows inside Phase 2 Deep batch (prevents ER-DRO-R human drift)")
+    ap.add_argument("--rtd-hf-id", type=str, default="hfl/chinese-electra-180g-small-discriminator", help="Pretrained ELECTRA-RTD HuggingFace backbone for arch=rtd")
+    ap.add_argument("--rtd-vocab-size", type=int, default=8192, help="Pruned WordPiece vocab size for arch=rtd (<= 5.00 MiB)")
+    ap.add_argument("--rtd-tokenizer-cache", type=Path, default=None, help="Optional cached pruned WordPiece tokenizer JSON path for arch=rtd")
+    ap.add_argument("--rtd-freeze-steps", type=int, default=200, help="Phase 2a warm-freeze steps for pretrained RTD stem while core/heads align")
+    ap.add_argument("--rtd-lr-mult", type=float, default=0.25, help="Differential LR multiplier on pretrained RTD stem in Phase 2a")
+    ap.add_argument("--eba-min-w-r0", type=float, default=0.30, help="Minimum R0 weight floor in EBA-H fitted monotone pair")
     ap.add_argument("--r0-kd-weight", type=float, default=0.75, help="Phase 1 R0 soft-KD weight from Super-Teacher array")
     ap.add_argument("--deep-kd-weight", type=float, default=0.80, help="Phase 2a Deep soft-KD weight from Super-Teacher array")
     ap.add_argument("--logit-huber-weight", type=float, default=0.06, help="Smooth Huber logit distillation weight on low-disagreement teacher consensus")
@@ -705,18 +714,39 @@ def main() -> None:
             if 0.0 <= ya_c <= 1.0:
                 cal_cert_rows.append({"text": ct, "y_ai": ya_c, "y_pr": float(cr.get("y_pr", 0.0))})
 
-    # Load primary `v180_superteacher_distill_pool.jsonl.gz` (with v1.8.1 Anti-Dilution Synthetic Cap + Real-Bili Upsampling!)
-    def _cap_len_stratified(rows_in: list[dict[str, Any]], cap: int, r_rng: random.Random) -> list[dict[str, Any]]:
+    # Load primary `v180_superteacher_distill_pool.jsonl.gz` (with v1.8.2 Language-Stratified Synth Cap + Real-Bili Upsampling!)
+    def _is_en_latin_heavy(txt: str) -> bool:
+        n_c = len(txt)
+        if n_c < 16:
+            return False
+        lat = sum(1 for ch in txt if ("a" <= ch <= "z") or ("A" <= ch <= "Z"))
+        return lat >= max(10, int(0.45 * n_c))
+
+    def _cap_len_stratified(rows_in: list[dict[str, Any]], cap: int, r_rng: random.Random, en_reserve: int = 0) -> list[dict[str, Any]]:
         if cap <= 0 or len(rows_in) <= cap:
             return list(rows_in)
+        sel: list[dict[str, Any]] = []
+        pool_rem = list(rows_in)
+        if en_reserve > 0:
+            en_rows = [r for r in pool_rem if _is_en_latin_heavy(r["text"])]
+            if en_rows:
+                r_rng.shuffle(en_rows)
+                take_en = min(int(en_reserve), cap // 3, len(en_rows))
+                en_sel = en_rows[:take_en]
+                en_ids = {id(x) for x in en_sel}
+                sel.extend(en_sel)
+                pool_rem = [r for r in pool_rem if id(r) not in en_ids]
+        rem_cap = max(0, cap - len(sel))
+        if rem_cap == 0 or not pool_rem:
+            return sel[:cap]
         buckets: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: [], 3: [], 4: []}
-        for row in rows_in:
+        for row in pool_rem:
             L = len(row["text"])
             bi = 0 if L < 30 else (1 if L < 50 else (2 if L < 150 else (3 if L < 300 else 4)))
             buckets[bi].append(row)
         non_empty = [b for b in buckets.values() if b]
-        per_b = max(1, cap // max(1, len(non_empty)))
-        sel, rem = [], []
+        per_b = max(1, rem_cap // max(1, len(non_empty)))
+        rem: list[dict[str, Any]] = []
         for b in non_empty:
             r_rng.shuffle(b)
             sel.extend(b[:per_b])
@@ -798,9 +828,9 @@ def main() -> None:
                 break
 
         cap_rng = random.Random(args.seed + 181)
-        sel_v04 = _cap_len_stratified(raw_v04, int(args.v04_cap), cap_rng)
-        sel_v08 = _cap_len_stratified(raw_v08_synth, int(args.v08_synth_cap), cap_rng)
-        sel_oth_s = _cap_len_stratified(raw_other_synth, int(args.other_synth_cap), cap_rng)
+        sel_v04 = _cap_len_stratified(raw_v04, int(args.v04_cap), cap_rng, en_reserve=min(400, int(args.en_synth_reserve) // 3))
+        sel_v08 = _cap_len_stratified(raw_v08_synth, int(args.v08_synth_cap), cap_rng, en_reserve=min(400, int(args.en_synth_reserve) // 3))
+        sel_oth_s = _cap_len_stratified(raw_other_synth, int(args.other_synth_cap), cap_rng, en_reserve=int(args.en_synth_reserve))
         up_real: list[dict[str, Any]] = []
         n_up_std = max(1, int(args.real_ai_upsample))
         n_up_sh = max(n_up_std, int(args.short_real_ai_upsample))
@@ -851,7 +881,19 @@ def main() -> None:
                 break
 
     all_train = v180_pool + gold_pos + gold_hd + gold_nat + gold_pr
-    tokenizer = BiliPickyBPETokenizer(args.v07_tokenizer)
+    export_tok_path: Path = args.v07_tokenizer
+    rtd_keep_orig_ids: list[int] | None = None
+    if bool(ARCH_PRESETS_V180[args.arch].get("rtd_stem", False)):
+        rtd_tok_target = args.rtd_tokenizer_cache if (args.rtd_tokenizer_cache is not None and not args.smoke_test) else (out_dir / "electra_rtd_wordpiece_10k.json")
+        export_tok_path, rtd_keep_orig_ids = build_pruned_electra_rtd_tokenizer(
+            args.rtd_hf_id,
+            [r["text"] for r in all_train],
+            rtd_tok_target,
+            vocab_size=int(args.rtd_vocab_size),
+            max_scan_texts=4000 if args.smoke_test else 60000,
+        )
+        print(f"[v1.8.2-RTD-Tok] Pruned WordPiece vocab={len(rtd_keep_orig_ids)} from {args.rtd_hf_id} -> {export_tok_path}", flush=True)
+    tokenizer = BiliPickyBPETokenizer(export_tok_path)
     phase_timings["startup_corpus_sec"] = round(time.time() - t_phase, 2)
     t_phase = time.time()
 
@@ -902,6 +944,10 @@ def main() -> None:
     phase_timings["charlm_sec"] = round(time.time() - t_phase, 2)
 
     warm_loaded_keys: set[str] = set()
+    rtd_load_info: dict[str, Any] = {}
+    if model.use_rtd_stem and rtd_keep_orig_ids is not None and (args.init_from_fp16 is None or not args.init_from_fp16.is_file()):
+        rtd_load_info = model.load_pretrained_electra_rtd_stem(args.rtd_hf_id, rtd_keep_orig_ids)
+        print(f"[v1.8.2-RTD-Stem] Loaded pretrained ELECTRA RTD stem: {rtd_load_info}", flush=True)
     if args.init_from_fp16 is not None and args.init_from_fp16.is_file():
         w_sd = torch.load(args.init_from_fp16, map_location="cpu", weights_only=True)
         cur_sd = model.state_dict()
@@ -958,24 +1004,34 @@ def main() -> None:
     def _sample_deep_batch(bs_n: int) -> list[dict[str, Any]]:
         if not args.use_er_dro_r:
             return _sample_natural_r0_batch(bs_n)
-        # Reserve ~5% for Promo/Q4 + ~14% for Medium-Long Human Armor so len>=50 stays human-anchored every step!
-        n_pr_res = max(2, int(round(0.05 * bs_n)))
-        n_mlh_res = max(4, int(round(0.14 * bs_n)))
-        rem_bs = max(10, bs_n - n_pr_res - n_mlh_res)
-        out_r = []
-        counts = np.maximum(2, np.round(dro.q * rem_bs).astype(int))
-        counts[0] += max(0, rem_bs - int(counts.sum()))
-        for g in range(5):
-            iw = dro.iw_for_group(g)
-            for it in rng.choices(grp_pools[g], k=int(counts[g])):
-                cp = dict(it); cp["_dro_g"] = g; cp["dro_iw"] = iw
+        # v1.8.2 Natural-Anchored Deep Batching: 65% natural-stream + 35% ER-DRO-R so Deep NEVER drifts from natural humans!
+        nat_frac = max(0.0, min(0.95, float(args.deep_natural_frac)))
+        n_nat_anchor = int(round(bs_n * nat_frac)) if nat_frac > 0.0 else 0
+        dro_bs = max(0, bs_n - n_nat_anchor)
+        out_r: list[dict[str, Any]] = []
+        if n_nat_anchor > 0:
+            for it in _sample_natural_r0_batch(n_nat_anchor):
+                cp = dict(it); cp["dro_iw"] = 1.0
                 out_r.append(cp)
-        for it in rng.choices(medlong_hu, k=n_mlh_res):
-            cp = dict(it); cp["dro_iw"] = 1.0
-            out_r.append(cp)
-        for it in rng.choices(d_promo, k=n_pr_res):
-            cp = dict(it); cp["dro_iw"] = 1.0
-            out_r.append(cp)
+        if dro_bs >= 10:
+            n_pr_res = max(1, int(round(0.05 * dro_bs)))
+            n_mlh_res = max(2, int(round(0.14 * dro_bs)))
+            rem_bs = max(5, dro_bs - n_pr_res - n_mlh_res)
+            counts = np.maximum(1, np.round(dro.q * rem_bs).astype(int))
+            counts[0] += max(0, rem_bs - int(counts.sum()))
+            for g in range(5):
+                iw = dro.iw_for_group(g)
+                for it in rng.choices(grp_pools[g], k=int(counts[g])):
+                    cp = dict(it); cp["_dro_g"] = g; cp["dro_iw"] = iw
+                    out_r.append(cp)
+            for it in rng.choices(medlong_hu, k=n_mlh_res):
+                cp = dict(it); cp["dro_iw"] = 1.0
+                out_r.append(cp)
+            for it in rng.choices(d_promo, k=n_pr_res):
+                cp = dict(it); cp["dro_iw"] = 1.0
+                out_r.append(cp)
+        elif dro_bs > 0:
+            out_r.extend(_sample_natural_r0_batch(dro_bs))
         rng.shuffle(out_r)
         return out_r[:bs_n]
 
@@ -995,7 +1051,7 @@ def main() -> None:
 
     def _set_opt_lr(optimizer: torch.optim.Optimizer, new_lr: float) -> None:
         for g in optimizer.param_groups:
-            g["lr"] = new_lr
+            g["lr"] = new_lr * float(g.get("lr_mult", 1.0))
 
     # Stratified high-resolution validation selection subset (~8K rows -> 10x lower R@P99 variance for Auto-Ship-Gate!)
     if len(cal_fit_rows) >= 200:
@@ -1273,8 +1329,29 @@ def main() -> None:
     stage2_start = max(2, int(round(p2_steps * (1.0 - float(args.stage2_frac)))))
     b2b_warmup_end = max(1, int(round(stage2_start * 0.25)))
     r0_ids = {id(p) for p in model.rung0.parameters()} | {id(p) for p in model.apd_exit_head.parameters()}
-    p2_params_all = [p for p in model.parameters() if p.requires_grad and id(p) not in r0_ids]
-    opt2a = _make_adamw([{"params": p2_params_all + list(era_grl.parameters()), "lr": float(args.p2_lr), "weight_decay": 0.01}], device)
+    rtd_stem_prefixes = ("word_emb_a.", "word_emb_p.", "rtd_pos_emb", "rtd_emb_ln.", "prelude_blocks.")
+    rtd_stem_params: list[torch.nn.Parameter] = []
+    core_head_params: list[torch.nn.Parameter] = []
+    for pname, p in model.named_parameters():
+        if (not p.requires_grad) or (id(p) in r0_ids):
+            continue
+        if model.use_rtd_stem and pname.startswith(rtd_stem_prefixes):
+            rtd_stem_params.append(p)
+        else:
+            core_head_params.append(p)
+    rtd_freeze_end = 0
+    if model.use_rtd_stem and rtd_stem_params:
+        rtd_freeze_end = min(max(1, stage2_start // 3), 2 if args.smoke_test else int(args.rtd_freeze_steps))
+        opt2a = _make_adamw([
+            {"params": core_head_params + list(era_grl.parameters()), "lr": float(args.p2_lr), "lr_mult": 1.0, "weight_decay": 0.01},
+            {"params": rtd_stem_params, "lr": float(args.p2_lr) * float(args.rtd_lr_mult), "lr_mult": float(args.rtd_lr_mult), "weight_decay": 0.01},
+        ], device)
+        if rtd_freeze_end > 0:
+            for p in rtd_stem_params:
+                p.requires_grad_(False)
+            print(f"  [v1.8.2-RTD WarmFreeze] Freezing {len(rtd_stem_params)} RTD stem tensors for first {rtd_freeze_end} steps (lr_mult={args.rtd_lr_mult})", flush=True)
+    else:
+        opt2a = _make_adamw([{"params": core_head_params + list(era_grl.parameters()), "lr": float(args.p2_lr), "lr_mult": 1.0, "weight_decay": 0.01}], device)
 
     _D02_TEMPLATES = (
         "楼上那套分析纯属胡扯：{ai}",
@@ -1329,6 +1406,10 @@ def main() -> None:
         bk = _h2d_batch_v180(bk_cpu, device)
 
         is_stage2 = step >= stage2_start
+        if (not is_stage2) and rtd_freeze_end > 0 and step == rtd_freeze_end + 1:
+            for p in rtd_stem_params:
+                p.requires_grad_(True)
+            print(f"  [v1.8.2-RTD Unfreeze] step={step}/{p2_steps}: Unfroze {len(rtd_stem_params)} RTD stem tensors at lr_mult={args.rtd_lr_mult}", flush=True)
         if step == stage2_start:
             model.load_state_dict({k: v.to(device) for k, v in best_p2a_sd.items()})
             if val_sel_rows:
@@ -1342,7 +1423,7 @@ def main() -> None:
                 p.requires_grad_(keep_tr)
                 if keep_tr:
                     s2_params.append(p)
-            opt2b = _make_adamw([{"params": s2_params, "lr": float(args.p2_lr) * 0.75, "weight_decay": 0.01}], device)
+            opt2b = _make_adamw([{"params": s2_params, "lr": float(args.p2_lr) * 0.75, "lr_mult": 1.0, "weight_decay": 0.01}], device)
             print(f"  [v1.8.0-M5 Prefix Freeze] step={step}/{p2_steps}: FROZE T1! Training {len(s2_params)} DreamCore+PNBR tensors (locked={best_p2a_obj:.5f})", flush=True)
 
         model.train()
@@ -1352,7 +1433,14 @@ def main() -> None:
         if is_stage2:
             _set_opt_lr(opt2b, _cosine_lr(step - stage2_start + 1, max(1, p2_steps - stage2_start + 1), float(args.p2_lr) * 0.75, warmup_s=min(60, max(1, (p2_steps - stage2_start + 1) // 10))))
         else:
-            _set_opt_lr(opt2a, _cosine_lr(step, max(1, stage2_start - 1), float(args.p2_lr), warmup_s=min(120, max(2, stage2_start // 10))))
+            lr_now = _cosine_lr(step, max(1, stage2_start - 1), float(args.p2_lr), warmup_s=min(120, max(2, stage2_start // 10)))
+            _set_opt_lr(opt2a, lr_now)
+            if rtd_freeze_end > 0 and len(opt2a.param_groups) > 1:
+                if step <= rtd_freeze_end:
+                    opt2a.param_groups[1]["lr"] = 0.0
+                else:
+                    rtd_ramp = min(1.0, float(step - rtd_freeze_end) / float(max(1, min(100, (stage2_start - rtd_freeze_end) // 5))))
+                    opt2a.param_groups[1]["lr"] = lr_now * float(args.rtd_lr_mult) * rtd_ramp
         cur_opt.zero_grad(set_to_none=True)
 
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
@@ -1498,10 +1586,23 @@ def main() -> None:
     ema_sd = {k: v.clone() for k, v in preqat_sd.items()}
     best_q_obj = best_p2_obj
     if p3_steps > 0:
+        q_rtd_p, q_core_p = [], []
         for n, p in model.named_parameters():
-            p.requires_grad_(not n.startswith(("rung0.", "apd_exit_head.", "long_agg.titan_")))
+            tr = not n.startswith(("rung0.", "apd_exit_head.", "long_agg.titan_"))
+            p.requires_grad_(tr)
+            if tr:
+                if model.use_rtd_stem and n.startswith(rtd_stem_prefixes):
+                    q_rtd_p.append(p)
+                else:
+                    q_core_p.append(p)
         set_v130_qat_mode(model, True)
-        opt3 = _make_adamw([{"params": [p for p in model.parameters() if p.requires_grad], "lr": float(args.qat_lr), "weight_decay": 0.005}], device)
+        if q_rtd_p:
+            opt3 = _make_adamw([
+                {"params": q_core_p, "lr": float(args.qat_lr), "lr_mult": 1.0, "weight_decay": 0.005},
+                {"params": q_rtd_p, "lr": float(args.qat_lr) * 0.50, "lr_mult": 0.50, "weight_decay": 0.005},
+            ], device)
+        else:
+            opt3 = _make_adamw([{"params": q_core_p, "lr": float(args.qat_lr), "lr_mult": 1.0, "weight_decay": 0.005}], device)
         for step in range(1, p3_steps + 1):
             model.train()
             if args.freeze_r0:
@@ -1582,7 +1683,7 @@ def main() -> None:
     mn_grid = tuple(float(x) for x in args.eba_m_neg_grid.split(",") if x.strip())
     cv_fusion = fit_crossview_eba_h_fusion(
         p_fit["logit_ai_r0"], p_fit["logit_ai_t4"], y_fit_ai, pi_nat=float(args.eba_pi_nat),
-        m_pos_grid=mp_grid, m_neg_grid=mn_grid, min_w_a=0.15, min_w_b=0.15,
+        m_pos_grid=mp_grid, m_neg_grid=mn_grid, min_w_a=float(args.eba_min_w_r0), min_w_b=0.20,
         cert_r0=p_cert["logit_ai_r0"], cert_deep=p_cert["logit_ai_t4"], cert_y=y_cert_ai,
     ) if args.use_eba_h else {"enabled": False, "formula": "none"}
     if len(y_cert_ai) >= 16 and y_cert_ai.sum() >= 2:
@@ -1646,7 +1747,7 @@ def main() -> None:
         "long_focal_router": {"enabled": bool(args.use_kadane_focal_router), "win_chars": 160, "max_chunks": 6, "lambda": 0.92, "titan_gate": 0.85},
         "anytime_step_policy": {"enabled": True, "max_infer_steps": 4, "u_halt_thresh": 0.015, "disagree_dt_thresh": 1.35, "disagree_prob_thresh": 0.22, "uncertain_lo": 0.12, "uncertain_hi": 0.88, "t1_exit_enabled": True},
     }
-    export_rep = export_v180_bootable_and_onnx(model, args.v07_tokenizer, manifest, out_dir, args.version, charlm=full_charlm)
+    export_rep = export_v180_bootable_and_onnx(model, export_tok_path, manifest, out_dir, args.version, charlm=full_charlm)
     eng = MeguvizV180CascadeEngine(out_dir, threads=4, r0_threads=2)
     ci_gates = run_v180_ci_gates(model, tokenizer, export_rep, out_dir, device, charlm=full_charlm, engine=eng)
     # v1.8.1 Non-Blind Synthetic Sanity Audit (T1 exit% + synthetic human/AI probes; ZERO OjinjinBench!)

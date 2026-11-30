@@ -199,7 +199,205 @@ ARCH_PRESETS_V180: dict[str, dict[str, Any]] = {
         "r0_b2": 65536,
         "r0_b3": 32768,
     },
+    # Pretrained RTD Flagship `v1.8.2-MesosphereRTD`:
+    # 4L `hfl/chinese-electra-180g-small-discriminator` RTD Stem (H=256, E=128, FFN=1024, V~10K W4)
+    # + 100% preserved Born-Again R0-Turbo v2 (H=160) + Anytime Looped MesosphereCore (D=1, T1..T4)
+    # + B2b + M6/M7 + Protected PNBR-R + H7 + DynaSeam-v2 (~4.55 MiB bootable ZIP <= 5.00 MiB)!
+    "rtd": {
+        "dim": 256,
+        "ffn_dim": 512,
+        "prelude_ffn": 1024,
+        "prelude_layers": 4,
+        "prelude_global_se": False,
+        "rtd_stem": True,
+        "rtd_heads": 4,
+        "num_heads": 4,       # 4 x 64 = 256
+        "d_kv": 128,          # 4 x 32 = 128
+        "kv_heads": 4,
+        "n_slow": 4,
+        "n_pros": 2,
+        "n_def": 2,
+        "n_span": 4,
+        "core_depth": 1,
+        "word_emb_dim": 128,
+        "engram_buckets": 4096,
+        "r0_hid": 160,
+        "r0_d_emb": 24,
+        "r0_stages": 2,
+        "r0_b2": 49152,
+        "r0_b3": 32768,
+    },
 }
+
+
+# ---------------------------------------------------------------------------
+# 0b. Pretrained ELECTRA-180G-Small Pad-Exact RTD Stem (`v1.8.2-MesosphereRTD`)
+# ---------------------------------------------------------------------------
+
+class PadExactRTDTransformerBlockV182(nn.Module):
+    """Pure Opset-17 Pad-Exact Post-LN Transformer layer matching `hfl/chinese-electra-180g-small-discriminator`.
+
+    Strict invariants:
+      - `P1 === 0.0` pad invariance: FP32 `-1e9` attention mask (`exp(-1e9) === 0.0`) + `* m_u` zeroing after LN!
+      - Pure Opset-17 FP32 (`MatMul + Softmax + GELU + LayerNorm`, `Tile=Loop=If=NonZero=TopK=0`).
+      - W4 `group_size=64` QAT-ready via `QuantLinearV130` (~423 KiB raw / ~370 KiB ZIP per layer).
+    """
+
+    def __init__(
+        self,
+        dim: int = 256,
+        num_heads: int = 4,
+        ffn_dim: int = 1024,
+        bits: int = 4,
+        group_size: int = 64,
+        eps: float = 1e-12,
+    ) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.dim // self.num_heads
+        self.ffn_dim = int(ffn_dim)
+
+        self.q_proj = QuantLinearV130(self.dim, self.dim, bias=True, bits=bits, group_size=group_size)
+        self.k_proj = QuantLinearV130(self.dim, self.dim, bias=True, bits=bits, group_size=group_size)
+        self.v_proj = QuantLinearV130(self.dim, self.dim, bias=True, bits=bits, group_size=group_size)
+        self.o_proj = QuantLinearV130(self.dim, self.dim, bias=True, bits=bits, group_size=group_size)
+        self.attn_ln = nn.LayerNorm(self.dim, eps=eps)
+        self.ffn_up = QuantLinearV130(self.dim, self.ffn_dim, bias=True, bits=bits, group_size=group_size)
+        self.ffn_down = QuantLinearV130(self.ffn_dim, self.dim, bias=True, bits=bits, group_size=group_size)
+        self.ffn_ln = nn.LayerNorm(self.dim, eps=eps)
+
+    def forward(self, x: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        B, L, D = x.shape
+        m_f = attention_mask.float()
+        m_u = attention_mask.to(x.dtype).unsqueeze(-1)
+        q = self.q_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+        sc = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (self.head_dim ** -0.5)
+        sc = sc.masked_fill(m_f[:, None, None, :] < 0.5, -1e9)
+        at = torch.softmax(sc, dim=-1).to(x.dtype)
+        ctx = torch.matmul(at, v).transpose(1, 2).reshape(B, L, D)
+        h = self.attn_ln(x + self.o_proj(ctx)) * m_u
+        ff = self.ffn_down(F.gelu(self.ffn_up(h)))
+        return self.ffn_ln(h + ff) * m_u
+
+
+def build_pruned_electra_rtd_tokenizer(
+    hf_id: str,
+    train_texts: list[str],
+    out_tok_path: Path,
+    vocab_size: int = 10000,
+    max_scan_texts: int = 60000,
+) -> tuple[Path, list[int]]:
+    """Build a pruned WordPiece HF `tokenizers` JSON from `hf_id` with exact `BiliPickyBPETokenizer` ID layout.
+
+    ID layout (zero changes needed to `BiliPickyBPETokenizer`, `RustTurboFrontend`, or `MeguvizV180CascadeEngine`):
+      - `0`: `[PAD]`  (pad_id=0)
+      - `1`: `[CLS]`  (bos_id=1)
+      - `2`: `[SEP]`  (eos_id=2)
+      - `3`: `[MASK]` (sep_id=3)
+      - `4`: `<REPLY_HDR>` (Zero-PII sentinel)
+      - `5`: `<MENTION>`   (Zero-PII sentinel)
+      - `6`: `<URL>`       (Zero-PII sentinel)
+      - `7`: `[UNK]`  (unk_id=7)
+      - `8..V-1`: essential ASCII/Kana/CJK-punct + corpus-frequency-ranked tokens from `hf_id`.
+
+    Returns `(out_tok_path, keep_orig_ids)` and caches `keep_orig_ids` in `<out_tok_path>.keep_ids.json`.
+    """
+    from collections import Counter
+    from tokenizers import AddedToken, Tokenizer, decoders, models, normalizers, pre_tokenizers
+    from transformers import AutoTokenizer
+
+    keep_ids_path = out_tok_path.with_suffix(".keep_ids.json")
+    if out_tok_path.is_file() and keep_ids_path.is_file():
+        meta = json.loads(keep_ids_path.read_text(encoding="utf-8"))
+        if meta.get("hf_id") == hf_id and int(meta.get("vocab_size", -1)) == int(vocab_size):
+            return out_tok_path, [int(x) for x in meta["keep_orig_ids"]]
+
+    hf_tok = AutoTokenizer.from_pretrained(hf_id, use_fast=True)
+    orig_vocab: dict[str, int] = dict(hf_tok.get_vocab())
+    id_to_tok: dict[int, str] = {i: t for t, i in orig_vocab.items()}
+
+    # Count original WordPiece token frequencies on canonicalized training sample (strictly zero-leak!)
+    sample = train_texts[:max_scan_texts] if len(train_texts) > max_scan_texts else train_texts
+    cleans = [canonicalize_zero_pii_v150(t)[0] for t in sample]
+    freq: Counter[int] = Counter()
+    bs = 2048
+    for st in range(0, len(cleans), bs):
+        encs = hf_tok._tokenizer.encode_batch(cleans[st : st + bs], add_special_tokens=False)
+        for e in encs:
+            freq.update(e.ids)
+
+    pad_oid = int(orig_vocab.get("[PAD]", 0))
+    cls_oid = int(orig_vocab.get("[CLS]", 101))
+    sep_oid = int(orig_vocab.get("[SEP]", 102))
+    msk_oid = int(orig_vocab.get("[MASK]", 103))
+    unk_oid = int(orig_vocab.get("[UNK]", 100))
+    fixed_slots: list[tuple[str, int]] = [
+        ("[PAD]", pad_oid),
+        ("[CLS]", cls_oid),
+        ("[SEP]", sep_oid),
+        ("[MASK]", msk_oid),
+        ("<REPLY_HDR>", int(orig_vocab.get("[unused1]", 1))),
+        ("<MENTION>", int(orig_vocab.get("@", orig_vocab.get("[unused2]", 2)))),
+        ("<URL>", int(orig_vocab.get("http", orig_vocab.get("[unused3]", 3)))),
+        ("[UNK]", unk_oid),
+    ]
+    reserved_toks = {t for t, _ in fixed_slots}
+    special_skip = {"[PAD]", "[CLS]", "[SEP]", "[MASK]", "[UNK]"}
+
+    # Essential multilingual/symbol anchors (always retained so EN/JA/numbers/punctuation never become [UNK])
+    cjk_punct = set("，。！？；：、（）【】《》「」『』“”‘’—…·～")
+    essential: list[tuple[str, int]] = []
+    rest: list[tuple[str, int]] = []
+    for tok_s, oid in sorted(orig_vocab.items(), key=lambda kv: kv[1]):
+        if tok_s in reserved_toks or tok_s in special_skip or tok_s.startswith("[unused"):
+            continue
+        is_ess = False
+        if len(tok_s) == 1:
+            cp = ord(tok_s)
+            if (32 <= cp <= 126) or (0x3040 <= cp <= 0x30FF) or (tok_s in cjk_punct):
+                is_ess = True
+        elif tok_s.startswith("##") and len(tok_s) == 3 and (32 <= ord(tok_s[2]) <= 126):
+            is_ess = True
+        if is_ess:
+            essential.append((tok_s, oid))
+        else:
+            rest.append((tok_s, oid))
+
+    rest.sort(key=lambda kv: (-freq.get(kv[1], 0), kv[1]))
+    target_v = min(int(vocab_size), len(orig_vocab))
+    selected = list(fixed_slots) + essential
+    if len(selected) > target_v:
+        selected = selected[:target_v]
+    else:
+        need = target_v - len(selected)
+        selected.extend(rest[:need])
+
+    vocab_dict = {tok_s: nid for nid, (tok_s, _) in enumerate(selected)}
+    keep_orig_ids = [int(oid) for _, oid in selected]
+
+    tk = Tokenizer(models.WordPiece(vocab=vocab_dict, unk_token="[UNK]", max_input_chars_per_word=100))
+    tk.normalizer = normalizers.BertNormalizer(clean_text=True, handle_chinese_chars=True, strip_accents=None, lowercase=True)
+    tk.pre_tokenizer = pre_tokenizers.BertPreTokenizer()
+    tk.decoder = decoders.WordPiece(prefix="##")
+    # Register Zero-PII sentinels & BERT specials without expanding vocab_size beyond `target_v`
+    tk.add_tokens([
+        AddedToken("<REPLY_HDR>", normalized=False, special=False),
+        AddedToken("<MENTION>", normalized=False, special=False),
+        AddedToken("<URL>", normalized=False, special=False),
+    ])
+    assert tk.get_vocab_size() == len(selected), f"Pruned vocab mismatch: {tk.get_vocab_size()} vs {len(selected)}"
+    assert tk.token_to_id("[PAD]") == 0 and tk.token_to_id("[CLS]") == 1 and tk.token_to_id("[SEP]") == 2 and tk.token_to_id("[UNK]") == 7
+
+    out_tok_path.parent.mkdir(parents=True, exist_ok=True)
+    tk.save(str(out_tok_path))
+    keep_ids_path.write_text(
+        json.dumps({"hf_id": hf_id, "vocab_size": len(selected), "keep_orig_ids": keep_orig_ids}, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    return out_tok_path, keep_orig_ids
 
 
 # ---------------------------------------------------------------------------
@@ -738,6 +936,8 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
         self.r0_d_emb = int(cfg["r0_d_emb"])
         self.r0_stages = int(cfg["r0_stages"])
         self.word_emb_dim = int(cfg["word_emb_dim"])
+        self.use_rtd_stem = bool(cfg.get("rtd_stem", False))
+        self.rtd_heads = int(cfg.get("rtd_heads", 4))
 
         D = self.dim
         core_bits = 8 if self.lardo_w8_core else 4
@@ -748,13 +948,20 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
         )
         self.apd_exit_head = APDv2ExitHeadV180()
 
-        # Stage 1: Factorized BPE (word_emb_a=64 W4 + word_emb_p W8 saves ~340 KiB ZIP for >=350 KiB full-CharLM headroom!) + 16K Engram W4
-        self.word_emb_a = QuantEmbeddingV130(vocab_size, self.word_emb_dim, bits=4, padding_idx=0)
-        self.word_emb_p = QuantLinearV130(self.word_emb_dim, D, bias=False, bits=8)
+        # Stage 1: Either Pretrained ELECTRA-180G-Small RTD Stem (`arch="rtd"`) OR Factorized BPE + DWConv Prelude!
+        if self.use_rtd_stem:
+            self.word_emb_a = QuantEmbeddingV130(vocab_size, self.word_emb_dim, bits=4, padding_idx=0, group_size=64)
+            self.rtd_pos_emb = nn.Parameter(torch.randn(1, max_len, self.word_emb_dim) * 0.02)
+            self.rtd_emb_ln = nn.LayerNorm(self.word_emb_dim, eps=1e-12)
+            self.word_emb_p = QuantLinearV130(self.word_emb_dim, D, bias=True, bits=8)
+            self.rtd_sidecar_gate = nn.Parameter(torch.tensor(0.10))
+        else:
+            self.word_emb_a = QuantEmbeddingV130(vocab_size, self.word_emb_dim, bits=4, padding_idx=0)
+            self.word_emb_p = QuantLinearV130(self.word_emb_dim, D, bias=False, bits=8)
+            self.pos_emb = nn.Parameter(torch.randn(1, max_len, D) * 0.02)
+            self.emb_norm = nn.LayerNorm(D)
         self.engram_emb = QuantEmbeddingV130(self.engram_buckets, 16, bits=4, padding_idx=0)
         self.engram_p = QuantLinearV130(16, D, bias=False, bits=8)
-        self.pos_emb = nn.Parameter(torch.randn(1, max_len, D) * 0.02)
-        self.emb_norm = nn.LayerNorm(D)
 
         self.local_lm_u = nn.Linear(LOCAL_CHARLM_DIM_V150, D, bias=False)
         self.local_lm_gate = nn.Sequential(nn.Linear(4, 16), nn.SiLU(), nn.Linear(16, 1))
@@ -775,10 +982,18 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
             self.disc_pr_proj = nn.Sequential(nn.LayerNorm(22), nn.Linear(22, 32), nn.SiLU())
             self.disc_pr_gate = nn.Parameter(torch.tensor(0.25))
 
-        self.prelude_blocks = nn.ModuleList([
-            PadExactStratospherePreludeBlockV160(dim=D, ffn_dim=int(cfg["prelude_ffn"]), use_global_se=bool(cfg["prelude_global_se"]))
-            for _ in range(int(cfg["prelude_layers"]))
-        ])
+        if self.use_rtd_stem:
+            self.prelude_blocks = nn.ModuleList([
+                PadExactRTDTransformerBlockV182(
+                    dim=D, num_heads=self.rtd_heads, ffn_dim=int(cfg["prelude_ffn"]), bits=4, group_size=64, eps=1e-12
+                )
+                for _ in range(int(cfg["prelude_layers"]))
+            ])
+        else:
+            self.prelude_blocks = nn.ModuleList([
+                PadExactStratospherePreludeBlockV160(dim=D, ffn_dim=int(cfg["prelude_ffn"]), use_global_se=bool(cfg["prelude_global_se"]))
+                for _ in range(int(cfg["prelude_layers"]))
+            ])
         self.h_tok_norm = nn.LayerNorm(D)
         self.haar_k_proj = QuantLinearV130(D, 64, bias=False, bits=4)
         self.haar_v_proj = QuantLinearV130(D, 64, bias=False, bits=4)
@@ -873,6 +1088,68 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
 
     def disable_torch_compile(self) -> None:
         self._compiled_r0 = self._compiled_prelude_t1 = self._compiled_loop_step = None
+
+    @torch.no_grad()
+    def load_pretrained_electra_rtd_stem(self, hf_id: str, keep_orig_ids: list[int]) -> dict[str, Any]:
+        """Load exact pretrained ELECTRA-180G-Small RTD embeddings + bottom `prelude_layers` Transformer blocks."""
+        if not self.use_rtd_stem:
+            raise RuntimeError("load_pretrained_electra_rtd_stem requires arch='rtd' (rtd_stem=True).")
+        from transformers import AutoModel
+
+        try:
+            src = AutoModel.from_pretrained(hf_id, dtype=torch.float32)
+        except TypeError:
+            src = AutoModel.from_pretrained(hf_id, torch_dtype=torch.float32)
+        src.eval()
+        dev = self.word_emb_a.weight.device
+        dt = self.word_emb_a.weight.dtype
+
+        idx_t = torch.tensor(keep_orig_ids, dtype=torch.long)
+        assert len(keep_orig_ids) == self.vocab_size, f"keep_orig_ids len={len(keep_orig_ids)} != vocab_size={self.vocab_size}"
+        w_emb = src.embeddings.word_embeddings.weight.detach()[idx_t].clone()
+        w_emb[0].zero_()  # padding_idx=0
+        self.word_emb_a.weight.copy_(w_emb.to(device=dev, dtype=dt))
+
+        pos_w = src.embeddings.position_embeddings.weight.detach()[: self.max_len]
+        tt_w = src.embeddings.token_type_embeddings.weight.detach()[0:1]
+        self.rtd_pos_emb.copy_((pos_w + tt_w).unsqueeze(0).to(device=dev, dtype=dt))
+        self.rtd_emb_ln.weight.copy_(src.embeddings.LayerNorm.weight.detach().to(device=dev, dtype=dt))
+        self.rtd_emb_ln.bias.copy_(src.embeddings.LayerNorm.bias.detach().to(device=dev, dtype=dt))
+
+        if hasattr(src, "embeddings_project") and src.embeddings_project is not None:
+            self.word_emb_p.weight.copy_(src.embeddings_project.weight.detach().to(device=dev, dtype=dt))
+            if self.word_emb_p.bias is not None and src.embeddings_project.bias is not None:
+                self.word_emb_p.bias.copy_(src.embeddings_project.bias.detach().to(device=dev, dtype=dt))
+
+        n_loaded = 0
+        for li, blk in enumerate(self.prelude_blocks):
+            sl = src.encoder.layer[li]
+            blk.q_proj.weight.copy_(sl.attention.self.query.weight.detach().to(device=dev, dtype=dt))
+            blk.q_proj.bias.copy_(sl.attention.self.query.bias.detach().to(device=dev, dtype=dt))
+            blk.k_proj.weight.copy_(sl.attention.self.key.weight.detach().to(device=dev, dtype=dt))
+            blk.k_proj.bias.copy_(sl.attention.self.key.bias.detach().to(device=dev, dtype=dt))
+            blk.v_proj.weight.copy_(sl.attention.self.value.weight.detach().to(device=dev, dtype=dt))
+            blk.v_proj.bias.copy_(sl.attention.self.value.bias.detach().to(device=dev, dtype=dt))
+            blk.o_proj.weight.copy_(sl.attention.output.dense.weight.detach().to(device=dev, dtype=dt))
+            blk.o_proj.bias.copy_(sl.attention.output.dense.bias.detach().to(device=dev, dtype=dt))
+            blk.attn_ln.weight.copy_(sl.attention.output.LayerNorm.weight.detach().to(device=dev, dtype=dt))
+            blk.attn_ln.bias.copy_(sl.attention.output.LayerNorm.bias.detach().to(device=dev, dtype=dt))
+            blk.ffn_up.weight.copy_(sl.intermediate.dense.weight.detach().to(device=dev, dtype=dt))
+            blk.ffn_up.bias.copy_(sl.intermediate.dense.bias.detach().to(device=dev, dtype=dt))
+            blk.ffn_down.weight.copy_(sl.output.dense.weight.detach().to(device=dev, dtype=dt))
+            blk.ffn_down.bias.copy_(sl.output.dense.bias.detach().to(device=dev, dtype=dt))
+            blk.ffn_ln.weight.copy_(sl.output.LayerNorm.weight.detach().to(device=dev, dtype=dt))
+            blk.ffn_ln.bias.copy_(sl.output.LayerNorm.bias.detach().to(device=dev, dtype=dt))
+            n_loaded += 1
+
+        del src
+        return {
+            "hf_id": hf_id,
+            "loaded_rtd_layers": n_loaded,
+            "vocab_size": self.vocab_size,
+            "word_emb_dim": self.word_emb_dim,
+            "hidden_dim": self.dim,
+        }
 
     @staticmethod
     def compute_support_gate(support_pairs: torch.Tensor) -> torch.Tensor:
@@ -1018,31 +1295,50 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
             keep = (torch.rand((B, 1), device=st.device) >= self.style_era_dropout_p).to(st.dtype)
             st[:, :40] = st[:, :40] * keep
 
-        pos = self.pos_emb[:, :L, :]
-        h_sem_raw = self.emb_norm(
-            self.word_emb_p(self.word_emb_a(input_ids))
-            + self.engram_p(self.engram_emb(engram_ids))
-            + pos
-        )
-        m_act = attention_mask.to(h_sem_raw.dtype).unsqueeze(-1)
-        h_sem = h_sem_raw * m_act
-
-        if self.use_local_charlm_inject:
-            loc_eff = local_charlm.to(h_sem.dtype)
-            hits_4 = loc_eff[..., 4:8]
-            has_hi_hit = (hits_4[..., 1:4].max(dim=-1, keepdim=True).values > 1e-4).to(h_sem.dtype)
-            g_loc = torch.sigmoid(self.local_lm_gate(hits_4) - 1.0) * has_hi_hit * m_act
-            x = (h_sem + g_loc * self.local_lm_u(loc_eff)) * m_act
+        if self.use_rtd_stem:
+            # Pure pretrained ELECTRA-180G-Small RTD stem FIRST (100% uncorrupted at step 0!),
+            # then smoothly graft our Bilibili Engram + Local CharLM + Quote Scope sidecars on top!
+            m_act = attention_mask.to(style_feats.dtype).unsqueeze(-1)
+            e_rtd = self.rtd_emb_ln(self.word_emb_a(input_ids) + self.rtd_pos_emb[:, :L, :])
+            h_tok = self.word_emb_p(e_rtd) * m_act
+            for blk in self.prelude_blocks:
+                h_tok = blk(h_tok, attention_mask)
+            side = self.engram_p(self.engram_emb(engram_ids)) * m_act
+            if self.use_local_charlm_inject:
+                loc_eff = local_charlm.to(h_tok.dtype)
+                hits_4 = loc_eff[..., 4:8]
+                has_hi_hit = (hits_4[..., 1:4].max(dim=-1, keepdim=True).values > 1e-4).to(h_tok.dtype)
+                g_loc = torch.sigmoid(self.local_lm_gate(hits_4) - 1.0) * has_hi_hit * m_act
+                side = side + g_loc * self.local_lm_u(loc_eff)
+            if self.use_discourse_ops:
+                side = side + self.quote_scope_proj(quote_scope.to(h_tok.dtype)) * m_act
+            h_tok = self.h_tok_norm(h_tok + torch.tanh(self.rtd_sidecar_gate).to(h_tok.dtype) * side) * m_act
         else:
-            x = h_sem
+            pos = self.pos_emb[:, :L, :]
+            h_sem_raw = self.emb_norm(
+                self.word_emb_p(self.word_emb_a(input_ids))
+                + self.engram_p(self.engram_emb(engram_ids))
+                + pos
+            )
+            m_act = attention_mask.to(h_sem_raw.dtype).unsqueeze(-1)
+            h_sem = h_sem_raw * m_act
 
-        if self.use_discourse_ops:
-            x = (x + self.quote_scope_proj(quote_scope.to(x.dtype)) * m_act) * m_act
+            if self.use_local_charlm_inject:
+                loc_eff = local_charlm.to(h_sem.dtype)
+                hits_4 = loc_eff[..., 4:8]
+                has_hi_hit = (hits_4[..., 1:4].max(dim=-1, keepdim=True).values > 1e-4).to(h_sem.dtype)
+                g_loc = torch.sigmoid(self.local_lm_gate(hits_4) - 1.0) * has_hi_hit * m_act
+                x = (h_sem + g_loc * self.local_lm_u(loc_eff)) * m_act
+            else:
+                x = h_sem
 
-        h_tok = x
-        for blk in self.prelude_blocks:
-            h_tok = blk(h_tok, attention_mask)
-        h_tok = self.h_tok_norm(h_tok) * m_act
+            if self.use_discourse_ops:
+                x = (x + self.quote_scope_proj(quote_scope.to(x.dtype)) * m_act) * m_act
+
+            h_tok = x
+            for blk in self.prelude_blocks:
+                h_tok = blk(h_tok, attention_mask)
+            h_tok = self.h_tok_norm(h_tok) * m_act
 
         # Pure Opset-17 dynamic Mod+Pad for odd/even Haar (`If=0`, `P1 === 0.0`!)
         m_tok = attention_mask.to(h_tok.dtype)
@@ -1391,10 +1687,13 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
 
 def _quant_spec_map_v180(model: MeguvizV180MesospherePrimeModel) -> dict[str, tuple[str, int]]:
     spec: dict[str, tuple[str, int]] = {
-        "pos_emb": ("w8", 0) if model.lardo_w8_core else ("w4", 32),
         "core.slot_queries": ("w8", 0),
         "core.sketch_P": ("w8", 0),
     }
+    if model.use_rtd_stem:
+        spec["rtd_pos_emb"] = ("w8", 0)
+    else:
+        spec["pos_emb"] = ("w8", 0) if model.lardo_w8_core else ("w4", 32)
     if model.b2b_hopfield is not None:
         spec["b2b_hopfield.M_H"] = ("w8", 0)
         spec["b2b_hopfield.M_A"] = ("w8", 0)
@@ -1403,7 +1702,7 @@ def _quant_spec_map_v180(model: MeguvizV180MesospherePrimeModel) -> dict[str, tu
         spec["core.lora_b"] = ("w8", 0)
     for name, mod in model.named_modules():
         if isinstance(mod, (QuantLinearV130, QuantEmbeddingV130)):
-            is_hi_rd_prelude = model.lardo_w8_core and (
+            is_hi_rd_prelude = (not model.use_rtd_stem) and model.lardo_w8_core and (
                 name.startswith("prelude_blocks.") and (name.endswith(".in_g") or name.endswith(".out_p"))
             )
             use_w8 = (mod.target_bits == 8) or is_hi_rd_prelude
@@ -2325,19 +2624,27 @@ def run_v180_ci_gates(
         for pb in model.prelude_blocks:
             yf0, yf1 = pb(yf0, m_rf), pb(yf1, m_rf)
         pad_leak_full = float((yf1 - yf0).abs().max(dim=-1).values[0, 50:].max().item())
-        saved_se = [pb.se for pb in model.prelude_blocks]
-        for pb in model.prelude_blocks:
-            pb.se = None
-        y0, y1 = x0, x1
-        for pb in model.prelude_blocks:
-            y0, y1 = pb(y0, m_rf), pb(y1, m_rf)
-        for pb, sm in zip(model.prelude_blocks, saved_se):
-            pb.se = sm
-        diff_rf = (y1 - y0).abs().max(dim=-1).values[0]
-        nz = torch.where(diff_rf[:50] > 1e-6)[0]
-        obs_span = int(nz.max().item() - nz.min().item() + 1) if len(nz) > 0 else 0
-        pad_leak = max(pad_leak_full, float(diff_rf[50:].max().item()))
-    ci["V180_RF_IMPULSE_SPAN"] = {"observed_span": obs_span, "pad_leak": pad_leak, "pass": (obs_span == 25 and pad_leak == 0.0)}
+        if model.use_rtd_stem:
+            diff_rf = (yf1 - yf0).abs().max(dim=-1).values[0]
+            nz = torch.where(diff_rf[:50] > 1e-6)[0]
+            obs_span = int(nz.max().item() - nz.min().item() + 1) if len(nz) > 0 else 0
+            pad_leak = pad_leak_full
+            rf_pass = bool(obs_span >= 25 and pad_leak == 0.0)
+        else:
+            saved_se = [pb.se for pb in model.prelude_blocks]
+            for pb in model.prelude_blocks:
+                pb.se = None
+            y0, y1 = x0, x1
+            for pb in model.prelude_blocks:
+                y0, y1 = pb(y0, m_rf), pb(y1, m_rf)
+            for pb, sm in zip(model.prelude_blocks, saved_se):
+                pb.se = sm
+            diff_rf = (y1 - y0).abs().max(dim=-1).values[0]
+            nz = torch.where(diff_rf[:50] > 1e-6)[0]
+            obs_span = int(nz.max().item() - nz.min().item() + 1) if len(nz) > 0 else 0
+            pad_leak = max(pad_leak_full, float(diff_rf[50:].max().item()))
+            rf_pass = bool(obs_span == 25 and pad_leak == 0.0)
+    ci["V180_RF_IMPULSE_SPAN"] = {"observed_span": obs_span, "pad_leak": pad_leak, "pass": rf_pass}
 
     # 7-8. SoftBall & Support Gate
     with torch.no_grad():

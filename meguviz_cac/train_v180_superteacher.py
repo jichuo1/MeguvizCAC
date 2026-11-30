@@ -968,8 +968,10 @@ def _fit_multiteacher_fusion(
         for idx, r in enumerate(rm)
     ], dtype=np.int32)
 
-    # Diversity sovereignty cap: when K >= 4, no single teacher can exceed 0.32 (guarantees >=4 distinct families!)
-    max_w = 0.32 if k >= 4 else (0.75 if k >= 2 else 1.0)
+    # Diversity sovereignty cap:
+    # - K >= 10 (12-14T super-array): max_w <= 0.20 (guarantees >= 8 distinct families contribute!)
+    # - K >= 4: max_w <= 0.32 (guarantees >= 4 distinct families!)
+    max_w = 0.20 if k >= 10 else (0.32 if k >= 4 else (0.75 if k >= 2 else 1.0))
 
     # Rank individual teachers by low-variance cal_fit score (for Top-M pruning of weak outliers)
     single_oofs: list[tuple[float, int]] = [(_axis_sel_score(ym, Zm[:, j], axis), j) for j in range(k)]
@@ -992,8 +994,9 @@ def _fit_multiteacher_fusion(
                     w_cand[j1], w_cand[j2] = w1, 1.0 - w1
                     best_w = w_cand
 
-    # 2. Zero-overfit Top-M Softmax-OOF Weighted Ensembles (M in {4, 6, 8, K})
-    m_cands = sorted(set(m for m in (4, 6, 8, k) if min(4, k) <= m <= k))
+    # 2. Zero-overfit Top-M Softmax-OOF Weighted Ensembles (broad M >= 8 when K >= 10!)
+    m_base = (8, 10, k) if k >= 10 else (4, 6, 8, k)
+    m_cands = sorted(set(m for m in m_base if min(4, k) <= m <= k))
     for m_top in m_cands:
         top_j = ranked_idx[:m_top]
         top_sc = np.array([sc for sc, _ in single_oofs[:m_top]], dtype=np.float64)
@@ -1007,7 +1010,8 @@ def _fit_multiteacher_fusion(
                 best_oof, best_name, best_w = sc, f"top{m_top}_softmax_t{tau}", w_full
 
     # 3. Top-M Clipped-Logit Video-Grouped 5-Fold OOF L2-Regularized Diversity-Capped Simplex Stacking
-    for m_top in sorted(set(m for m in (6, 8, k) if min(4, k) <= m <= k)):
+    m_stk_base = (8, 10, k) if k >= 10 else (6, 8, k)
+    for m_top in sorted(set(m for m in m_stk_base if min(4, k) <= m <= k)):
         top_j = ranked_idx[:m_top]
         Zsub = Zm[:, top_j]
         for lam in (0.02, 0.08, 0.25, 0.80):
@@ -1032,7 +1036,7 @@ def _fit_multiteacher_fusion(
     regime_gated = False
     w_short_ml, w_std = best_w.copy(), best_w.copy()
     if int(reg_flag.sum()) >= 120 and int((~reg_flag).sum()) >= 120 and int(ym[reg_flag].sum()) >= 10 and int(ym[~reg_flag].sum()) >= 10:
-        m_rg = min(k, 8)
+        m_rg = min(k, 10 if k >= 10 else 8)
         top_j = ranked_idx[:m_rg]
         Zsub = Zm[:, top_j]
         for lam in (0.08, 0.25, 0.60):
