@@ -74,7 +74,7 @@ ALL_12_TEACHERS = (
     "gemma4_31b",
 )
 
-OPTIONAL_EXTRA_TEACHERS = ("seed_oss_36b",)
+OPTIONAL_EXTRA_TEACHERS = ("seed_oss_36b", "qwen38_27b", "qwen36_35b_a3b")
 
 
 def _infer_budget(key: str, device: torch.device) -> tuple[int, int]:
@@ -89,6 +89,10 @@ def _infer_budget(key: str, device: torch.device) -> tuple[int, int]:
         return (16384, 160) if is_80g_tier else (32768, 256)
     if key == "seed_oss_36b":
         return (8192, 64) if is_80g_tier else (20480, 160)
+    if key == "qwen36_35b_a3b":
+        return (12288, 96) if is_80g_tier else (28672, 224)
+    if key == "qwen38_27b":
+        return (20480, 160) if is_80g_tier else (32768, 256)
     if key == "gemma4_31b":
         return (16384, 128) if is_80g_tier else (24576, 192)
     if key in ("mistral_small_24b", "ernie45_21b_moe"):

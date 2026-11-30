@@ -351,6 +351,38 @@ SUPERTEACHER_BACKBONES_V140: dict[str, dict[str, Any]] = {
         "lora_alpha": 64,
         "grad_ckpt": True,
     },
+    "qwen38_27b": {
+        "hf_name": "Qwen/Qwen3.8-27B",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.22+ `qwen3_5` -> unwraps pure text Gated-DeltaNet+Attn 27B!
+        "param_tag": "27.0B-64L-Qwen3.8-DeltaNet-Dense",
+        "batch_size": 16,
+        "grad_accum": 8,
+        "eval_batch_size": 128,
+        "backbone_lr": 6.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
+    "qwen36_35b_a3b": {
+        "hf_name": "Qwen/Qwen3.6-35B-A3B",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.22+ `qwen3_5_moe` -> unwraps pure text 35B-A3B 256-MoE!
+        "param_tag": "35.0B-3BAct-40L-Qwen3.6-DeltaNet-MoE",
+        "batch_size": 24,
+        "grad_accum": 5,
+        "eval_batch_size": 160,
+        "backbone_lr": 7.5e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
 }
 
 DEFAULT_MODELS_V140 = "electra_large,bge_m3,sensenova_loop_9b"
@@ -765,8 +797,8 @@ def _load_automodel_safe(
         if am_i2t is not None:
             loaders.append(am_i2t)
         loaders.extend([AutoModel, AutoModelForCausalLM])
-    elif m_type in ("gemma4", "gemma4_unified", "embedding_gemma2", "mistral3"):
-        # Multimodal Gemma4 / EmbeddingGemma2 / Mistral3: prefer AutoModel (no lm_head!) -> unwrap pure text tower!
+    elif m_type in ("gemma4", "gemma4_unified", "embedding_gemma2", "mistral3", "qwen3_5", "qwen3_5_moe"):
+        # Multimodal Gemma4 / EmbeddingGemma2 / Mistral3 / Qwen3.6 / Qwen3.8: prefer AutoModel (no lm_head!) -> unwrap pure text tower!
         loaders.append(AutoModel)
         if am_mm is not None:
             loaders.append(am_mm)
