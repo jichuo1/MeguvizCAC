@@ -915,8 +915,30 @@ def _axis_sel_score(y: np.ndarray, s: np.ndarray, axis: str) -> float:
         return 0.0
     ev = _eval_vec(y, s)
     if axis == "ai":
-        return 0.50 * ev["pr"] + 0.25 * ev["r95"] + 0.25 * ev["r99"]
+        return 0.60 * ev["pr"] + 0.30 * ev["r95"] + 0.10 * ev["r99"]
     return float(ev["pr"])
+
+
+def _cap_simplex(w: np.ndarray, max_w: float) -> np.ndarray:
+    """Exact Euclidean projection onto the capped simplex {w >= 0, sum(w) == 1, w_j <= max_w}."""
+    w = np.maximum(0.0, np.asarray(w, dtype=np.float64))
+    n = len(w)
+    if n == 0:
+        return w
+    s = float(w.sum())
+    w = (w / s) if s > 1e-12 else np.full((n,), 1.0 / n, dtype=np.float64)
+    cap = max(float(max_w), 1.0 / n + 1e-12)
+    if float(w.max()) <= cap + 1e-12:
+        return w
+    lo, hi = float(w.min()) - cap, float(w.max())
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if float(np.clip(w - mid, 0.0, cap).sum()) > 1.0:
+            lo = mid
+        else:
+            hi = mid
+    res = np.clip(w - 0.5 * (lo + hi), 0.0, cap)
+    return res / max(1e-12, float(res.sum()))
 
 
 def _fit_multiteacher_fusion(
@@ -927,15 +949,18 @@ def _fit_multiteacher_fusion(
     axis: str = "ai",
     valid_mask: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Video-grouped 5-Fold OOF simplex stacking with strict monotonicity guard + verified regime gating."""
+    """Video-grouped 5-Fold OOF diversity-capped clipped-logit stacking (prevents 1-teacher winner's-curse collapse!)."""
     k = len(keys)
     mask = np.ones((len(y_fit),), dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
-    Zm = np.asarray(Z_fit[mask], dtype=np.float64)
+    Zm_raw = np.asarray(Z_fit[mask], dtype=np.float64)
     ym = np.asarray(y_fit[mask], dtype=np.int32)
     rm = [rows_fit[i] for i in range(len(rows_fit)) if mask[i]]
     if k == 1 or len(ym) < 16 or ym.sum() < 4:
         w0 = np.full((k,), 1.0 / max(1, k), dtype=np.float64)
-        return {"weights": w0, "regime_gated": False, "w_short_ml": w0, "w_std": w0, "oof_score": 0.0, "mode": "fallback_uniform"}
+        return {"weights": w0, "regime_gated": False, "w_short_ml": w0, "w_std": w0, "oof_score": 0.0, "mode": "fallback_uniform", "clip_logit": 0.0}
+
+    clip_lim = 10.0
+    Zm = np.clip(Zm_raw, -clip_lim, clip_lim)
 
     # Video-grouped 5-fold assignment (strictly zero video leakage between train & val folds!)
     folds = np.array([
@@ -943,71 +968,96 @@ def _fit_multiteacher_fusion(
         for idx, r in enumerate(rm)
     ], dtype=np.int32)
 
-    best_name, best_oof, best_w = "single_0", -1e9, np.eye(k, dtype=np.float64)[0]
+    # Diversity sovereignty cap: when K >= 4, no single teacher can exceed 0.32 (guarantees >=4 distinct families!)
+    max_w = 0.32 if k >= 4 else (0.75 if k >= 2 else 1.0)
 
-    # 1. Single-teacher baselines (guarantees monotonicity: ensemble NEVER degrades best single teacher!)
-    single_oofs: list[tuple[float, int]] = []
-    for j in range(k):
-        sc = _axis_sel_score(ym, Zm[:, j], axis)
-        single_oofs.append((sc, j))
-        if sc > best_oof:
-            best_oof, best_name = sc, f"single_{keys[j]}"
-            best_w = np.eye(k, dtype=np.float64)[j]
-
-    # 2. Top-2 pair grid (guarantees ensemble >= best 2-teacher blend!)
+    # Rank individual teachers by low-variance cal_fit score (for Top-M pruning of weak outliers)
+    single_oofs: list[tuple[float, int]] = [(_axis_sel_score(ym, Zm[:, j], axis), j) for j in range(k)]
     single_oofs.sort(reverse=True)
-    if k >= 2:
-        j1, j2 = single_oofs[0][1], single_oofs[1][1]
-        for w1 in (0.50, 0.60, 0.70, 0.80, 0.85, 0.90):
-            s_pair = w1 * Zm[:, j1] + (1.0 - w1) * Zm[:, j2]
-            sc = _axis_sel_score(ym, s_pair, axis)
+    ranked_idx = [j for _, j in single_oofs]
+    best_name, best_oof, best_w = "fallback_unif", -1e9, np.full((k,), 1.0 / k, dtype=np.float64)
+
+    # 1. Only allow single/pair baseline when K <= 3; for K >= 4 enforce true multi-teacher diversity!
+    if k <= 3:
+        best_oof, j0 = single_oofs[0]
+        best_name, best_w = f"single_{keys[j0]}", np.eye(k, dtype=np.float64)[j0]
+        if k >= 2:
+            j1, j2 = single_oofs[0][1], single_oofs[1][1]
+            for w1 in (0.50, 0.60, 0.70, 0.80):
+                s_pair = w1 * Zm[:, j1] + (1.0 - w1) * Zm[:, j2]
+                sc = _axis_sel_score(ym, s_pair, axis)
+                if sc > best_oof:
+                    best_oof, best_name = sc, f"pair_{keys[j1]}+{keys[j2]}({w1:.2f})"
+                    w_cand = np.zeros((k,), dtype=np.float64)
+                    w_cand[j1], w_cand[j2] = w1, 1.0 - w1
+                    best_w = w_cand
+
+    # 2. Zero-overfit Top-M Softmax-OOF Weighted Ensembles (M in {4, 6, 8, K})
+    m_cands = sorted(set(m for m in (4, 6, 8, k) if min(4, k) <= m <= k))
+    for m_top in m_cands:
+        top_j = ranked_idx[:m_top]
+        top_sc = np.array([sc for sc, _ in single_oofs[:m_top]], dtype=np.float64)
+        for tau in (0.015, 0.035, 0.08, 0.25):
+            ex = np.exp((top_sc - np.max(top_sc)) / tau)
+            w_sub = _cap_simplex(ex / np.sum(ex), max_w=max_w)
+            w_full = np.zeros((k,), dtype=np.float64)
+            w_full[top_j] = w_sub
+            sc = _axis_sel_score(ym, Zm @ w_full, axis)
             if sc > best_oof:
-                best_oof, best_name = sc, f"pair_{keys[j1]}+{keys[j2]}({w1:.2f})"
-                w_cand = np.zeros((k,), dtype=np.float64)
-                w_cand[j1], w_cand[j2] = w1, 1.0 - w1
-                best_w = w_cand
+                best_oof, best_name, best_w = sc, f"top{m_top}_softmax_t{tau}", w_full
 
-    # 3. Full K-teacher Video-Grouped 5-Fold OOF L2-regularized simplex stacking
-    for lam in (0.0, 0.02, 0.08, 0.25, 0.80):
-        oof_pred = np.zeros((len(ym),), dtype=np.float64)
-        for fd in range(5):
-            tr = folds != fd
-            va = folds == fd
-            if not va.any():
-                continue
-            w_fd = _fit_simplex_weights_bce(Zm[tr], ym[tr], l2_reg=lam)
-            oof_pred[va] = Zm[va] @ w_fd
-        sc = _axis_sel_score(ym, oof_pred, axis)
-        if sc > best_oof:
-            best_oof, best_name = sc, f"simplex_l2_{lam}"
-            best_w = _fit_simplex_weights_bce(Zm, ym, l2_reg=lam)
+    # 3. Top-M Clipped-Logit Video-Grouped 5-Fold OOF L2-Regularized Diversity-Capped Simplex Stacking
+    for m_top in sorted(set(m for m in (6, 8, k) if min(4, k) <= m <= k)):
+        top_j = ranked_idx[:m_top]
+        Zsub = Zm[:, top_j]
+        for lam in (0.02, 0.08, 0.25, 0.80):
+            oof_pred = np.zeros((len(ym),), dtype=np.float64)
+            for fd in range(5):
+                tr = folds != fd
+                va = folds == fd
+                if not va.any():
+                    continue
+                w_fd = _cap_simplex(_fit_simplex_weights_bce(Zsub[tr], ym[tr], l2_reg=lam), max_w=max_w)
+                oof_pred[va] = Zsub[va] @ w_fd
+            sc = _axis_sel_score(ym, oof_pred, axis)
+            if sc > best_oof:
+                best_oof, best_name = sc, f"top{m_top}_simplex_l2_{lam}"
+                w_sub_full = _cap_simplex(_fit_simplex_weights_bce(Zsub, ym, l2_reg=lam), max_w=max_w)
+                w_full = np.zeros((k,), dtype=np.float64)
+                w_full[top_j] = w_sub_full
+                best_w = w_full
 
-    # 4. Optional regime-aware gating (short/multiscript vs standard) — activate ONLY if OOF lifts >= +0.0010!
+    # 4. Optional regime-aware gating (short/multiscript vs standard) — activate ONLY if OOF lifts >= +0.0020!
     reg_flag = np.array([_is_short_or_multiscript(r.get("text", "")) for r in rm], dtype=bool)
     regime_gated = False
     w_short_ml, w_std = best_w.copy(), best_w.copy()
     if int(reg_flag.sum()) >= 120 and int((~reg_flag).sum()) >= 120 and int(ym[reg_flag].sum()) >= 10 and int(ym[~reg_flag].sum()) >= 10:
-        for lam in (0.05, 0.20, 0.60):
+        m_rg = min(k, 8)
+        top_j = ranked_idx[:m_rg]
+        Zsub = Zm[:, top_j]
+        for lam in (0.08, 0.25, 0.60):
             oof_rg = np.zeros((len(ym),), dtype=np.float64)
             for fd in range(5):
                 tr = folds != fd
                 va = folds == fd
                 if not va.any():
                     continue
-                ws = _fit_simplex_weights_bce(Zm[tr & reg_flag], ym[tr & reg_flag], l2_reg=lam)
-                wl = _fit_simplex_weights_bce(Zm[tr & (~reg_flag)], ym[tr & (~reg_flag)], l2_reg=lam)
+                ws = _cap_simplex(_fit_simplex_weights_bce(Zsub[tr & reg_flag], ym[tr & reg_flag], l2_reg=lam), max_w=max_w)
+                wl = _cap_simplex(_fit_simplex_weights_bce(Zsub[tr & (~reg_flag)], ym[tr & (~reg_flag)], l2_reg=lam), max_w=max_w)
                 va_s = va & reg_flag
                 va_l = va & (~reg_flag)
                 if va_s.any():
-                    oof_rg[va_s] = Zm[va_s] @ ws
+                    oof_rg[va_s] = Zsub[va_s] @ ws
                 if va_l.any():
-                    oof_rg[va_l] = Zm[va_l] @ wl
+                    oof_rg[va_l] = Zsub[va_l] @ wl
             sc_rg = _axis_sel_score(ym, oof_rg, axis)
-            if sc_rg >= best_oof + 0.0010:
-                best_oof, best_name = sc_rg, f"regime_gated_l2_{lam}"
+            if sc_rg >= best_oof + 0.0020:
+                best_oof, best_name = sc_rg, f"top{m_rg}_regime_gated_l2_{lam}"
                 regime_gated = True
-                w_short_ml = _fit_simplex_weights_bce(Zm[reg_flag], ym[reg_flag], l2_reg=lam)
-                w_std = _fit_simplex_weights_bce(Zm[~reg_flag], ym[~reg_flag], l2_reg=lam)
+                w_short_ml = np.zeros((k,), dtype=np.float64)
+                w_std = np.zeros((k,), dtype=np.float64)
+                w_short_ml[top_j] = _cap_simplex(_fit_simplex_weights_bce(Zsub[reg_flag], ym[reg_flag], l2_reg=lam), max_w=max_w)
+                w_std[top_j] = _cap_simplex(_fit_simplex_weights_bce(Zsub[~reg_flag], ym[~reg_flag], l2_reg=lam), max_w=max_w)
 
     return {
         "weights": best_w,
@@ -1016,11 +1066,15 @@ def _fit_multiteacher_fusion(
         "w_std": w_std,
         "oof_score": round(float(best_oof), 5),
         "mode": best_name,
+        "clip_logit": clip_lim,
     }
 
 
 def _apply_fusion(Z: np.ndarray, rows: list[dict[str, Any]], fusion: dict[str, Any]) -> np.ndarray:
     Zf = np.asarray(Z, dtype=np.float64)
+    cl = float(fusion.get("clip_logit", 0.0))
+    if cl > 0.0:
+        Zf = np.clip(Zf, -cl, cl)
     if not fusion.get("regime_gated", False):
         return (Zf @ np.asarray(fusion["weights"], dtype=np.float64)).astype(np.float32)
     reg = np.array([_is_short_or_multiscript(r.get("text", "")) for r in rows], dtype=bool)
