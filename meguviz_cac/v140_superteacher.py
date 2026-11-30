@@ -335,6 +335,22 @@ SUPERTEACHER_BACKBONES_V140: dict[str, dict[str, Any]] = {
         "lora_alpha": 64,
         "grad_ckpt": True,
     },
+    "seed_oss_36b": {
+        "hf_name": "ByteDance-Seed/Seed-OSS-36B-Instruct",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.24 `seed_oss` 36.1B ByteDance Doubao/Seed flagship!
+        "param_tag": "36.1B-64L-ByteDance-SeedOSS-Dense",
+        "batch_size": 16,
+        "grad_accum": 8,
+        "eval_batch_size": 96,
+        "backbone_lr": 5.5e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "grad_ckpt": True,
+    },
 }
 
 DEFAULT_MODELS_V140 = "electra_large,bge_m3,sensenova_loop_9b"

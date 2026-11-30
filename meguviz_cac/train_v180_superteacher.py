@@ -533,6 +533,9 @@ def _run_teacher_stage(
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (16384, 128, 32768, 256, 128) if is_80g_tier else (20480, 128, 40960, 320, 128)
     elif key == "inkling2_mini":
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 64, 16384, 160, 128) if is_80g_tier else (10240, 80, 32768, 256, 128)
+    elif key == "seed_oss_36b":
+        # 36.1B ByteDance Doubao/Seed dense (~70.7 GB BF16 text-only): tailored for 96 GB Blackwell G4!
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (2048, 24, 8192, 64, 128) if is_80g_tier else (6144, 48, 20480, 160, 128)
     elif key == "gemma4_31b":
         # 31.3B dense (~56.4 GB text-only BF16): compact train tokens + frame-clean OOM halving fits 80 GB A100 cleanly!
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (4096, 48, 16384, 128, 128) if is_80g_tier else (8192, 64, 24576, 192, 128)

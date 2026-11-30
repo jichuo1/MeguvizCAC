@@ -74,6 +74,8 @@ ALL_12_TEACHERS = (
     "gemma4_31b",
 )
 
+OPTIONAL_EXTRA_TEACHERS = ("seed_oss_36b",)
+
 
 def _infer_budget(key: str, device: torch.device) -> tuple[int, int]:
     """Exact A100 80GB / Blackwell 96GB inference token budget matching train_v180_superteacher.py."""
@@ -85,6 +87,8 @@ def _infer_budget(key: str, device: torch.device) -> tuple[int, int]:
         return (32768, 256) if is_80g_tier else (40960, 320)
     if key == "inkling2_mini":
         return (16384, 160) if is_80g_tier else (32768, 256)
+    if key == "seed_oss_36b":
+        return (8192, 64) if is_80g_tier else (20480, 160)
     if key == "gemma4_31b":
         return (16384, 128) if is_80g_tier else (24576, 192)
     if key in ("mistral_small_24b", "ernie45_21b_moe"):
@@ -406,7 +410,17 @@ def main() -> None:
     args = ap.parse_args()
 
     t0 = time.time()
-    teacher_keys = [k.strip() for k in args.teachers.split(",") if k.strip()]
+    raw_t = args.teachers.strip()
+    teacher_keys = list(ALL_12_TEACHERS) if raw_t.lower() == "auto" else [k.strip() for k in raw_t.split(",") if k.strip()]
+    if raw_t.lower() == "auto" or tuple(teacher_keys) == ALL_12_TEACHERS:
+        for extra_tk in OPTIONAL_EXTRA_TEACHERS:
+            if (
+                extra_tk not in teacher_keys
+                and (args.ckpt_dir / f"v180_scores_{extra_tk}.npz").is_file()
+                and (args.ckpt_dir / f"v180_st_{extra_tk}_best.pt").is_file()
+            ):
+                teacher_keys.append(extra_tk)
+                print(f"[v1.8.1-Committee] Auto-detected extra completed teacher on Drive: {extra_tk} -> K={len(teacher_keys)}!", flush=True)
     K = len(teacher_keys)
     min_votes = min(K, max(int(args.min_votes), int(np.ceil(0.80 * K))))
     args.out_dir.mkdir(parents=True, exist_ok=True)
