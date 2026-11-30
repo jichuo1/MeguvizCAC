@@ -29,9 +29,12 @@ from __future__ import annotations
 import argparse
 import gc
 import gzip
+import hashlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -54,6 +57,7 @@ from .v140_superteacher import (
     UniversalDualAxisSuperTeacherV140,
     fit_scalar_temperature_v140,
 )
+from .v150_heaven_loop import canonicalize_zero_pii_v150
 
 ALL_12_TEACHERS = (
     "sensenova_loop_9b",
@@ -174,8 +178,217 @@ def _score_mined_with_teacher(
     return m_ai, m_pr
 
 
+OJINJIN_V15_REPO_URL = "https://github.com/LiJiaHua1024/OjinjinNet.git"
+AUX_SHORT_MAX_CHARS = 115
+
+
+def _short_length_gate(cleans: list[str], center: float = 55.0, scale: float = 12.0, max_chars: int = AUX_SHORT_MAX_CHARS) -> np.ndarray:
+    """Smooth short-comment gate g(L) in [0, 1]; exact 0.0 above max_chars so 12 LLMs hold 100% long-text sovereignty."""
+    lens = np.array([len(c) for c in cleans], dtype=np.float64)
+    g = expit((float(center) - lens) / max(1.0, float(scale)))
+    g[lens > int(max_chars)] = 0.0
+    return g
+
+
+def _canonical_cleans(rows: list[dict[str, Any]]) -> list[str]:
+    out: list[str] = []
+    for r in rows:
+        cl = r.get("clean")
+        if isinstance(cl, str) and cl:
+            out.append(cl)
+        else:
+            c2, _ = canonicalize_zero_pii_v150(str(r.get("text", "")))
+            out.append(c2)
+    return out
+
+
+def _eval_split_regimes(y: np.ndarray, s: np.ndarray, cleans: list[str]) -> dict[str, Any]:
+    lens = np.array([len(c) for c in cleans], dtype=np.int32)
+    m_sh = lens < 50
+    m_ml = lens >= 50
+    res: dict[str, Any] = {"all": _eval_vec(y, s)}
+    if m_sh.any() and int(y[m_sh].sum()) >= 2:
+        res["short_lt50"] = _eval_vec(y[m_sh], s[m_sh])
+    if m_ml.any() and int(y[m_ml].sum()) >= 2:
+        res["medlong_ge50"] = _eval_vec(y[m_ml], s[m_ml])
+    return res
+
+
+def _ensure_ojinjin_v15_pro(oj_dir: Path) -> Path:
+    """Ensure Apache-2.0 OjinjinNet v1.5.0 Pro ONNX + pure-numpy inference code is present locally."""
+    model_onnx = oj_dir / "models" / "pro" / "model_int8.onnx"
+    src_dir = oj_dir / "src" / "ojinjinnet"
+    if not (model_onnx.is_file() and src_dir.is_dir()):
+        oj_dir.parent.mkdir(parents=True, exist_ok=True)
+        if oj_dir.exists():
+            shutil.rmtree(oj_dir, ignore_errors=True)
+        print(f"[v1.8.1-Aux13] Shallow-cloning Apache-2.0 OjinjinNet v1.5.0 -> {oj_dir}", flush=True)
+        subprocess.run(
+            ["git", "clone", "--depth", "1", OJINJIN_V15_REPO_URL, str(oj_dir)],
+            check=True,
+        )
+    assert model_onnx.is_file(), f"Missing OjinjinNet v1.5.0 Pro ONNX: {model_onnx}"
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        print("[v1.8.1-Aux13] Installing onnxruntime for OjinjinNet v1.5.0 Pro CPU inference...", flush=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "onnxruntime>=1.19.0"], check=True)
+    return oj_dir
+
+
+def _score_ojinjin_active(clf: Any, cleans: list[str], tag: str, max_chars: int = AUX_SHORT_MAX_CHARS, chunk: int = 8192) -> np.ndarray:
+    """Score ONLY short/medium-short rows (len<=max_chars) using Zero-PII cleaned text; long rows stay 0.0 (gate==0)."""
+    n = len(cleans)
+    out = np.zeros((n,), dtype=np.float32)
+    idx = [i for i, c in enumerate(cleans) if len(c) <= int(max_chars)]
+    if not idx:
+        return out
+    t0 = time.time()
+    done = 0
+    for st in range(0, len(idx), chunk):
+        sub_idx = idx[st : st + chunk]
+        sub_txt = [cleans[i] for i in sub_idx]
+        logits = clf.predict_logits(sub_txt, batch_size=128, bucketed=True, parallel_buckets=True)
+        out[sub_idx] = np.asarray(logits, dtype=np.float32)
+        done += len(sub_idx)
+        if done % 32768 < chunk or done >= len(idx):
+            rate = done / max(1e-3, time.time() - t0)
+            eta = (len(idx) - done) / max(1e-3, rate) / 60.0
+            print(f"  [Aux13-Oj15Pro {tag}] {done:,}/{len(idx):,} (of {n:,}) | {rate:.0f} rows/s | ETA={eta:.1f}m", flush=True)
+    return out
+
+
+def _score_aux_ojinjin_v150_pro(
+    fit_cleans: list[str],
+    cert_cleans: list[str],
+    pool_cleans: list[str],
+    mined_cleans: list[str],
+    mined_cache_dir: Path,
+    oj_dir: Path,
+    resume: bool = True,
+) -> dict[str, np.ndarray]:
+    """Score all 4 splits with Apache-2.0 OjinjinNet v1.5.0 Pro (Zero-PII C1===0.0, short-only, Drive-cached)."""
+    npz_p = mined_cache_dir / "v181_aux_ojinjin_v150_pro.npz"
+    if resume and npz_p.is_file():
+        with np.load(npz_p) as z:
+            if (
+                len(z["fit_ai"]) == len(fit_cleans)
+                and len(z["cert_ai"]) == len(cert_cleans)
+                and len(z["pool_ai"]) == len(pool_cleans)
+                and len(z["mined_ai"]) == len(mined_cleans)
+            ):
+                print(f"[v1.8.1-Aux13 RESUME HIT] Loaded cached OjinjinNet v1.5.0 Pro scores from {npz_p.name}", flush=True)
+                return {k: z[k].astype(np.float32).copy() for k in ("fit_ai", "cert_ai", "pool_ai", "mined_ai")}
+
+    t0 = time.time()
+    oj_root = _ensure_ojinjin_v15_pro(oj_dir)
+    src_str = str(oj_root / "src")
+    if src_str not in sys.path:
+        sys.path.insert(0, src_str)
+    from ojinjinnet import OjinjinClassifier  # noqa: E402
+
+    n_thr = min(8, max(2, (os.cpu_count() or 4) // 2))
+    clf = OjinjinClassifier(oj_root / "models" / "pro", num_threads=n_thr, parallel_buckets=True)
+    try:
+        # Strict C1 Zero-PII runtime proof on canonicalized inputs
+        body = "这条短评用于验证辅助教师零PII不变性。"
+        ca, _ = canonicalize_zero_pii_v150(f"回复 @短名 : {body}")
+        cb, _ = canonicalize_zero_pii_v150(f"回复 @{'超长测试用户名' * 30} : {body}")
+        c1_pair = clf.predict_logits([ca, cb], batch_size=2, bucketed=False)
+        c1_diff = float(abs(float(c1_pair[0]) - float(c1_pair[1])))
+        assert c1_diff == 0.0, f"Aux13 OjinjinNet v1.5.0 Pro failed C1 Zero-PII check: diff={c1_diff}"
+
+        res = {
+            "fit_ai": _score_ojinjin_active(clf, fit_cleans, "cal_fit"),
+            "cert_ai": _score_ojinjin_active(clf, cert_cleans, "cal_cert"),
+            "pool_ai": _score_ojinjin_active(clf, pool_cleans, "pool"),
+            "mined_ai": _score_ojinjin_active(clf, mined_cleans, "mined"),
+        }
+    finally:
+        clf.close()
+
+    np.savez_compressed(npz_p, **res)
+    print(f"[v1.8.1-Aux13 DONE] OjinjinNet v1.5.0 Pro (C1=0.0) finished in {time.time()-t0:.1f}s -> {npz_p.name}", flush=True)
+    return res
+
+
+def _fit_short_aux_oof_blend(
+    ze_fit_12t: np.ndarray,
+    oj_fit_raw: np.ndarray,
+    y_fit: np.ndarray,
+    cal_fit: list[dict[str, Any]],
+    fit_cleans: list[str],
+    max_alpha: float = 0.25,
+) -> dict[str, Any]:
+    """Video-grouped 5-fold OOF selector for length-gated short-comment Aux13 blend (with zero-regression guard!)."""
+    g_fit = _short_length_gate(fit_cleans)
+    lens = np.array([len(c) for c in fit_cleans], dtype=np.int32)
+    m_act = lens <= AUX_SHORT_MAX_CHARS
+    m_sh = lens < 50
+    m_ml = lens >= 50
+
+    folds = np.zeros((len(cal_fit),), dtype=np.int32)
+    for i, r in enumerate(cal_fit):
+        key = str(r.get("video_id") or r.get("sha16") or i)
+        folds[i] = int(hashlib.blake2b(key.encode("utf-8"), digest_size=4).hexdigest(), 16) % 5
+
+    # Out-of-fold temperature calibration for OjinjinNet v1.5.0 Pro on active short/med-short rows
+    z_oj_oof = np.zeros_like(ze_fit_12t, dtype=np.float64)
+    for fd in range(5):
+        tr = (folds != fd) & m_act
+        va = (folds == fd) & m_act
+        if not va.any():
+            continue
+        if tr.any() and int(y_fit[tr].sum()) >= 4 and int((1 - y_fit[tr]).sum()) >= 4:
+            t_fd = max(0.35, float(fit_scalar_temperature_v140(oj_fit_raw[tr], y_fit[tr])))
+        else:
+            t_fd = 1.0
+        z_oj_oof[va] = oj_fit_raw[va].astype(np.float64) / t_fd
+
+    t_full = (
+        max(0.35, float(fit_scalar_temperature_v140(oj_fit_raw[m_act], y_fit[m_act])))
+        if (m_act.any() and int(y_fit[m_act].sum()) >= 4 and int((1 - y_fit[m_act]).sum()) >= 4)
+        else 1.0
+    )
+
+    def _comp_obj(s: np.ndarray) -> tuple[float, float, float]:
+        ev_all = _eval_vec(y_fit, s)
+        sel_all = 0.45 * ev_all["pr"] + 0.35 * ev_all["r95"] + 0.20 * ev_all["r99"]
+        if m_sh.any() and int(y_fit[m_sh].sum()) >= 2:
+            ev_sh = _eval_vec(y_fit[m_sh], s[m_sh])
+            sel_sh = 0.50 * ev_sh["pr"] + 0.30 * ev_sh["r95"] + 0.20 * ev_sh["r99"]
+        else:
+            sel_sh = sel_all
+        ml_pr = _eval_vec(y_fit[m_ml], s[m_ml])["pr"] if (m_ml.any() and int(y_fit[m_ml].sum()) >= 2) else ev_all["pr"]
+        return float(0.55 * sel_sh + 0.45 * sel_all), float(sel_sh), float(ml_pr)
+
+    base_obj, base_sh, base_ml_pr = _comp_obj(ze_fit_12t)
+    best_alpha, best_obj, best_sh = 0.0, base_obj, base_sh
+    grid = [a for a in (0.0, 0.05, 0.10, 0.15, 0.20, 0.25) if a <= float(max_alpha) + 1e-9]
+    grid_log: dict[str, dict[str, float]] = {}
+
+    for alpha in grid:
+        w = alpha * g_fit
+        s_cand = (1.0 - w) * ze_fit_12t + w * z_oj_oof
+        obj, sh_sc, ml_pr = _comp_obj(s_cand)
+        grid_log[f"{alpha:.2f}"] = {"obj": round(obj, 5), "short_sel": round(sh_sc, 5), "ml_pr": round(ml_pr, 5)}
+        if alpha > 0.0 and ml_pr >= base_ml_pr - 0.0005 and obj >= best_obj + 0.0005:
+            best_alpha, best_obj, best_sh = float(alpha), obj, sh_sc
+
+    return {
+        "alpha_short": round(best_alpha, 4),
+        "temp_oj": round(t_full, 4),
+        "oof_base_obj": round(base_obj, 5),
+        "oof_best_obj": round(best_obj, 5),
+        "oof_gain": round(best_obj - base_obj, 5),
+        "oof_base_short_sel": round(base_sh, 5),
+        "oof_best_short_sel": round(best_sh, 5),
+        "grid": grid_log,
+    }
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Score v1.8.1 Mined Real Bili Candidates with 12-Teacher Super-Committee & Audit Existing Pool")
+    ap = argparse.ArgumentParser(description="Score v1.8.1 Mined Real Bili Candidates with 12-Teacher Super-Committee & Aux Short Teacher")
     ap.add_argument("--master-train-pool", type=Path, required=True)
     ap.add_argument("--cal-vidguard", type=Path, required=True)
     ap.add_argument("--mined-candidates", type=Path, required=True)
@@ -187,6 +400,9 @@ def main() -> None:
     ap.add_argument("--head-len", type=int, default=256)
     ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--evict-hf-cache", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--aux-short-teacher", type=str, default="ojinjin_v150_pro", choices=["ojinjin_v150_pro", "none"])
+    ap.add_argument("--aux-short-max-alpha", type=float, default=0.25, help="Hard sovereignty cap for Aux13 on short comments (12T keeps >=75%)")
+    ap.add_argument("--ojinjin-v15-dir", type=Path, default=Path("/tmp/OjinjinNet_v15"))
     args = ap.parse_args()
 
     t0 = time.time()
@@ -285,25 +501,89 @@ def main() -> None:
     fus_ai = _fit_multiteacher_fusion(teacher_keys, Z_fit_ai, y_fit_ai, cal_fit, axis="ai")
     fus_pr = _fit_multiteacher_fusion(teacher_keys, Z_fit_pr, y_fit_pr, cal_fit, axis="promo", valid_mask=pr_fit_m)
 
-    ze_cert_ai = _apply_fusion(Z_cert_ai, cal_cert, fus_ai)
+    ze_fit_ai_12t = _apply_fusion(Z_fit_ai, cal_fit, fus_ai)
+    ze_cert_ai_12t = _apply_fusion(Z_cert_ai, cal_cert, fus_ai)
     ze_cert_pr = _apply_fusion(Z_cert_pr, cal_cert, fus_pr)
-    ze_pool_ai = _apply_fusion(Z_pool_ai, pool_rows, fus_ai)
+    ze_pool_ai_12t = _apply_fusion(Z_pool_ai, pool_rows, fus_ai)
     ze_pool_pr = _apply_fusion(Z_pool_pr, pool_rows, fus_pr)
-    ze_mined_ai = _apply_fusion(Z_mined_ai, mined_rows, fus_ai)
+    ze_mined_ai_12t = _apply_fusion(Z_mined_ai, mined_rows, fus_ai)
     ze_mined_pr = _apply_fusion(Z_mined_pr, mined_rows, fus_pr)
 
-    pool_dis = np.std(Z_pool_ai, axis=1)
-    mined_dis = np.std(Z_mined_ai, axis=1)
-    cert_ai_ev = _eval_vec(y_cert_ai, ze_cert_ai)
+    pool_dis_12t = np.std(Z_pool_ai, axis=1)
+    mined_dis_12t = np.std(Z_mined_ai, axis=1)
+    fit_cleans = _canonical_cleans(cal_fit)
+    cert_cleans = _canonical_cleans(cal_cert)
+    pool_cleans = _canonical_cleans(pool_rows)
+    mined_cleans = _canonical_cleans(mined_rows)
+
+    cert_ai_12t_reg = _eval_split_regimes(y_cert_ai, ze_cert_ai_12t, cert_cleans)
     cert_pr_ev = _eval_vec(y_cert_pr[pr_cert_m], ze_cert_pr[pr_cert_m]) if (pr_cert_m.any() and y_cert_pr[pr_cert_m].sum() >= 2) else {}
     per_teacher_cert_ai = {tk: _eval_vec(y_cert_ai, Z_cert_ai[:, i]) for i, tk in enumerate(teacher_keys)}
     print(
-        f"[v1.8.1-12T Fusion] mode={fus_ai['mode']} | cal_cert AI={cert_ai_ev} | Promo={cert_pr_ev} | "
+        f"[v1.8.1-12T Fusion] mode={fus_ai['mode']} | cal_cert AI(12T)={cert_ai_12t_reg} | Promo={cert_pr_ev} | "
         f"weights={ {tk: round(float(w), 4) for tk, w in zip(teacher_keys, fus_ai['weights'])} }",
         flush=True,
     )
 
+    # 2b. Optional Auxiliary Short-Comment Teacher #13 (Apache-2.0 OjinjinNet v1.5.0 Pro)
+    #     Strictly Zero-PII (C1===0.0), smooth length-gated (<=55c boosted, >115c exact 0), OOF auto-gated,
+    #     12-LLM sovereignty >=75% cap, soft-KD + short-disagree ONLY (T0 hard labels & Promo remain 100% pure 12T!).
+    ze_cert_ai = ze_cert_ai_12t.copy()
+    ze_pool_ai = ze_pool_ai_12t.copy()
+    ze_mined_ai = ze_mined_ai_12t.copy()
+    pool_dis = pool_dis_12t.copy()
+    mined_dis = mined_dis_12t.copy()
+    z_oj_pool = np.zeros((len(pool_rows),), dtype=np.float64)
+    z_oj_mined = np.zeros((len(mined_rows),), dtype=np.float64)
+    aux_info: dict[str, Any] = {"enabled": False, "teacher": args.aux_short_teacher}
+
+    if args.aux_short_teacher == "ojinjin_v150_pro":
+        oj_raw = _score_aux_ojinjin_v150_pro(
+            fit_cleans, cert_cleans, pool_cleans, mined_cleans,
+            mined_cache_dir, args.ojinjin_v15_dir, resume=args.resume,
+        )
+        aux_fit = _fit_short_aux_oof_blend(
+            ze_fit_ai_12t, oj_raw["fit_ai"], y_fit_ai, cal_fit, fit_cleans,
+            max_alpha=float(args.aux_short_max_alpha),
+        )
+        alpha_sh = float(aux_fit["alpha_short"])
+        t_oj = float(aux_fit["temp_oj"])
+        z_oj_cert = oj_raw["cert_ai"].astype(np.float64) / t_oj
+        z_oj_pool = oj_raw["pool_ai"].astype(np.float64) / t_oj
+        z_oj_mined = oj_raw["mined_ai"].astype(np.float64) / t_oj
+
+        if alpha_sh > 0.0:
+            g_cert = _short_length_gate(cert_cleans)
+            g_pool = _short_length_gate(pool_cleans)
+            g_mined = _short_length_gate(mined_cleans)
+            ze_cert_ai = (1.0 - alpha_sh * g_cert) * ze_cert_ai_12t + (alpha_sh * g_cert) * z_oj_cert
+            ze_pool_ai = (1.0 - alpha_sh * g_pool) * ze_pool_ai_12t + (alpha_sh * g_pool) * z_oj_pool
+            ze_mined_ai = (1.0 - alpha_sh * g_mined) * ze_mined_ai_12t + (alpha_sh * g_mined) * z_oj_mined
+            # Boost disagreement on tricky short comments where Aux13 strongly diverges from 12T
+            pool_dis = np.where(g_pool >= 0.25, np.maximum(pool_dis_12t, 0.35 * g_pool * np.abs(ze_pool_ai_12t - z_oj_pool)), pool_dis_12t)
+            mined_dis = np.where(g_mined >= 0.25, np.maximum(mined_dis_12t, 0.35 * g_mined * np.abs(ze_mined_ai_12t - z_oj_mined)), mined_dis_12t)
+
+        cert_ai_aux_reg = _eval_split_regimes(y_cert_ai, ze_cert_ai, cert_cleans)
+        aux_info = {
+            "enabled": True,
+            "activated": bool(alpha_sh > 0.0),
+            "teacher": "ojinjin_v150_pro",
+            "max_chars": AUX_SHORT_MAX_CHARS,
+            "gate": "sigmoid((55-L)/12) for L<=115 else 0",
+            **aux_fit,
+            "cal_cert_ai_12t_plus_aux": cert_ai_aux_reg,
+        }
+        print(
+            f"[v1.8.1-Aux13 Oj15Pro] activated={aux_info['activated']} alpha_short={alpha_sh:.2f} T_oj={t_oj:.3f} | "
+            f"OOF_gain={aux_fit['oof_gain']:+.5f} | cal_cert AI(12T+Aux)={cert_ai_aux_reg}",
+            flush=True,
+        )
+
+    cert_ai_ev = _eval_vec(y_cert_ai, ze_cert_ai)
+
     # 3. Supermajority 12-Teacher Grading + Existing Pool Relabel Audit -> Unified v1.8.1 Pool!
+    #    IMPORTANT: Hard-label promotion (T0) uses STRICTLY PURE 12-Teacher votes & logits (zero external hard labels!);
+    #    soft-KD target `t_ai_ens` uses length-gated 12T + Aux13 (when OOF-activated).
     P_pool_ai = expit(np.clip(Z_pool_ai, -20.0, 20.0))
     P_mined_ai = expit(np.clip(Z_mined_ai, -20.0, 20.0))
     votes_pool_ai = (P_pool_ai >= 0.75).sum(axis=1)
@@ -323,17 +603,19 @@ def main() -> None:
             orig = str(rec.get("origin_type", "")).lower()
             tier = str(rec.get("tier", "T1"))
             v_ai = int(votes_pool_ai[i])
+            z_12 = float(ze_pool_ai_12t[i])
             z_e = float(ze_pool_ai[i])
+            dis_12 = float(pool_dis_12t[i])
             dis = float(pool_dis[i])
 
             if orig == "real_bili" and tier != "T0_DIAMOND_GOLD" and ya <= 0.10:
-                if v_ai >= min_votes and z_e >= 2.2 and dis <= 1.25:
+                if v_ai >= min_votes and z_12 >= 2.2 and dis_12 <= 1.25:
                     rec["y_ai"] = 1.0
                     rec["tier"] = "T0_DIAMOND_GOLD"
                     rec["eff_ai_source"] = "v181_relabel12_real_ai"
                     rec["trust_weight"] = 1.0
                     audit["existing_T1_promoted_to_real_ai"] += 1
-                elif v_ai >= max(4, K // 2) and z_e >= 0.5:
+                elif v_ai >= max(4, K // 2) and z_12 >= 0.5:
                     rec["y_ai"] = round(float(expit(np.clip(z_e, -12.0, 12.0))), 4)
                     rec["hard_w"] = 0.0
                     audit["existing_T1_softened_ambiguous"] += 1
@@ -347,6 +629,8 @@ def main() -> None:
                 "t_pr_9b": round(float(Z_pool_pr[i, idx_9b]), 4),
                 "t_ai_ink": round(float(Z_pool_ai[i, idx_sec]), 4),
                 "t_pr_ink": round(float(Z_pool_pr[i, idx_sec]), 4),
+                "t_ai_12t": round(z_12, 4),
+                "t_ai_oj15": round(float(z_oj_pool[i]), 4),
                 "t_ai_ens": round(z_e, 4),
                 "t_pr_ens": round(float(ze_pool_pr[i]), 4),
                 "h7_u1": round(float(h7_u1[i]), 4),
@@ -357,15 +641,17 @@ def main() -> None:
             })
             gf.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-        # B. Newly mined ~36K real Bilibili comments graded 100% by 12-Teacher Super-Committee!
+        # B. Newly mined real Bilibili comments graded 100% by 12-Teacher Super-Committee!
         for i, r in enumerate(mined_rows):
             rec = dict(r)
             v_ai = int(votes_mined_ai[i])
             v_hu = int(votes_mined_hu[i])
+            z_12 = float(ze_mined_ai_12t[i])
             z_e = float(ze_mined_ai[i])
+            dis_12 = float(mined_dis_12t[i])
             dis = float(mined_dis[i])
 
-            if v_ai >= min_votes and z_e >= 1.8 and dis <= 1.4:
+            if v_ai >= min_votes and z_12 >= 1.8 and dis_12 <= 1.4:
                 rec["y_ai"] = 1.0
                 rec["has_ai"] = 1.0
                 rec["tier"] = "T0_DIAMOND_GOLD"
@@ -373,7 +659,7 @@ def main() -> None:
                 rec["trust_weight"] = 1.0
                 rec["hard_w"] = 1.0
                 audit["mined_promoted_T0_real_ai"] += 1
-            elif v_hu >= min_votes and z_e <= -1.8 and dis <= 1.4:
+            elif v_hu >= min_votes and z_12 <= -1.8 and dis_12 <= 1.4:
                 rec["y_ai"] = 0.0
                 rec["has_ai"] = 1.0
                 rec["tier"] = "T0_DIAMOND_GOLD"
@@ -396,6 +682,8 @@ def main() -> None:
                 "t_pr_9b": round(float(Z_mined_pr[i, idx_9b]), 4),
                 "t_ai_ink": round(float(Z_mined_ai[i, idx_sec]), 4),
                 "t_pr_ink": round(float(Z_mined_pr[i, idx_sec]), 4),
+                "t_ai_12t": round(z_12, 4),
+                "t_ai_oj15": round(float(z_oj_mined[i]), 4),
                 "t_ai_ens": round(z_e, 4),
                 "t_pr_ens": round(float(ze_mined_pr[i]), 4),
                 "h7_u1": 0.0,
@@ -410,6 +698,8 @@ def main() -> None:
         "teachers": teacher_keys,
         "min_votes": min_votes,
         "cal_cert_ai": cert_ai_ev,
+        "cal_cert_ai_12t_pure": cert_ai_12t_reg,
+        "aux_short_teacher": aux_info,
         "cal_cert_pr": cert_pr_ev,
         "per_teacher_cal_cert_ai": per_teacher_cert_ai,
         "fusion_ai": {
