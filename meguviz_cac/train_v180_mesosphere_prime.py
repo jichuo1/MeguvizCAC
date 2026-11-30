@@ -765,8 +765,8 @@ def main() -> None:
                 hard_w = 1.0 if is_real_t0 else (0.35 if is_synth_ai else 0.55)
             t_conf = 1.0 if abs(dis) < 1.25 else max(0.25, math.exp(-0.35 * (abs(dis) - 1.25)))
             is_ml_banter = ("pre_llm" in src) or ("packa" in src) or ("packh" in src) or ("packj" in src) or any(0x3040 <= ord(c) <= 0x30FF for c in txt[:120])
-            # v1.8.1 Fix: NEVER upsample teacher-disagreed noisy synthetic positives into hard_frontier!
-            is_hard_neg = (has_a > 0.5 and ya <= 0.25 and t_ai_ens >= 0.5)
+            # v1.8.1 Fix: NEVER upsample teacher-disagreed noisy synthetic positives or hard_w=0 soft-KD rows into hard_frontier!
+            is_hard_neg = (has_a > 0.5 and ya <= 0.25 and t_ai_ens >= 0.5) and (explicit_hw is None or explicit_hw > 0.5)
             is_hard_fn = is_real_ai and (ya >= 0.70 and t_ai_ens <= -0.3)
             is_hard = is_hard_neg or is_hard_fn or ((not is_synth_ai) and dis >= 1.4)
             is_long = (len(txt) >= 220) or bool(r.get("is_hybrid_mixed", False))
@@ -929,7 +929,14 @@ def main() -> None:
     grp_pools = [[r for r in all_train if int(r.get("_dro_g", 0)) == g] or all_train for g in range(5)]
     dro = ExcessRiskGroupDROR5()
     d_promo = [r for r in all_train if float(r.get("y_pr", 0.0)) >= 0.5 or float(r.get("t_pr_lg", -5.0)) >= 0.5] or all_train
-    medlong_hu = [r for r in all_train if float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 1.0)) <= 0.20 and len(r["text"]) >= 45] or all_train
+    medlong_hu = [
+        r for r in all_train
+        if float(r.get("has_ai", 1.0)) > 0.5
+        and float(r.get("hard_w", 1.0)) > 0.5
+        and float(r.get("y_ai", 1.0)) <= 0.20
+        and float(r.get("t_ai_lg", -5.0)) <= -0.5
+        and len(r["text"]) >= 45
+    ] or [r for r in all_train if float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 1.0)) <= 0.20 and len(r["text"]) >= 45] or all_train
     print(
         f"[v1.8.1-Pools] grp_sizes={[len(g) for g in grp_pools]} | medlong_hu(>=45c)={len(medlong_hu):,} | promo={len(d_promo):,}",
         flush=True,
@@ -1082,10 +1089,10 @@ def main() -> None:
                 l_hub_r0 = (F.smooth_l1_loss(z_r0.clamp(-7.0, 7.0), bk["t_ai_r0"].clamp(-7.0, 7.0), reduction="none") * tc_w).sum() / tc_w.sum().clamp_min(1.0)
                 has_t_any = (bk["has_teacher"] > 0.5).float()
                 l_kd_pr_r0 = (F.binary_cross_entropy_with_logits(r0["logit_promo_r0"].float() / 1.5, torch.sigmoid(bk["t_pr_lg"] / 1.5), reduction="none") * has_t_any).sum() / has_t_any.sum().clamp_min(1.0)
-                l_inv = _compute_6stratum_m7_y0_loss(z_r0, bk["y_ai"], ai_v, bk["m7_surf"])
+                l_inv = _compute_6stratum_m7_y0_loss(z_r0, bk["y_ai"], ai_v & (bk["hard_w"] > 0.5), bk["m7_surf"])
                 l_tcbr_r0 = torch.zeros((), device=device, dtype=torch.float32)
                 if args.use_tcbr_r:
-                    hu_m = ai_v & (bk["y_ai"] <= 0.20)
+                    hu_m = ai_v & (bk["hard_w"] > 0.5) & (bk["y_ai"] <= 0.20)
                     tr_m, un_m = hu_m & (bk["trust_neg"] > 0.5), hu_m & (bk["trust_neg"] <= 0.5)
                     k_c = max(2, int(math.ceil(0.05 * len(z_r0))))
                     top_tr = torch.topk(torch.where(tr_m, z_r0, torch.full_like(z_r0, -1e9)), k=min(k_c, len(z_r0)), largest=True).values
@@ -1094,7 +1101,8 @@ def main() -> None:
                     l_tcbr_r0 = 0.04 * (0.75 * l_tr + 0.25 * l_un)
                 err_ai = ((z_r0.detach() >= 0.0).float() != (bk["y_ai"] >= 0.5).float()).float()
                 err_pr = ((r0["logit_promo_r0"].detach() >= 0.0).float() != (bk["y_pr"] >= 0.5).float()).float()
-                l_def = 0.20 * ((F.binary_cross_entropy_with_logits(r0["defer_ai_r0_logit"].float(), err_ai, reduction="none") * ai_v.float()).sum() / ai_v.float().sum().clamp_min(1.0)
+                ai_def_w = (ai_v & (bk["hard_w"] > 0.5)).float()
+                l_def = 0.20 * ((F.binary_cross_entropy_with_logits(r0["defer_ai_r0_logit"].float(), err_ai, reduction="none") * ai_def_w).sum() / ai_def_w.sum().clamp_min(1.0)
                                 + (F.binary_cross_entropy_with_logits(r0["defer_pr_r0_logit"].float(), err_pr, reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0))
                 loss = loss_ai + 0.60 * loss_pr + float(args.r0_kd_weight) * l_kd + float(args.logit_huber_weight) * l_hub_r0 + 0.30 * l_kd_pr_r0 + 0.06 * l_inv + l_tcbr_r0 + l_def
                 if has_cf and step % 4 == 0:
@@ -1144,7 +1152,7 @@ def main() -> None:
                 r0_c = model.rung0(bk["c1"], bk["c2"], bk["c3"], bk["cm"], bk["cf"], bk["m6_ph"], bk["m7_surf"], bk["m7_uisr"])
             sup_n = bk["cf"][:, R0_STRUCT_DIM_V140 - 1].to(r0_c["z_char"].dtype)
             apd_lg = model.apd_exit_head(r0_c["z_char"][:, :32], r0_c["logit_ai_r0"], sup_n, bk["m7_surf"], bk["m6_ph"])
-            ai_v = (bk["has_ai"] > 0.5).float()
+            ai_v = ((bk["has_ai"] > 0.5) & (bk["hard_w"] > 0.5)).float()
             y_safe = (bk["y_ai"] < 0.25).float()
             w_asym = torch.where(bk["y_ai"] >= 0.5, torch.full_like(y_safe, 4.0), torch.ones_like(y_safe)) * ai_v
             l_apd = (F.binary_cross_entropy_with_logits(apd_lg, y_safe, reduction="none") * w_asym).sum() / w_asym.sum().clamp_min(1.0)
@@ -1182,7 +1190,7 @@ def main() -> None:
             if "promo_sub4_logit" in od and int(sub4_m.sum().item()) >= 2:
                 loss = loss + 0.08 * F.cross_entropy(od["promo_sub4_logit"].float()[sub4_m], bk["sub4"][sub4_m])
             if (not in_qat) and ("emb_ai" in od):
-                is_clean_hu = ai_v & (y_ai <= 0.20)
+                is_clean_hu = ai_v & (bk["hard_w"] > 0.5) & (y_ai <= 0.20)
                 era_4 = torch.where(bk["era5"] >= 0, bk["era5"].clamp(max=3), bk["era5"])
                 loss = loss + 0.04 * era_grl(od["emb_ai"], era_4, is_clean_hu, lam=0.25)
 
@@ -1197,7 +1205,7 @@ def main() -> None:
 
             # 6-Stratum `M7 Y=0` Conditional Distribution Invariance (`ZH_s/m/l, JA_kana, EN_latin, Mixed`!)
             if float(args.cnma_inv_weight) > 0.0:
-                loss = loss + float(args.cnma_inv_weight) * _compute_6stratum_m7_y0_loss(z_last, y_ai, ai_v, bk["m7_surf"])
+                loss = loss + float(args.cnma_inv_weight) * _compute_6stratum_m7_y0_loss(z_last, y_ai, ai_v & (bk["hard_w"] > 0.5), bk["m7_surf"])
         else:
             # Phase 2b: Exact 0-ULP Prefix-Frozen Protected `PNBR-R` + `H7` Layer-27 Process-Delta Supervision!
             per_ai = F.binary_cross_entropy_with_logits(z_last, y_ai, reduction="none")
@@ -1233,7 +1241,7 @@ def main() -> None:
                 loss = loss + 0.30 * l_u_tot / max(1, len(u_steps) - 1 if len(u_steps) > 1 else 1)
 
         if args.use_tcbr_r and (not in_qat) and float(args.cvar_weight) > 0.0:
-            hu_m = ai_v & (y_ai <= 0.20)
+            hu_m = ai_v & (bk["hard_w"] > 0.5) & (y_ai <= 0.20)
             tr_m, un_m = hu_m & (bk["trust_neg"] > 0.5), hu_m & (bk["trust_neg"] <= 0.5)
             k_c = max(2, int(math.ceil(float(args.cvar_alpha) * len(z_last))))
             top_tr = torch.topk(torch.where(tr_m, z_last, torch.full_like(z_last, -1e9)), k=min(k_c, len(z_last)), largest=True).values
@@ -1242,7 +1250,7 @@ def main() -> None:
             loss = loss + float(args.cvar_weight) * (0.75 * l_tr + 0.25 * l_un)
 
         if float(args.recall_floor_weight) > 0.0 and (not in_qat):
-            pos_m, hu_m = ai_v & (y_ai >= 0.70), ai_v & (y_ai <= 0.20)
+            pos_m, hu_m = ai_v & (bk["hard_w"] > 0.5) & (y_ai >= 0.70), ai_v & (bk["hard_w"] > 0.5) & (y_ai <= 0.20)
             rf_ok = (pos_m.sum() >= 4) & (hu_m.sum() >= 8)
             kp = max(2, min(len(z_last), int(math.ceil(0.35 * len(z_last)))))
             kn = max(2, min(len(z_last), int(math.ceil(0.20 * len(z_last)))))
@@ -1251,7 +1259,7 @@ def main() -> None:
             loss = loss + float(args.recall_floor_weight) * F.softplus(1.6 + zn.unsqueeze(1) - zp.unsqueeze(0)).mean() * rf_ok.float()
 
         if args.use_cc_vrex and float(args.cc_vrex_weight) > 0.0 and (not is_stage2):
-            era_ok = ai_v & (bk["era5"] >= 0) & (bk["era5"] < NUM_ERAS_V122)
+            era_ok = ai_v & (bk["hard_w"] > 0.5) & (bk["era5"] >= 0) & (bk["era5"] < NUM_ERAS_V122)
             env_eff = torch.where(era_ok, bk["era5"], torch.full_like(bk["era5"], -1))
             vx = class_conditional_vrex_unbiased(per_ai, y_bin.long(), env_eff, n_envs=NUM_ERAS_V122, beta_0=1.0, beta_1=0.5)
             loss = loss + float(args.cc_vrex_weight) * vx["vrex_penalty"].clamp(-0.15, 2.0) * (era_ok.sum() >= 16).float()

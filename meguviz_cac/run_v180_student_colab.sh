@@ -106,7 +106,13 @@ done
 
 LOCAL_ST_POOL="/content/v180_superteacher_distill_pool.jsonl.gz"
 LOCAL_CAL_40K="/content/v180_cal_vidguard_40k.jsonl.gz"
-if [ -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" ]; then cp -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" "$LOCAL_ST_POOL"; fi
+if [ -f "$V180_ST_DIR/v181_superteacher_12t_mined_pool.jsonl.gz" ]; then
+  echo "[$(date +%H:%M:%S)] Staging v1.8.1 12T+Aux13 mined pool -> $LOCAL_ST_POOL" | tee -a "$LOG_DRIVER"
+  ls -lh "$V180_ST_DIR/v181_superteacher_12t_mined_pool.jsonl.gz" | tee -a "$LOG_DRIVER"
+  cp -f "$V180_ST_DIR/v181_superteacher_12t_mined_pool.jsonl.gz" "$LOCAL_ST_POOL"
+elif [ -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" ]; then
+  cp -f "$V180_ST_DIR/v180_superteacher_distill_pool.jsonl.gz" "$LOCAL_ST_POOL"
+fi
 if [ -f "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" ]; then cp -u "$V180_DATA_DIR/v180_cal_vidguard_40k.jsonl.gz" "$LOCAL_CAL_40K"; fi
 
 TOK_PATH="$V07_DRIVE_DIR/v0.7.0-r2-omniveritas-b4_bili_picky_bpe_12k.json"
