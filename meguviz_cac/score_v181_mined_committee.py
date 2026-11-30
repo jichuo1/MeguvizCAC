@@ -30,6 +30,8 @@ import argparse
 import gc
 import gzip
 import json
+import os
+import shutil
 import time
 from collections import Counter
 from pathlib import Path
@@ -46,7 +48,6 @@ from .train_v180_superteacher import (
     _eval_vec,
     _fast_predict_dual_async,
     _fit_multiteacher_fusion,
-    _stage_infer_budget,
 )
 from .v140_superteacher import (
     SUPERTEACHER_BACKBONES_V140,
@@ -70,6 +71,36 @@ ALL_12_TEACHERS = (
 )
 
 
+def _infer_budget(key: str, device: torch.device) -> tuple[int, int]:
+    """Exact A100 80GB / Blackwell 96GB inference token budget matching train_v180_superteacher.py."""
+    total_vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
+    is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
+    if device.type != "cuda":
+        return 2048, 32
+    if key == "sensenova_loop_9b":
+        return (32768, 256) if is_80g_tier else (40960, 320)
+    if key == "inkling2_mini":
+        return (16384, 160) if is_80g_tier else (32768, 256)
+    if key == "gemma4_31b":
+        return (16384, 128) if is_80g_tier else (24576, 192)
+    if key in ("mistral_small_24b", "ernie45_21b_moe"):
+        return (20480, 160) if is_80g_tier else (32768, 256)
+    if key in ("gemma4_12b", "nemotron_nano_12b", "phi4_14b"):
+        return (24576, 192) if is_80g_tier else (32768, 256)
+    if key in ("embeddinggemma_2", "mmbert_base", "bge_m3"):
+        return (49152, 384) if is_80g_tier else (65536, 512)
+    return (32768, 256) if is_80g_tier else (49152, 384)
+
+
+def _hf_cache_dir_for(hf_name: str) -> Path:
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+        base = Path(HF_HUB_CACHE)
+    except Exception:
+        base = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache" / "huggingface" / "hub"))
+    return base / f"models--{hf_name.replace('/', '--')}"
+
+
 def _score_mined_with_teacher(
     key: str,
     spec: dict[str, Any],
@@ -81,38 +112,41 @@ def _score_mined_with_teacher(
     max_len: int = 384,
     head_len: int = 256,
     resume: bool = True,
+    evict_hf_cache: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     npz_p = mined_cache_dir / f"v181_mined_scores_{key}.npz"
     if resume and npz_p.is_file():
-        z = np.load(npz_p)
-        if len(z["mined_ai"]) == len(mined_texts):
-            print(f"[v1.8.1-Committee RESUME HIT] {key}: {len(mined_texts):,} rows loaded from {npz_p.name}", flush=True)
-            return z["mined_ai"].astype(np.float32), z["mined_pr"].astype(np.float32)
+        with np.load(npz_p) as z:
+            if len(z["mined_ai"]) == len(mined_texts):
+                print(f"[v1.8.1-Committee RESUME HIT] {key}: {len(mined_texts):,} rows loaded from {npz_p.name}", flush=True)
+                return z["mined_ai"].astype(np.float32), z["mined_pr"].astype(np.float32)
 
     ckpt_p = ckpt_dir / f"v180_st_{key}_best.pt"
     assert ckpt_p.is_file(), f"Missing trained teacher checkpoint: {ckpt_p}"
     t0 = time.time()
-    ft_mode = str(spec.get("ft_mode", "lora"))
-    hf_id = str(spec["hf_id"])
-    arch_type = str(spec.get("arch_type", "causal_lm"))
+    ft_mode = str(spec["ft_mode"])
+    hf_name = str(spec["hf_name"])
+    arch_type = str(spec["arch_type"])
     use_tc = bool(spec.get("trust_remote_code", False))
+    lora_r = 48 if key == "sensenova_loop_9b" else int(spec.get("lora_r", 32))
+    lora_alpha = 96 if key == "sensenova_loop_9b" else int(spec.get("lora_alpha", 64))
+    eff_dtype = "auto" if spec.get("preserve_auto_dtype") else (amp_dtype if device.type == "cuda" else None)
 
-    tokenizer = AutoTokenizer.from_pretrained(hf_id, trust_remote_code=use_tc)
-    if getattr(tokenizer, "pad_token_id", None) is None:
-        tokenizer.pad_token = tokenizer.eos_token or tokenizer.unk_token
+    tokenizer = AutoTokenizer.from_pretrained(hf_name, trust_remote_code=use_tc)
+    if arch_type == "causal_lm" and getattr(tokenizer, "pad_token_id", None) is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else tokenizer.unk_token_id
     prefix_ids = _get_cached_prefix_ids(tokenizer, arch_type)
 
     model = UniversalDualAxisSuperTeacherV140(
-        hf_id,
+        hf_name,
         arch_type=arch_type,
         ft_mode=ft_mode,
-        lora_r=int(spec.get("lora_r", 32)),
-        lora_alpha=int(spec.get("lora_alpha", 64)),
-        lora_dropout=0.0,
-        lora_layer_stride=int(spec.get("lora_layer_stride", 1)),
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+        dropout=0.05,
+        load_dtype=eff_dtype,
         trust_remote_code=use_tc,
-        torch_dtype=amp_dtype,
-        gradient_checkpointing=False,
+        smoke_tiny=False,
     ).to(device)
     ck = torch.load(ckpt_p, map_location="cpu", weights_only=True)
     model.load_trainable_state_dict(ck["trainable_state_dict"])
@@ -120,7 +154,7 @@ def _score_mined_with_teacher(
         model.merge_lora_inplace()
     model.eval()
 
-    inf_tok, inf_bs = _stage_infer_budget(spec)
+    inf_tok, inf_bs = _infer_budget(key, device)
     m_ai, m_pr = _fast_predict_dual_async(
         model, tokenizer, mined_texts, device, max_len, head_len, amp_dtype, prefix_ids,
         max_tokens=inf_tok, max_bs=inf_bs, log_tag=f"Mined-{key}",
@@ -132,6 +166,11 @@ def _score_mined_with_teacher(
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
+    if evict_hf_cache:
+        cdir = _hf_cache_dir_for(hf_name)
+        if cdir.is_dir():
+            shutil.rmtree(cdir, ignore_errors=True)
+            print(f"[v1.8.1-Committee] Evicted HF cache {cdir.name} to keep Colab disk headroom", flush=True)
     return m_ai, m_pr
 
 
@@ -147,6 +186,7 @@ def main() -> None:
     ap.add_argument("--max-len", type=int, default=384)
     ap.add_argument("--head-len", type=int, default=256)
     ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--evict-hf-cache", action=argparse.BooleanOptionalAction, default=True)
     args = ap.parse_args()
 
     t0 = time.time()
@@ -180,7 +220,20 @@ def main() -> None:
         flush=True,
     )
 
-    # 1. Load existing 12-teacher .npz scores for cal_fit, cal_cert, pool_rows + score 36K mined candidates!
+    # 1a. Pre-score mined candidates: prioritize already-warm HF caches (e.g. gemma4_31b) first to save disk & time!
+    score_order = sorted(
+        teacher_keys,
+        key=lambda tk: (0 if _hf_cache_dir_for(str(SUPERTEACHER_BACKBONES_V140[tk]["hf_name"])).is_dir() else 1, teacher_keys.index(tk)),
+    )
+    mined_raw_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for tk in score_order:
+        mined_raw_map[tk] = _score_mined_with_teacher(
+            tk, SUPERTEACHER_BACKBONES_V140[tk], mined_texts, args.ckpt_dir, mined_cache_dir,
+            device, amp_dtype, max_len=args.max_len, head_len=args.head_len,
+            resume=args.resume, evict_hf_cache=args.evict_hf_cache,
+        )
+
+    # 1b. Load existing 12-teacher .npz scores for cal_fit, cal_cert, pool_rows in canonical teacher_keys order
     fit_ai_l, cert_ai_l, pool_ai_l, mined_ai_l = [], [], [], []
     fit_pr_l, cert_pr_l, pool_pr_l, mined_pr_l = [], [], [], []
     temps_ai, temps_pr = {}, {}
@@ -192,30 +245,29 @@ def main() -> None:
     y_cert_ai = np.array([int(r["y_ai"] >= 0.5) for r in cal_cert], dtype=np.int32)
     pr_fit_m = np.array([float(r.get("has_pr", 0.0)) > 0.5 for r in cal_fit], dtype=bool)
     y_fit_pr = np.array([int(r.get("y_pr", 0.0) >= 0.5) for r in cal_fit], dtype=np.int32)
+    pr_cert_m = np.array([float(r.get("has_pr", 0.0)) > 0.5 for r in cal_cert], dtype=bool)
+    y_cert_pr = np.array([int(r.get("y_pr", 0.0) >= 0.5) for r in cal_cert], dtype=np.int32)
 
     for tk in teacher_keys:
         npz_p = args.ckpt_dir / f"v180_scores_{tk}.npz"
         meta_p = args.ckpt_dir / f"v180_meta_{tk}.json"
         assert npz_p.is_file(), f"Missing teacher npz: {npz_p}"
-        z = np.load(npz_p)
-        meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
-        ta = max(0.35, float(meta.get("temp_ai", fit_scalar_temperature_v140(z["fit_ai"], y_fit_ai))))
-        tp = max(0.35, float(meta.get("temp_pr", 1.5)))
-        temps_ai[tk], temps_pr[tk] = ta, tp
+        with np.load(npz_p) as z:
+            meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+            ta = max(0.35, float(meta.get("temp_ai", fit_scalar_temperature_v140(z["fit_ai"], y_fit_ai))))
+            tp = max(0.35, float(meta.get("temp_pr", 1.5)))
+            temps_ai[tk], temps_pr[tk] = ta, tp
 
-        fit_ai_l.append(z["fit_ai"].astype(np.float64) / ta)
-        cert_ai_l.append(z["cert_ai"].astype(np.float64) / ta)
-        pool_ai_l.append(z["pool_ai"].astype(np.float64) / ta)
-        fit_pr_l.append(z["fit_pr"].astype(np.float64) / tp)
-        cert_pr_l.append(z["cert_pr"].astype(np.float64) / tp)
-        pool_pr_l.append(z["pool_pr"].astype(np.float64) / tp)
-        if tk == "sensenova_loop_9b" and "h7_delta_t" in z:
-            h7_u1, h7_u2, h7_dt = z["h7_u1"], z["h7_u2"], z["h7_delta_t"]
+            fit_ai_l.append(z["fit_ai"].astype(np.float64) / ta)
+            cert_ai_l.append(z["cert_ai"].astype(np.float64) / ta)
+            pool_ai_l.append(z["pool_ai"].astype(np.float64) / ta)
+            fit_pr_l.append(z["fit_pr"].astype(np.float64) / tp)
+            cert_pr_l.append(z["cert_pr"].astype(np.float64) / tp)
+            pool_pr_l.append(z["pool_pr"].astype(np.float64) / tp)
+            if tk == "sensenova_loop_9b" and "h7_delta_t" in z:
+                h7_u1, h7_u2, h7_dt = z["h7_u1"].copy(), z["h7_u2"].copy(), z["h7_delta_t"].copy()
 
-        m_ai_raw, m_pr_raw = _score_mined_with_teacher(
-            tk, SUPERTEACHER_BACKBONES_V140[tk], mined_texts, args.ckpt_dir, mined_cache_dir,
-            device, amp_dtype, max_len=args.max_len, head_len=args.head_len, resume=args.resume,
-        )
+        m_ai_raw, m_pr_raw = mined_raw_map[tk]
         mined_ai_l.append(m_ai_raw.astype(np.float64) / ta)
         mined_pr_l.append(m_pr_raw.astype(np.float64) / tp)
 
@@ -234,6 +286,7 @@ def main() -> None:
     fus_pr = _fit_multiteacher_fusion(teacher_keys, Z_fit_pr, y_fit_pr, cal_fit, axis="promo", valid_mask=pr_fit_m)
 
     ze_cert_ai = _apply_fusion(Z_cert_ai, cal_cert, fus_ai)
+    ze_cert_pr = _apply_fusion(Z_cert_pr, cal_cert, fus_pr)
     ze_pool_ai = _apply_fusion(Z_pool_ai, pool_rows, fus_ai)
     ze_pool_pr = _apply_fusion(Z_pool_pr, pool_rows, fus_pr)
     ze_mined_ai = _apply_fusion(Z_mined_ai, mined_rows, fus_ai)
@@ -242,8 +295,10 @@ def main() -> None:
     pool_dis = np.std(Z_pool_ai, axis=1)
     mined_dis = np.std(Z_mined_ai, axis=1)
     cert_ai_ev = _eval_vec(y_cert_ai, ze_cert_ai)
+    cert_pr_ev = _eval_vec(y_cert_pr[pr_cert_m], ze_cert_pr[pr_cert_m]) if (pr_cert_m.any() and y_cert_pr[pr_cert_m].sum() >= 2) else {}
+    per_teacher_cert_ai = {tk: _eval_vec(y_cert_ai, Z_cert_ai[:, i]) for i, tk in enumerate(teacher_keys)}
     print(
-        f"[v1.8.1-12T Fusion] mode={fus_ai['mode']} | cal_cert AI={cert_ai_ev} | "
+        f"[v1.8.1-12T Fusion] mode={fus_ai['mode']} | cal_cert AI={cert_ai_ev} | Promo={cert_pr_ev} | "
         f"weights={ {tk: round(float(w), 4) for tk, w in zip(teacher_keys, fus_ai['weights'])} }",
         flush=True,
     )
@@ -355,6 +410,8 @@ def main() -> None:
         "teachers": teacher_keys,
         "min_votes": min_votes,
         "cal_cert_ai": cert_ai_ev,
+        "cal_cert_pr": cert_pr_ev,
+        "per_teacher_cal_cert_ai": per_teacher_cert_ai,
         "fusion_ai": {
             "mode": fus_ai["mode"],
             "oof_score": fus_ai["oof_score"],
