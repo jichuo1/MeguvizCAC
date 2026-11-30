@@ -183,10 +183,15 @@ def _score_mined_with_teacher(
         if cdir.is_dir():
             shutil.rmtree(cdir, ignore_errors=True)
             print(f"[v1.8.1-Committee] Evicted HF cache {cdir.name} to keep Colab disk headroom", flush=True)
+        # Newer huggingface_hub stores shared blobs/xet outside models--*; evict to prevent 230GB Colab disk full!
+        for extra_d in (cdir.parent / "blobs", cdir.parent.parent / "xet"):
+            if extra_d.is_dir():
+                shutil.rmtree(extra_d, ignore_errors=True)
     return m_ai, m_pr
 
 
 OJINJIN_V15_REPO_URL = "https://github.com/LiJiaHua1024/OjinjinNet.git"
+OJINJIN_V15_PRO_ZIP_URL = "https://github.com/LiJiaHua1024/OjinjinNet/releases/download/v1.5.0/ojinjinnet-pro-int8-v1.5.0.zip"
 AUX_SHORT_MAX_CHARS = 115
 
 
@@ -223,18 +228,35 @@ def _eval_split_regimes(y: np.ndarray, s: np.ndarray, cleans: list[str]) -> dict
 
 
 def _ensure_ojinjin_v15_pro(oj_dir: Path) -> Path:
-    """Ensure Apache-2.0 OjinjinNet v1.5.0 Pro ONNX + pure-numpy inference code is present locally."""
-    model_onnx = oj_dir / "models" / "pro" / "model_int8.onnx"
+    """Ensure Apache-2.0 OjinjinNet v1.5.0 Pro ONNX (GitHub Release ZIP) + pure-numpy inference code is present."""
+    import urllib.request
+    import zipfile
+
+    pro_dir = oj_dir / "models" / "pro"
+    model_onnx = pro_dir / "model_int8.onnx"
     src_dir = oj_dir / "src" / "ojinjinnet"
-    if not (model_onnx.is_file() and src_dir.is_dir()):
+    if not src_dir.is_dir():
         oj_dir.parent.mkdir(parents=True, exist_ok=True)
         if oj_dir.exists():
             shutil.rmtree(oj_dir, ignore_errors=True)
-        print(f"[v1.8.1-Aux13] Shallow-cloning Apache-2.0 OjinjinNet v1.5.0 -> {oj_dir}", flush=True)
+        print(f"[v1.8.1-Aux13] Shallow-cloning Apache-2.0 OjinjinNet v1.5.0 code -> {oj_dir}", flush=True)
         subprocess.run(
             ["git", "clone", "--depth", "1", OJINJIN_V15_REPO_URL, str(oj_dir)],
             check=True,
         )
+    if not model_onnx.is_file():
+        pro_dir.mkdir(parents=True, exist_ok=True)
+        zip_p = oj_dir / "ojinjinnet-pro-int8-v1.5.0.zip"
+        print(f"[v1.8.1-Aux13] Downloading OjinjinNet-Pro v1.5.0 ONNX Release ZIP -> {zip_p}", flush=True)
+        urllib.request.urlretrieve(OJINJIN_V15_PRO_ZIP_URL, str(zip_p))
+        with zipfile.ZipFile(zip_p, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                fname = Path(member.filename).name
+                if fname:
+                    (pro_dir / fname).write_bytes(zf.read(member))
+        zip_p.unlink(missing_ok=True)
     assert model_onnx.is_file(), f"Missing OjinjinNet v1.5.0 Pro ONNX: {model_onnx}"
     try:
         import onnxruntime  # noqa: F401
