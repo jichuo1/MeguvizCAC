@@ -752,13 +752,17 @@ def main() -> None:
             src = str(r.get("eff_ai_source", "") or "").lower()
             is_v04 = "v04_confirmed_ai_plugin" in src
             is_v08_s = "v08_pack1_a_committee_synth" in src
+            explicit_hw = float(r["hard_w"]) if ("hard_w" in r and r["hard_w"] is not None) else None
             is_synth_ai = (has_a > 0.5 and ya >= 0.5) and (is_v04 or is_v08_s or ("synth" in orig))
-            is_real_ai = (has_a > 0.5 and ya >= 0.5) and (not is_synth_ai)
+            is_real_ai = (has_a > 0.5 and ya >= 0.70) and (not is_synth_ai) and (explicit_hw is None or explicit_hw > 0.5)
             is_real_t0 = (tier == "T0_DIAMOND_GOLD") and (not is_synth_ai) and ("v04" not in src)
 
             kd_w = tw * math.exp(-0.12 * abs(dis)) if not is_real_t0 else tw
-            # Trust 12-teacher soft labels strongly on T1/synthetic; keep full hard supervision on real Bili Diamond Gold!
-            hard_w = 1.0 if is_real_t0 else (0.35 if is_synth_ai else 0.55)
+            # Trust 12-teacher soft labels strongly on T1/synthetic; respect explicit `hard_w=0.0` on soft-KD-only rows!
+            if explicit_hw is not None:
+                hard_w = explicit_hw
+            else:
+                hard_w = 1.0 if is_real_t0 else (0.35 if is_synth_ai else 0.55)
             t_conf = 1.0 if abs(dis) < 1.25 else max(0.25, math.exp(-0.35 * (abs(dis) - 1.25)))
             is_ml_banter = ("pre_llm" in src) or ("packa" in src) or ("packh" in src) or ("packj" in src) or any(0x3040 <= ord(c) <= 0x30FF for c in txt[:120])
             # v1.8.1 Fix: NEVER upsample teacher-disagreed noisy synthetic positives into hard_frontier!
