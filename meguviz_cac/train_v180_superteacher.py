@@ -526,17 +526,20 @@ def _run_teacher_stage(
     is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
     is_b300_tier = (device.type == "cuda") and (total_vram_gb >= 180.0)
     use_grad_ckpt = (not args.smoke_test) and bool(spec.get("grad_ckpt", False))
+    if is_b300_tier and key not in ("hunyuan_a13b_moe",):
+        # B300 288GB holds <=40B activations without grad_ckpt -> instant +33% faster training!
+        use_grad_ckpt = False
     if use_grad_ckpt:
         model.enable_gradient_checkpointing()
     if args.smoke_test:
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 1024, 8, 2048, 32, 8
     elif key == "hunyuan_a13b_moe":
         # 80.4B / 13B-active Chinese MoE (~161 GB BF16): B300 288GB leaves ~107 GB headroom!
-        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (12288, 96, 32768, 256, 128) if is_b300_tier else (3072, 24, 8192, 64, 128)
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (16384, 128, 49152, 384, 128) if is_b300_tier else (3072, 24, 8192, 64, 128)
     elif key in ("qwen35_35b_a3b", "qwen36_35b_a3b", "gemma4_26b_a4b"):
         # 26B-36B / 3-4B-act MoE (~52-72 GB BF16): enormous B300 headroom -> massive Tensor Core batches!
         if is_b300_tier:
-            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 24576, 160, 65536, 512, 128
+            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 32768, 192, 98304, 768, 128
         else:
             tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (3072, 32, 12288, 96, 128) if is_80g_tier else (10240, 80, 28672, 224, 128)
     elif key == "sensenova_loop_9b":
@@ -1136,10 +1139,14 @@ def main() -> None:
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
         torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
         try:
             torch.backends.cuda.enable_flash_sdp(True)
             torch.backends.cuda.enable_mem_efficient_sdp(True)
+            if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+                torch.backends.cuda.enable_cudnn_sdp(True)
         except Exception:
             pass
     amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16

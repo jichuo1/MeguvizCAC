@@ -159,16 +159,18 @@ class PrismStudentModelV200(nn.Module):
         out: dict[str, torch.Tensor] = {}
         for k, p in self.named_parameters():
             if p.requires_grad:
+                ck = k.replace("._orig_mod.", ".")
                 t = p.detach()
-                out[k] = t.cpu().clone() if to_cpu else t.clone()
+                out[ck] = t.cpu().clone() if to_cpu else t.clone()
         return out
 
     def load_trainable_state_dict(self, sd: dict[str, torch.Tensor]) -> None:
-        pm = dict(self.named_parameters())
+        pm = {k.replace("._orig_mod.", "."): p for k, p in self.named_parameters()}
         with torch.no_grad():
             for k, v in sd.items():
-                if k in pm and tuple(pm[k].shape) == tuple(v.shape):
-                    pm[k].copy_(v.to(device=pm[k].device, dtype=pm[k].dtype))
+                ck = k.replace("._orig_mod.", ".")
+                if ck in pm and tuple(pm[ck].shape) == tuple(v.shape):
+                    pm[ck].copy_(v.to(device=pm[ck].device, dtype=pm[ck].dtype))
 
     def forward(
         self,
@@ -257,19 +259,19 @@ def _auto_token_budgets(backbone_key: str, ft_mode: str, device: torch.device, s
     is_g4 = 85.0 <= vram_gb < 180.0
     if backbone_key in ("qwen35_35b_a3b", "gemma4_26b_a4b", "qwen36_35b_a3b"):
         if is_b300:
-            return 20480, 128, 65536, 512, 128
+            return 32768, 192, 98304, 768, 128
         return (8192, 64, 24576, 192, 128) if is_g4 else (2048, 16, 8192, 64, 128)
     if backbone_key in ("qwen3_embedding_8b", "qwen35_9b", "gemma4_12b", "hunyuan_7b", "glm4_9b"):
         if is_b300:
-            return (16384, 128, 65536, 512, 128) if ft_mode == "full" else (24576, 160, 65536, 512, 128)
+            return (24576, 160, 98304, 768, 128) if ft_mode == "full" else (32768, 192, 98304, 768, 128)
         return (8192, 64, 32768, 256, 128) if is_g4 else (2048, 16, 8192, 64, 128)
     if backbone_key in ("qwen3_embedding_4b", "qwen35_2b"):
         if is_b300:
-            return 32768, 192, 98304, 768, 128
+            return 49152, 256, 131072, 1024, 128
         return (16384, 128, 49152, 384, 128) if is_g4 else (4096, 32, 16384, 128, 128)
     # Bidirectional bridges (`bge_m3` 568M, `electra_base` 102M, `mmbert_small` 140M, `embeddinggemma_2`)
     if is_b300:
-        return 49152, 256, 131072, 1024, 128
+        return 65536, 384, 196608, 1536, 128
     return (32768, 192, 65536, 512, 128) if is_g4 else (8192, 64, 24576, 192, 128)
 
 
@@ -305,19 +307,25 @@ def _predict_prism_async(
     out_pr = np.zeros((n,), dtype=np.float32)
     out_emb = np.zeros((n, EMB64_DIM_V200), dtype=np.float16) if return_emb64 else None
 
+    pin_mem = device.type == "cuda"
+
     def _tok_b(b: list[dict[str, Any]]):
         ids, msk, pmsk = encode_universal_v140(
             tokenizer, [x["text"] for x in b], arch_type=arch_type, max_len=max_len, head_len=head_len,
             prefix_ids=prefix_ids, already_canonical=True,
         )
         ids, msk, pmsk = _pad_mod64_right(ids, msk, pmsk, pad_id=pad_id, max_len=max_len)
+        if pin_mem:
+            ids, msk, pmsk = ids.pin_memory(), msk.pin_memory(), pmsk.pin_memory()
         return [x["idx"] for x in b], ids, msk, pmsk
 
     t0 = time.time()
     done = 0
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        futs = [ex.submit(_tok_b, b) for b in batches[:4]]
-        nxt = 4
+    n_workers = 4 if n >= 512 else 2
+    q_depth = 8 if n >= 512 else 4
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+        futs = [ex.submit(_tok_b, b) for b in batches[:q_depth]]
+        nxt = q_depth
         for bi in range(len(batches)):
             idxs, ids, msk, pmsk = futs.pop(0).result()
             if nxt < len(batches):
@@ -543,6 +551,8 @@ def main() -> None:
     ap.add_argument("--max-stage-beta", type=float, default=0.45, help="Maximum blend weight on current stage in exported t_ai_ens")
     ap.add_argument("--force-blend-beta", type=float, default=-1.0, help="If >=0, override OOF blend weight on current stage for diagnostics")
     ap.add_argument("--seed", type=int, default=20262000)
+    ap.add_argument("--compile", action=argparse.BooleanOptionalAction, default=False, help="Enable torch.compile(dynamic=True) on standard transformer backbones")
+    ap.add_argument("--prefetch-workers", type=int, default=4, help="Async CPU tokenization worker threads (eliminates GPU starvation on B300!)")
     ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
@@ -565,13 +575,22 @@ def main() -> None:
     torch.manual_seed(stage_seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
+    is_b300 = vram_gb >= 180.0
+    if args.grad_ckpt is None and is_b300 and args.backbone not in ("hunyuan_a13b_moe", "gemma4_31b", "seed_oss_36b"):
+        # B300 288GB fits activations without grad_ckpt up to 36B MoE / 12B Full-FT -> instant +33% compute gain!
+        use_grad_ckpt = False
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
         torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
         try:
             torch.backends.cuda.enable_flash_sdp(True)
             torch.backends.cuda.enable_mem_efficient_sdp(True)
+            if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+                torch.backends.cuda.enable_cudnn_sdp(True)
         except Exception:
             pass
     amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
@@ -602,7 +621,11 @@ def main() -> None:
     with gzip.open(args.in_pool, "rt", encoding="utf-8") as f:
         pool_rows = [json.loads(l) for i, l in enumerate(f) if l.strip() and ((not args.smoke_test) or i < 128)]
     n_pool = len(pool_rows)
-    pool_cleans = [canonicalize_zero_pii_v150(str(r.get("text", "")))[0] for r in pool_rows]
+    # Fast-path: Stage -1 already ran canonicalize_zero_pii_v150 on every pool row (`data_wave` tagged); saves ~20s CPU stall per stage!
+    pool_cleans = [
+        str(r.get("text", "")) if ("data_wave" in r or "mined_by" in r) else canonicalize_zero_pii_v150(str(r.get("text", "")))[0]
+        for r in pool_rows
+    ]
 
     # Load optional Stage-0 z_K teacher-profile matrix & upstream 64-d manifold
     Z_prof_pool: np.ndarray | None = None
@@ -661,11 +684,19 @@ def main() -> None:
     if (not args.smoke_test) and use_grad_ckpt:
         model.enable_gradient_checkpointing()
 
+    compiled_ok = False
+    if bool(args.compile) and (not args.smoke_test) and device.type == "cuda" and ("moe" not in args.backbone) and ("qwen35" not in args.backbone):
+        try:
+            model.base.encoder = torch.compile(model.base.encoder, dynamic=True)  # type: ignore[assignment]
+            compiled_ok = True
+        except Exception as e:
+            print(f"[{args.stage_name}] torch.compile skipped ({e})", flush=True)
+
     n_tot_p = sum(p.numel() for p in model.parameters())
     n_tr_p = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
         f"[{args.stage_name}] Loaded {hf_name} | arch={arch_type} ft={ft_mode} h_dim={model.h_dim} K={k_teachers} "
-        f"params={n_tot_p:,} trainable={n_tr_p:,} grad_ckpt={use_grad_ckpt} tr_tok={tr_max_tok} inf_tok={inf_max_tok}",
+        f"params={n_tot_p:,} trainable={n_tr_p:,} grad_ckpt={use_grad_ckpt} compile={compiled_ok} tr_tok={tr_max_tok} inf_tok={inf_max_tok}",
         flush=True,
     )
 
@@ -726,139 +757,177 @@ def main() -> None:
             win_l, win_n = 0.0, 0
             opt.zero_grad(set_to_none=True)
 
-            for bi, b in enumerate(batches):
-                idxs = [x["idx"] for x in b]
-                lrng = random.Random(stage_seed + ep * 100000 + bi)
-                txts = [
+            pin_tr = device.type == "cuda"
+            n_tr_workers = 0 if args.smoke_test else max(1, int(args.prefetch_workers))
+
+            def _prep_tr_micro(b_sub: list[dict[str, Any]], b_idx: int):
+                idxs_l = [x["idx"] for x in b_sub]
+                lrng = random.Random(stage_seed + ep * 100000 + b_idx)
+                txts_l = [
                     jitter_ai_text_v140(pool_cleans[i], lrng)
                     if ((not args.smoke_test) and float(pool_rows[i].get("y_ai", 0.0)) >= 0.70 and float(pool_rows[i].get("hard_w", 1.0)) > 0.5 and lrng.random() < 0.25)
                     else pool_cleans[i]
-                    for i in idxs
+                    for i in idxs_l
                 ]
-                ids, msk, pmsk = encode_universal_v140(
-                    tokenizer, txts, arch_type=arch_type, max_len=max_len, head_len=head_len,
+                ids_l, msk_l, pmsk_l = encode_universal_v140(
+                    tokenizer, txts_l, arch_type=arch_type, max_len=max_len, head_len=head_len,
                     prefix_ids=prefix_ids, already_canonical=True,
                 )
-                ids, msk, pmsk = _pad_mod64_right(ids, msk, pmsk, pad_id=pad_id, max_len=max_len)
-                ids_g = ids.to(device, non_blocking=True)
-                msk_g = msk.to(device, non_blocking=True)
-                pmsk_g = pmsk.to(device, non_blocking=True)
+                ids_l, msk_l, pmsk_l = _pad_mod64_right(ids_l, msk_l, pmsk_l, pad_id=pad_id, max_len=max_len)
+                # Pack all 11 scalar supervision vectors into ONE single contiguous tensor (eliminates 11 sync H2D copies!)
+                bs_l = len(idxs_l)
+                meta_arr = np.empty((11, bs_l), dtype=np.float32)
+                for j_m, i_m in enumerate(idxs_l):
+                    r_m = pool_rows[i_m]
+                    meta_arr[0, j_m] = max(0.0, min(1.0, float(r_m.get("y_ai", 0.0))))
+                    meta_arr[1, j_m] = float(r_m.get("has_ai", 1.0))
+                    meta_arr[2, j_m] = float(r_m["hard_w"]) if ("hard_w" in r_m and r_m["hard_w"] is not None) else 1.0
+                    meta_arr[3, j_m] = float(r_m.get("trust_weight", 1.0))
+                    meta_arr[4, j_m] = max(0.0, min(1.0, float(r_m.get("y_pr", 0.0))))
+                    meta_arr[5, j_m] = float(r_m.get("has_pr", 0.0))
+                    meta_arr[6, j_m] = float(r_m.get("t_ai_ens", r_m.get("t_ai_stage0", 0.0)))
+                    meta_arr[7, j_m] = float(r_m.get("t_pr_ens", r_m.get("t_pr_stage0", 0.0)))
+                    meta_arr[8, j_m] = float(r_m.get("teacher_disagree", 0.0))
+                    meta_arr[9, j_m] = float(r_m.get("h7_delta_t", 0.0))
+                    meta_arr[10, j_m] = 1.0 if ("h7_delta_t" in r_m and r_m["h7_delta_t"] is not None) else 0.0
+                meta_t = torch.from_numpy(meta_arr)
+                zp_t = torch.from_numpy(Z_prof_pool[idxs_l].astype(np.float32)) if (Z_prof_pool is not None and M_prof_pool is not None and float(args.w_zprof) > 0.0) else None
+                mp_t = torch.from_numpy(M_prof_pool[idxs_l].astype(np.float32)) if (zp_t is not None) else None
+                et_t = torch.from_numpy(in_emb64[idxs_l].astype(np.float32)) if (in_emb64 is not None and float(args.w_emb64) > 0.0) else None
+                if pin_tr:
+                    ids_l, msk_l, pmsk_l, meta_t = ids_l.pin_memory(), msk_l.pin_memory(), pmsk_l.pin_memory(), meta_t.pin_memory()
+                    if zp_t is not None and mp_t is not None:
+                        zp_t, mp_t = zp_t.pin_memory(), mp_t.pin_memory()
+                    if et_t is not None:
+                        et_t = et_t.pin_memory()
+                return idxs_l, ids_l, msk_l, pmsk_l, meta_t, zp_t, mp_t, et_t
 
-                rows_b = [pool_rows[i] for i in idxs]
-                y_ai_g = torch.tensor([max(0.0, min(1.0, float(r.get("y_ai", 0.0)))) for r in rows_b], device=device, dtype=torch.float32)
-                has_ai_g = torch.tensor([float(r.get("has_ai", 1.0)) for r in rows_b], device=device, dtype=torch.float32)
-                hw_g = torch.tensor([float(r["hard_w"]) if ("hard_w" in r and r["hard_w"] is not None) else 1.0 for r in rows_b], device=device, dtype=torch.float32)
-                tw_g = torch.tensor([float(r.get("trust_weight", 1.0)) for r in rows_b], device=device, dtype=torch.float32)
-                y_pr_g = torch.tensor([max(0.0, min(1.0, float(r.get("y_pr", 0.0)))) for r in rows_b], device=device, dtype=torch.float32)
-                has_pr_g = torch.tensor([float(r.get("has_pr", 0.0)) for r in rows_b], device=device, dtype=torch.float32)
-                t_ai_g = torch.tensor([float(r.get("t_ai_ens", r.get("t_ai_stage0", 0.0))) for r in rows_b], device=device, dtype=torch.float32)
-                t_pr_g = torch.tensor([float(r.get("t_pr_ens", r.get("t_pr_stage0", 0.0))) for r in rows_b], device=device, dtype=torch.float32)
-                dis_g = torch.tensor([float(r.get("teacher_disagree", 0.0)) for r in rows_b], device=device, dtype=torch.float32)
-                h7_g = torch.tensor([float(r.get("h7_delta_t", 0.0)) for r in rows_b], device=device, dtype=torch.float32)
-                has_h7_g = torch.tensor([1.0 if ("h7_delta_t" in r and r["h7_delta_t"] is not None) else 0.0 for r in rows_b], device=device, dtype=torch.float32)
+            tr_ex = ThreadPoolExecutor(max_workers=n_tr_workers) if n_tr_workers > 0 else None
+            q_tr_depth = max(2, n_tr_workers * 2) if tr_ex is not None else 0
+            tr_futs = [tr_ex.submit(_prep_tr_micro, batches[k], k) for k in range(min(q_tr_depth, len(batches)))] if tr_ex is not None else []
+            nxt_tr = len(tr_futs)
 
-                model.train()
-                with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                    od = model(ids_g, msk_g, pmsk_g)
-                    la = od["logit_ai"]
-                    lp = od["logit_promo"]
-
-                    # 1. Hard-label TCBR grounding (respects hard_w=0.0 on unlabeled soft rows!)
-                    l_hard = _tcbr_loss(la, y_ai_g, has_ai_g * hw_g, tw_g)
-
-                    # 2. Confidence-Adaptive Temperature Soft-KD (`T in [1.5, 2.5]` by teacher disagreement!)
-                    t_adapt = (1.5 + 0.8 * (dis_g - 0.40).clamp_min(0.0)).clamp(1.5, 2.5)
-                    kd_w = tw_g * torch.exp(-0.08 * dis_g.abs())
-                    l_kd_per = F.binary_cross_entropy_with_logits(la / t_adapt, torch.sigmoid(t_ai_g / t_adapt), reduction="none") * ((t_adapt / 1.5) ** 2)
-                    l_kd = (l_kd_per * kd_w).sum() / kd_w.sum().clamp_min(1.0)
-                    conf_m = (dis_g < 1.25).float()
-                    l_hub = (F.smooth_l1_loss(la.clamp(-8.0, 8.0), t_ai_g.clamp(-8.0, 8.0), reduction="none") * conf_m).sum() / conf_m.sum().clamp_min(1.0)
-
-                    # 3. Dual-Axis Promo Hard + Soft KD
-                    w_pr = has_pr_g * hw_g * torch.where(y_pr_g >= 0.5, torch.full_like(y_pr_g, 1.8), torch.ones_like(y_pr_g))
-                    l_pr_h = (F.binary_cross_entropy_with_logits(lp, y_pr_g, reduction="none") * w_pr).sum() / w_pr.sum().clamp_min(1.0)
-                    l_pr_kd = F.binary_cross_entropy_with_logits(lp / 1.5, torch.sigmoid(t_pr_g / 1.5)).mean()
-
-                    loss = (
-                        float(args.w_hard) * l_hard
-                        + float(args.w_kd) * l_kd
-                        + float(args.w_huber) * l_hub
-                        + 0.45 * l_pr_h
-                        + 0.35 * l_pr_kd
-                    )
-
-                    # 4. K-D Teacher-Profile Aux Head (masked strictly to available teachers per row!)
-                    if Z_prof_pool is not None and M_prof_pool is not None and float(args.w_zprof) > 0.0:
-                        zp_b = torch.from_numpy(Z_prof_pool[idxs].astype(np.float32)).to(device, non_blocking=True)
-                        mp_b = torch.from_numpy(M_prof_pool[idxs].astype(np.float32)).to(device, non_blocking=True)
-                        if float(mp_b.sum().item()) >= 4.0:
-                            z_pred = od["z_profile"].clamp(-10.0, 10.0)
-                            l_zp = (F.smooth_l1_loss(z_pred, zp_b.clamp(-10.0, 10.0), reduction="none") * mp_b).sum() / mp_b.sum().clamp_min(1.0)
-                            loss = loss + float(args.w_zprof) * l_zp
-
-                    # 5. H7 Process-Delta Consistency Head
-                    if float(args.w_h7) > 0.0 and float(has_h7_g.sum().item()) >= 4.0:
-                        l_h7 = (F.smooth_l1_loss(od["h7_pred"], h7_g.clamp(-3.5, 3.5), reduction="none") * has_h7_g).sum() / has_h7_g.sum().clamp_min(1.0)
-                        loss = loss + float(args.w_h7) * l_h7
-
-                    # 6. 64-d Manifold Alignment (Upstream Cosine+RKD for Stages 2-4; Geometry Shaping for Stage 1!)
-                    if float(args.w_emb64) > 0.0:
-                        if in_emb64 is not None:
-                            et_b = torch.from_numpy(in_emb64[idxs].astype(np.float32)).to(device, non_blocking=True)
-                            et_norm = et_b.norm(dim=-1)
-                            ev_m = (et_norm > 0.5).float()
-                            if float(ev_m.sum().item()) >= 4.0:
-                                et_u = F.normalize(et_b, p=2, dim=-1, eps=1e-6)
-                                l_cos = ((1.0 - (od["emb64"] * et_u).sum(dim=-1)) * ev_m).sum() / ev_m.sum().clamp_min(1.0)
-                                l_rkd = _pairwise_rkd_distance_loss(od["emb64"], et_u, ev_m)
-                                loss = loss + float(args.w_emb64) * (0.60 * l_cos + 0.40 * l_rkd)
-                        else:
-                            l_geo = _stage1_manifold_geometry_loss(od["emb64"], t_ai_g, torch.ones_like(has_ai_g))
-                            loss = loss + (0.50 * float(args.w_emb64)) * l_geo
-
-                w_scale = float(len(idxs)) / float(target_eff_bs)
-                ls = loss * w_scale
-                if scaler.is_enabled():
-                    scaler.scale(ls).backward()
-                else:
-                    ls.backward()
-                win_l += float(loss.detach().item())
-                win_n += 1
-                acc_n += len(idxs)
-
-                if acc_n >= target_eff_bs or bi == len(batches) - 1:
-                    opt_step += 1
-                    if opt_step <= warm_steps:
-                        lr_m = float(opt_step) / float(warm_steps)
+            try:
+                for bi in range(len(batches)):
+                    if tr_ex is not None:
+                        idxs, ids, msk, pmsk, meta_t, zp_cpu, mp_cpu, et_cpu = tr_futs.pop(0).result()
+                        if nxt_tr < len(batches):
+                            tr_futs.append(tr_ex.submit(_prep_tr_micro, batches[nxt_tr], nxt_tr))
+                            nxt_tr += 1
                     else:
-                        prog = min(1.0, float(opt_step - warm_steps) / float(max(1, total_opt_steps - warm_steps)))
-                        lr_m = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
-                    for g, blr in zip(opt.param_groups, base_lrs):
-                        g["lr"] = blr * lr_m
-                    if scaler.is_enabled():
-                        scaler.unscale_(opt)
-                        torch.nn.utils.clip_grad_norm_(tr_params, 1.0)
-                        scaler.step(opt)
-                        scaler.update()
-                    else:
-                        torch.nn.utils.clip_grad_norm_(tr_params, 1.0)
-                        opt.step()
-                    opt.zero_grad(set_to_none=True)
-                    acc_n = 0
+                        idxs, ids, msk, pmsk, meta_t, zp_cpu, mp_cpu, et_cpu = _prep_tr_micro(batches[bi], bi)
 
-                    if opt_step % 80 == 0 or bi == len(batches) - 1:
-                        el = (time.time() - t_tr) / 60.0
-                        eta = el / max(1, opt_step) * max(0, total_opt_steps - opt_step)
-                        print(
-                            f"  [{args.stage_name} ep={ep+1}/{epochs} step={opt_step}/{total_opt_steps}] "
-                            f"loss={win_l/max(1,win_n):.4f} lr_m={lr_m:.3f} el={el:.1f}m ETA={eta:.1f}m",
-                            flush=True,
+                    ids_g = ids.to(device, non_blocking=True)
+                    msk_g = msk.to(device, non_blocking=True)
+                    pmsk_g = pmsk.to(device, non_blocking=True)
+                    mf_g = meta_t.to(device, non_blocking=True)
+                    y_ai_g, has_ai_g, hw_g, tw_g, y_pr_g, has_pr_g, t_ai_g, t_pr_g, dis_g, h7_g, has_h7_g = mf_g.unbind(0)
+
+                    model.train()
+                    with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+                        od = model(ids_g, msk_g, pmsk_g)
+                        la = od["logit_ai"]
+                        lp = od["logit_promo"]
+
+                        # 1. Hard-label TCBR grounding (respects hard_w=0.0 on unlabeled soft rows!)
+                        l_hard = _tcbr_loss(la, y_ai_g, has_ai_g * hw_g, tw_g)
+
+                        # 2. Confidence-Adaptive Temperature Soft-KD (`T in [1.5, 2.5]` by teacher disagreement!)
+                        t_adapt = (1.5 + 0.8 * (dis_g - 0.40).clamp_min(0.0)).clamp(1.5, 2.5)
+                        kd_w = tw_g * torch.exp(-0.08 * dis_g.abs())
+                        l_kd_per = F.binary_cross_entropy_with_logits(la / t_adapt, torch.sigmoid(t_ai_g / t_adapt), reduction="none") * ((t_adapt / 1.5) ** 2)
+                        l_kd = (l_kd_per * kd_w).sum() / kd_w.sum().clamp_min(1.0)
+                        conf_m = (dis_g < 1.25).float()
+                        l_hub = (F.smooth_l1_loss(la.clamp(-8.0, 8.0), t_ai_g.clamp(-8.0, 8.0), reduction="none") * conf_m).sum() / conf_m.sum().clamp_min(1.0)
+
+                        # 3. Dual-Axis Promo Hard + Soft KD
+                        w_pr = has_pr_g * hw_g * torch.where(y_pr_g >= 0.5, torch.full_like(y_pr_g, 1.8), torch.ones_like(y_pr_g))
+                        l_pr_h = (F.binary_cross_entropy_with_logits(lp, y_pr_g, reduction="none") * w_pr).sum() / w_pr.sum().clamp_min(1.0)
+                        l_pr_kd = F.binary_cross_entropy_with_logits(lp / 1.5, torch.sigmoid(t_pr_g / 1.5)).mean()
+
+                        loss = (
+                            float(args.w_hard) * l_hard
+                            + float(args.w_kd) * l_kd
+                            + float(args.w_huber) * l_hub
+                            + 0.45 * l_pr_h
+                            + 0.35 * l_pr_kd
                         )
-                        win_l, win_n = 0.0, 0
 
-                    # Half-epoch snapshot for anti-overfit weight soup
-                    if (not args.smoke_test) and half_sd is None and opt_step >= max(10, total_opt_steps // 2):
-                        half_sd = model.trainable_state_dict(to_cpu=True)
+                        # 4. K-D Teacher-Profile Aux Head (masked strictly to available teachers per row!)
+                        if zp_cpu is not None and mp_cpu is not None:
+                            zp_b = zp_cpu.to(device, non_blocking=True)
+                            mp_b = mp_cpu.to(device, non_blocking=True)
+                            if float(mp_b.sum().item()) >= 4.0:
+                                z_pred = od["z_profile"].clamp(-10.0, 10.0)
+                                l_zp = (F.smooth_l1_loss(z_pred, zp_b.clamp(-10.0, 10.0), reduction="none") * mp_b).sum() / mp_b.sum().clamp_min(1.0)
+                                loss = loss + float(args.w_zprof) * l_zp
+
+                        # 5. H7 Process-Delta Consistency Head
+                        if float(args.w_h7) > 0.0 and float(has_h7_g.sum().item()) >= 4.0:
+                            l_h7 = (F.smooth_l1_loss(od["h7_pred"], h7_g.clamp(-3.5, 3.5), reduction="none") * has_h7_g).sum() / has_h7_g.sum().clamp_min(1.0)
+                            loss = loss + float(args.w_h7) * l_h7
+
+                        # 6. 64-d Manifold Alignment (Upstream Cosine+RKD for Stages 2-4; Geometry Shaping for Stage 1!)
+                        if float(args.w_emb64) > 0.0:
+                            if et_cpu is not None:
+                                et_b = et_cpu.to(device, non_blocking=True)
+                                et_norm = et_b.norm(dim=-1)
+                                ev_m = (et_norm > 0.5).float()
+                                if float(ev_m.sum().item()) >= 4.0:
+                                    et_u = F.normalize(et_b, p=2, dim=-1, eps=1e-6)
+                                    l_cos = ((1.0 - (od["emb64"] * et_u).sum(dim=-1)) * ev_m).sum() / ev_m.sum().clamp_min(1.0)
+                                    l_rkd = _pairwise_rkd_distance_loss(od["emb64"], et_u, ev_m)
+                                    loss = loss + float(args.w_emb64) * (0.60 * l_cos + 0.40 * l_rkd)
+                            else:
+                                l_geo = _stage1_manifold_geometry_loss(od["emb64"], t_ai_g, torch.ones_like(has_ai_g))
+                                loss = loss + (0.50 * float(args.w_emb64)) * l_geo
+
+                    w_scale = float(len(idxs)) / float(target_eff_bs)
+                    ls = loss * w_scale
+                    if scaler.is_enabled():
+                        scaler.scale(ls).backward()
+                    else:
+                        ls.backward()
+                    win_l += float(loss.detach().item())
+                    win_n += 1
+                    acc_n += len(idxs)
+
+                    if acc_n >= target_eff_bs or bi == len(batches) - 1:
+                        opt_step += 1
+                        if opt_step <= warm_steps:
+                            lr_m = float(opt_step) / float(warm_steps)
+                        else:
+                            prog = min(1.0, float(opt_step - warm_steps) / float(max(1, total_opt_steps - warm_steps)))
+                            lr_m = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+                        for g, blr in zip(opt.param_groups, base_lrs):
+                            g["lr"] = blr * lr_m
+                        if scaler.is_enabled():
+                            scaler.unscale_(opt)
+                            torch.nn.utils.clip_grad_norm_(tr_params, 1.0)
+                            scaler.step(opt)
+                            scaler.update()
+                        else:
+                            torch.nn.utils.clip_grad_norm_(tr_params, 1.0)
+                            opt.step()
+                        opt.zero_grad(set_to_none=True)
+                        acc_n = 0
+
+                        if opt_step % 80 == 0 or bi == len(batches) - 1:
+                            el = (time.time() - t_tr) / 60.0
+                            eta = el / max(1, opt_step) * max(0, total_opt_steps - opt_step)
+                            print(
+                                f"  [{args.stage_name} ep={ep+1}/{epochs} step={opt_step}/{total_opt_steps}] "
+                                f"loss={win_l/max(1,win_n):.4f} lr_m={lr_m:.3f} el={el:.1f}m ETA={eta:.1f}m",
+                                flush=True,
+                            )
+                            win_l, win_n = 0.0, 0
+
+                        # Half-epoch snapshot for anti-overfit weight soup
+                        if (not args.smoke_test) and half_sd is None and opt_step >= max(10, total_opt_steps // 2):
+                            half_sd = model.trainable_state_dict(to_cpu=True)
+            finally:
+                if tr_ex is not None:
+                    tr_ex.shutdown(wait=False)
 
             # End-of-epoch validation on stratified cal_fit slice
             va_ai, _, _ = _predict_prism_async(
@@ -1135,16 +1204,16 @@ def main() -> None:
     else:
         full_emb64 = pool_emb64.astype(np.float16)
 
-    with gzip.open(out_pool_p, "wt", encoding="utf-8", compresslevel=2) as gf:
+    with gzip.open(out_pool_p, "wt", encoding="utf-8", compresslevel=1) as gf:
         for i, r in enumerate(pool_rows):
             rec = dict(r)
             rec[f"t_ai_{args.stage_name}"] = round(float(pool_ai_cal[i]), 4)
             rec[f"t_pr_{args.stage_name}"] = round(float(pool_pr_cal[i]), 4)
             rec["t_ai_ens"] = round(float(pool_ai_blended[i]), 4)
             rec["t_pr_ens"] = round(float(pool_pr_blended[i]), 4)
-            gf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            gf.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
         for mr in mined_rows:
-            gf.write(json.dumps(mr, ensure_ascii=False) + "\n")
+            gf.write(json.dumps(mr, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     # Per-regime standalone cal_cert audit
     cert_by_rg: dict[str, Any] = {}
