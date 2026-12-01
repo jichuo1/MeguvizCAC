@@ -521,14 +521,24 @@ def _run_teacher_stage(
     epochs = 1 if args.smoke_test else int(args.epochs)
     prefix_ids = _get_cached_prefix_ids(tokenizer, arch_type)
 
-    # Auto-tuned dynamic token-budget config for 96 GB Blackwell G4 vs 80 GB A100 (ZERO OOM, max Tensor-Core saturation!)
+    # Auto-tuned dynamic token-budget config for B300 288 GB vs 96 GB Blackwell G4 vs 80 GB A100 (ZERO OOM, max Tensor-Core saturation!)
     total_vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
     is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
+    is_b300_tier = (device.type == "cuda") and (total_vram_gb >= 180.0)
     use_grad_ckpt = (not args.smoke_test) and bool(spec.get("grad_ckpt", False))
     if use_grad_ckpt:
         model.enable_gradient_checkpointing()
     if args.smoke_test:
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 1024, 8, 2048, 32, 8
+    elif key == "hunyuan_a13b_moe":
+        # 80.4B / 13B-active Chinese MoE (~161 GB BF16): B300 288GB leaves ~107 GB headroom!
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (12288, 96, 32768, 256, 128) if is_b300_tier else (3072, 24, 8192, 64, 128)
+    elif key in ("qwen35_35b_a3b", "qwen36_35b_a3b", "gemma4_26b_a4b"):
+        # 26B-36B / 3-4B-act MoE (~52-72 GB BF16): enormous B300 headroom -> massive Tensor Core batches!
+        if is_b300_tier:
+            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 24576, 160, 65536, 512, 128
+        else:
+            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (3072, 32, 12288, 96, 128) if is_80g_tier else (10240, 80, 28672, 224, 128)
     elif key == "sensenova_loop_9b":
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (16384, 128, 32768, 256, 128) if is_80g_tier else (20480, 128, 40960, 320, 128)
     elif key == "inkling2_mini":
@@ -536,9 +546,6 @@ def _run_teacher_stage(
     elif key == "seed_oss_36b":
         # 36.1B ByteDance Doubao/Seed dense (~70.7 GB BF16 text-only): tailored for 96 GB Blackwell G4!
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (2048, 24, 8192, 64, 128) if is_80g_tier else (6144, 48, 20480, 160, 128)
-    elif key == "qwen36_35b_a3b":
-        # 35B/3B-act Hybrid Gated-DeltaNet MoE (~67.5 GB BF16 text-only): fast 3B active compute on 96 GB G4!
-        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (3072, 32, 12288, 96, 128) if is_80g_tier else (10240, 80, 28672, 224, 128)
     elif key == "qwen38_27b":
         # 27B Dense Hybrid Gated-DeltaNet + Attention (~51.0 GB BF16 text-only): spacious on both 96 GB G4 & 80 GB A100!
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 48, 20480, 160, 128) if is_80g_tier else (12288, 96, 32768, 256, 128)
@@ -1109,6 +1116,7 @@ def main() -> None:
     ap.add_argument("--max-len", type=int, default=384)
     ap.add_argument("--head-len", type=int, default=256)
     ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--skip-export-pool", action="store_true", help="Only train/score teachers into ckpt-dir .npz without rewriting v180_superteacher_distill_pool.jsonl.gz")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
@@ -1196,29 +1204,32 @@ def main() -> None:
     idx_sec = teacher_keys.index("inkling2_mini") if "inkling2_mini" in teacher_keys else min(1, len(teacher_keys) - 1)
 
     out_pool = args.out_dir / "v180_superteacher_distill_pool.jsonl.gz"
-    t_wr = time.time()
-    with gzip.open(out_pool, "wt", encoding="utf-8", compresslevel=2) as gf:
-        for i, r in enumerate(pool_rows):
-            rec: dict[str, Any] = {
-                **r,
-                "t_ai_9b": round(float(Z_pool_ai[i, idx_9b]), 4),
-                "t_pr_9b": round(float(Z_pool_pr[i, idx_9b]), 4),
-                "t_ai_ink": round(float(Z_pool_ai[i, idx_sec]), 4),
-                "t_pr_ink": round(float(Z_pool_pr[i, idx_sec]), 4),
-                "t_ai_m3": round(float(Z_pool_ai[i, idx_sec]), 4),  # backward-compatible alias
-                "t_pr_m3": round(float(Z_pool_pr[i, idx_sec]), 4),
-                "t_ai_ens": round(float(ze_pool_ai[i]), 4),
-                "t_pr_ens": round(float(ze_pool_pr[i]), 4),
-                "h7_u1": round(float(u1[i]), 4),
-                "h7_u2": round(float(u2[i]), 4),
-                "h7_delta_t": round(float(dt[i]), 4),
-                "teacher_disagree": round(float(pool_disagree[i]), 4),
-            }
-            for j, tk in enumerate(teacher_keys):
-                rec[f"t_ai_{tk}"] = round(float(Z_pool_ai[i, j]), 4)
-                rec[f"t_pr_{tk}"] = round(float(Z_pool_pr[i, j]), 4)
-            gf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    print(f"[v1.8.0-Export] Wrote {len(pool_rows):,} rows ({len(teacher_keys)} teachers) to {out_pool.name} in {time.time()-t_wr:.1f}s", flush=True)
+    if not args.skip_export_pool:
+        t_wr = time.time()
+        with gzip.open(out_pool, "wt", encoding="utf-8", compresslevel=2) as gf:
+            for i, r in enumerate(pool_rows):
+                rec: dict[str, Any] = {
+                    **r,
+                    "t_ai_9b": round(float(Z_pool_ai[i, idx_9b]), 4),
+                    "t_pr_9b": round(float(Z_pool_pr[i, idx_9b]), 4),
+                    "t_ai_ink": round(float(Z_pool_ai[i, idx_sec]), 4),
+                    "t_pr_ink": round(float(Z_pool_pr[i, idx_sec]), 4),
+                    "t_ai_m3": round(float(Z_pool_ai[i, idx_sec]), 4),  # backward-compatible alias
+                    "t_pr_m3": round(float(Z_pool_pr[i, idx_sec]), 4),
+                    "t_ai_ens": round(float(ze_pool_ai[i]), 4),
+                    "t_pr_ens": round(float(ze_pool_pr[i]), 4),
+                    "h7_u1": round(float(u1[i]), 4),
+                    "h7_u2": round(float(u2[i]), 4),
+                    "h7_delta_t": round(float(dt[i]), 4),
+                    "teacher_disagree": round(float(pool_disagree[i]), 4),
+                }
+                for j, tk in enumerate(teacher_keys):
+                    rec[f"t_ai_{tk}"] = round(float(Z_pool_ai[i, j]), 4)
+                    rec[f"t_pr_{tk}"] = round(float(Z_pool_pr[i, j]), 4)
+                gf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"[v1.8.0-Export] Wrote {len(pool_rows):,} rows ({len(teacher_keys)} teachers) to {out_pool.name} in {time.time()-t_wr:.1f}s", flush=True)
+    else:
+        print(f"[v1.8.0-Export] Skipped pool rewrite (--skip-export-pool); per-teacher .npz saved under {ckpt_dir}", flush=True)
 
     cert_eval: dict[str, Any] = {}
     for j, tk in enumerate(teacher_keys):

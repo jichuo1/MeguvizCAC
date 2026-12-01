@@ -289,6 +289,35 @@ ARCH_PRESETS_V180: dict[str, dict[str, Any]] = {
         "r0_b2": 49152,
         "r0_b3": 32768,
     },
+    # Optional Edge-Pro Tier `v2.0-Pro-RTD12` (<= 9.50 MiB bootable ZIP):
+    # Full 12/12 Pretrained `ELECTRA-180G-Small` RTD Stem (layers 0..11, H=256, E=128, FFN=1024, V=8192 W4)
+    # + Full 48K/32K R0-Turbo v2 + Full Looped MesosphereCore (D=1, T1..T4, FFN=512 W8) + B2b + M6/M7 + DynaSeam-v2 (~7.2 MiB)!
+    "pro_rtd12": {
+        "dim": 256,
+        "ffn_dim": 512,
+        "prelude_ffn": 1024,
+        "prelude_layers": 12,
+        "prelude_global_se": False,
+        "rtd_stem": True,
+        "rtd_heads": 4,
+        "rtd_ffn_gs": 64,
+        "rtd_emb_gs": 64,
+        "num_heads": 4,
+        "d_kv": 128,
+        "kv_heads": 4,
+        "n_slow": 4,
+        "n_pros": 2,
+        "n_def": 2,
+        "n_span": 4,
+        "core_depth": 1,
+        "word_emb_dim": 128,
+        "engram_buckets": 4096,
+        "r0_hid": 160,
+        "r0_d_emb": 24,
+        "r0_stages": 2,
+        "r0_b2": 49152,
+        "r0_b3": 32768,
+    },
 }
 
 
@@ -1940,6 +1969,7 @@ def export_v180_bootable_and_onnx(
     out_dir: Path,
     version: str,
     charlm: CompactCharLMV150 | None = None,
+    max_bootable_mib: float = BUNDLE_MAX_MIB_V130,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     m_cpu = MeguvizV180MesospherePrimeModel(
@@ -2169,11 +2199,13 @@ def export_v180_bootable_and_onnx(
             zf.write(charlm_p, charlm_p.name)
 
     max_step_diff = max(step_diffs.values()) if step_diffs else 0.0
+    max_boot_bytes = int(float(max_bootable_mib) * 1024 * 1024)
     return {
         "bootable_zip": str(boot_zip),
         "bootable_bytes": boot_bytes,
         "bootable_mib": round(boot_bytes / (1024.0 * 1024.0), 4),
-        "bootable_le_5p00_mib": bool(boot_bytes <= int(BUNDLE_MAX_MIB_V130 * 1024 * 1024)),
+        "max_bootable_mib": round(float(max_bootable_mib), 4),
+        "bootable_le_5p00_mib": bool(boot_bytes <= max_boot_bytes),
         "skeletons_raw_kb": round(skel_raw_total / 1024.0, 1),
         "onnx_zip_mb": round(onnx_zip.stat().st_size / (1024.0 * 1024.0), 4),
         "r0_fp32_max_diff": round(r0_diff, 8),

@@ -86,8 +86,36 @@ from .v180_mesosphere_prime import (
 _META_F32_KEYS_V180 = (
     "y_ai", "y_pr", "has_ai", "has_pr", "has_teacher", "kd_w",
     "t_ai_lg", "t_ai_r0", "t_pr_lg", "h7_delta_t", "has_h7",
-    "hard_neg", "hard_fn", "trust_neg", "dro_iw", "hard_w", "teacher_conf",
+    "hard_neg", "hard_fn", "trust_neg", "dro_iw", "hard_w", "teacher_conf", "teacher_dis",
 )
+
+
+def _manifold_align_loss_v200(
+    proj: torch.nn.Module,
+    feat: torch.Tensor,
+    emb64_table: torch.Tensor | None,
+    emb64_idx: torch.Tensor | None,
+) -> torch.Tensor:
+    """Zero-inference-byte 64-d Ultra Manifold Alignment (0.60 Cosine + 0.40 Pairwise-RKD) on AI representations."""
+    if emb64_table is None or emb64_idx is None:
+        return feat.sum() * 0.0
+    m = (emb64_idx >= 0) & (emb64_idx < emb64_table.shape[0])
+    if int(m.sum().item()) < 4:
+        return feat.sum() * 0.0
+    idx_v = emb64_idx[m]
+    t_raw = emb64_table.index_select(0, idx_v).float()
+    tn = t_raw.norm(dim=-1)
+    ok = tn > 0.5
+    if int(ok.sum().item()) < 4:
+        return feat.sum() * 0.0
+    et = F.normalize(t_raw[ok], p=2, dim=-1, eps=1e-6)
+    es = F.normalize(proj(feat[m][ok].float()), p=2, dim=-1, eps=1e-6)
+    l_cos = (1.0 - (es * et).sum(dim=-1)).mean()
+    ds = (1.0 - (es @ es.T)).clamp_min(0.0)
+    dt = (1.0 - (et @ et.T)).clamp_min(0.0)
+    eye = torch.eye(ds.size(0), device=ds.device, dtype=torch.bool)
+    l_rkd = F.smooth_l1_loss(ds.masked_select(~eye), dt.masked_select(~eye))
+    return 0.60 * l_cos + 0.40 * l_rkd
 
 
 def _collate_v180_cpu(
@@ -192,6 +220,7 @@ def _collate_v180_cpu(
         era5 = np.full((bs,), -1, dtype=np.int64)
         sub4 = np.full((bs,), -1, dtype=np.int64)
         dro_g = np.zeros((bs,), dtype=np.int64)
+        emb64_idx = np.full((bs,), -1, dtype=np.int64)
         for j, r in enumerate(rows):
             meta_f[0, j] = float(r.get("y_ai", 0.0))
             meta_f[1, j] = float(r.get("y_pr", 0.0))
@@ -210,15 +239,18 @@ def _collate_v180_cpu(
             meta_f[14, j] = float(r.get("dro_iw", 1.0))
             meta_f[15, j] = float(r.get("hard_w", 1.0))
             meta_f[16, j] = float(r.get("teacher_conf", 0.0))
+            meta_f[17, j] = float(r.get("teacher_dis", 0.0))
             era5[j] = int(r.get("era5", -1))
             sub4[j] = int(r.get("sub4", -1))
             dro_g[j] = int(r.get("_dro_g", 0))
+            emb64_idx[j] = int(r.get("_emb64_idx", -1))
         out_t["_meta_f32"] = torch.from_numpy(meta_f)
         for ki, k in enumerate(_META_F32_KEYS_V180):
             out_t[k] = out_t["_meta_f32"][ki]
         out_t["era5"] = torch.from_numpy(era5)
         out_t["sub4"] = torch.from_numpy(sub4)
         out_t["dro_g"] = torch.from_numpy(dro_g)
+        out_t["emb64_idx"] = torch.from_numpy(emb64_idx)
     return out_t
 
 
@@ -531,11 +563,11 @@ def main() -> None:
     ap.add_argument("--v180-distill-pool", type=Path, default=None, help="v1.8.0 Super-Teacher 500K pool (with H7 deltas)")
     ap.add_argument("--v180-cal-pack", type=Path, default=None, help="v1.8.0 40K video-guarded cal_fit / cal_cert pack")
     ap.add_argument("--distill-pool", type=Path, default=None, help="Legacy fallback distill pool")
-    ap.add_argument("--sibling-dir", type=Path, required=True)
-    ap.add_argument("--gold-v2-dir", type=Path, required=True)
-    ap.add_argument("--wave3-dir", type=Path, required=True)
-    ap.add_argument("--v11-data-dir", type=Path, required=True)
-    ap.add_argument("--v07-tokenizer", type=Path, required=True)
+    ap.add_argument("--sibling-dir", type=Path, default=None)
+    ap.add_argument("--gold-v2-dir", type=Path, default=None)
+    ap.add_argument("--wave3-dir", type=Path, default=None)
+    ap.add_argument("--v11-data-dir", type=Path, default=None)
+    ap.add_argument("--v07-tokenizer", type=Path, default=None)
     ap.add_argument("--delta-dir", type=Path, default=None)
     ap.add_argument("--v04-data", type=Path, default=None)
     ap.add_argument("--extra-gold-pack", type=Path, default=None)
@@ -599,6 +631,11 @@ def main() -> None:
     ap.add_argument("--r0-kd-weight", type=float, default=0.75, help="Phase 1 R0 soft-KD weight from Super-Teacher array")
     ap.add_argument("--deep-kd-weight", type=float, default=0.80, help="Phase 2a Deep soft-KD weight from Super-Teacher array")
     ap.add_argument("--logit-huber-weight", type=float, default=0.06, help="Smooth Huber logit distillation weight on low-disagreement teacher consensus")
+    # v2.0-ApexPrism Zero-Inference-Byte 64-d Ultra Manifold Alignment + Adaptive KD Temp + Optional Pro Budget
+    ap.add_argument("--ultra-emb64-npy", type=Path, default=None, help="Optional FP16 (N, 64) Ultra/Bridge manifold .npy aligned with --v180-distill-pool")
+    ap.add_argument("--ultra-feat-weight", type=float, default=0.15, help="Zero-inference-byte 64-d Cosine+RKD alignment loss weight")
+    ap.add_argument("--adaptive-kd-temp", action=argparse.BooleanOptionalAction, default=True, help="Per-sample confidence-adaptive KD temp T in [1.5, 2.5]")
+    ap.add_argument("--max-bootable-mib", type=float, default=5.0, help="Strict bootable ZIP cap (5.00 MiB for Nano; 9.50 MiB for pro_rtd12)")
 
     # Losses, H7 Process Supervision, M7 6-Stratum, M8 IUT, M9 Caps
     ap.add_argument("--use-tcbr-r", action=argparse.BooleanOptionalAction, default=True)
@@ -667,12 +704,27 @@ def main() -> None:
     ckpt_dir = args.checkpoint_dir or out_dir
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load Zero-Leakage Corpus + v1.8.0 500K Distill Pool + 40K Video-Guarded Cal Pack
-    corpus = build_v140_superteacher_corpus(
-        sibling_dir=args.sibling_dir, gold_v2_dir=args.gold_v2_dir, wave3_dir=args.wave3_dir,
-        v11_dir=args.v11_data_dir, delta_dir=args.delta_dir, v04_data_path=args.v04_data,
-        smoke_test=args.smoke_test, build_distill_pool=False,
+    # 1. Load Zero-Leakage Corpus + v1.8.0/v2.0.0 Distill Pool + 40K Video-Guarded Cal Pack
+    has_legacy_dirs = all(
+        p is not None and p.exists()
+        for p in (args.sibling_dir, args.gold_v2_dir, args.wave3_dir, args.v11_data_dir)
     )
+    if has_legacy_dirs:
+        corpus = build_v140_superteacher_corpus(
+            sibling_dir=args.sibling_dir, gold_v2_dir=args.gold_v2_dir, wave3_dir=args.wave3_dir,
+            v11_dir=args.v11_data_dir, delta_dir=args.delta_dir, v04_data_path=args.v04_data,
+            smoke_test=args.smoke_test, build_distill_pool=False,
+        )
+    else:
+        assert args.v180_distill_pool is not None and args.v180_distill_pool.is_file(), (
+            "Either provide all 4 legacy corpus dirs OR provide --v180-distill-pool & --v180-cal-pack!"
+        )
+        corpus = {
+            "train_ai_pos": [], "train_hu_hard": [], "train_hu_natural": [], "train_promo_extra": [],
+            "val_gold_v2": [], "test_gold_v2": [], "val_wave3": [], "val_promo_v11": [],
+            "val_old_video_neg": [], "val_multilingual": [], "diag_god500": [], "stats": {"admitted_cf_pairs": 0},
+        }
+        print("[v2.0-StandalonePool] Legacy raw dirs omitted; training purely from --v180-distill-pool & --v180-cal-pack.", flush=True)
     blocked_sha = {
         text_sha16_v140(r["text"])
         for k in ("val_gold_v2", "test_gold_v2", "val_wave3", "val_promo_v11", "val_old_video_neg", "val_multilingual", "diag_god500")
@@ -761,7 +813,7 @@ def main() -> None:
     v180_pool: list[dict[str, Any]] = []
     if args.v180_distill_pool is not None and args.v180_distill_pool.is_file():
         raw_v04, raw_v08_synth, raw_other_synth, raw_real_ai, raw_other = [], [], [], [], []
-        for r in read_jsonl_any_v140(args.v180_distill_pool):
+        for raw_row_idx, r in enumerate(read_jsonl_any_v140(args.v180_distill_pool)):
             txt = str(r.get("text", "") or "").strip()
             if not txt:
                 continue
@@ -807,7 +859,7 @@ def main() -> None:
                 "text": txt, "y_ai": max(0.0, min(1.0, ya)) if has_a > 0.5 else 0.0,
                 "y_pr": max(0.0, min(1.0, yp)) if has_p > 0.5 else 0.0,
                 "has_ai": has_a, "has_pr": has_p, "has_teacher": 1.0, "kd_w": kd_w,
-                "hard_w": hard_w, "teacher_conf": t_conf,
+                "hard_w": hard_w, "teacher_conf": t_conf, "teacher_dis": abs(dis), "_emb64_idx": raw_row_idx,
                 "t_ai_lg": t_ai_ens, "t_ai_r0": t_r0_tgt, "t_pr_lg": t_pr_ens,
                 "h7_delta_t": float(r.get("h7_delta_t", 0.0)), "has_h7": 1.0 if ("h7_delta_t" in r) else 0.0,
                 "hard_neg": 1.0 if is_hard_neg else 0.0,
@@ -883,7 +935,7 @@ def main() -> None:
                 break
 
     all_train = v180_pool + gold_pos + gold_hd + gold_nat + gold_pr
-    export_tok_path: Path = args.v07_tokenizer
+    export_tok_path: Path | None = args.v07_tokenizer
     rtd_keep_orig_ids: list[int] | None = None
     if bool(ARCH_PRESETS_V180[args.arch].get("rtd_stem", False)):
         rtd_tok_target = args.rtd_tokenizer_cache if (args.rtd_tokenizer_cache is not None and not args.smoke_test) else (out_dir / "electra_rtd_wordpiece_10k.json")
@@ -895,6 +947,7 @@ def main() -> None:
             max_scan_texts=4000 if args.smoke_test else 60000,
         )
         print(f"[v1.8.2-RTD-Tok] Pruned WordPiece vocab={len(rtd_keep_orig_ids)} from {args.rtd_hf_id} -> {export_tok_path}", flush=True)
+    assert export_tok_path is not None and export_tok_path.is_file(), "--v07-tokenizer is required for non-RTD architectures!"
     tokenizer = BiliPickyBPETokenizer(export_tok_path)
     phase_timings["startup_corpus_sec"] = round(time.time() - t_phase, 2)
     t_phase = time.time()
@@ -936,6 +989,17 @@ def main() -> None:
         lardo_w8_core=bool(args.lardo_w8_core), pnbr_protect_tau=float(args.pnbr_protect_tau),
     ).to(device)
     era_grl = OfflineEraGRLHead(AI_END_V130, NUM_ERAS_V122).to(device)
+    # v2.0-ApexPrism Zero-Inference-Byte 64-d Ultra Manifold Projectors (external to `model` -> 0 bytes / 0 ms at ONNX export!)
+    ultra_emb64_table: torch.Tensor | None = None
+    r0_emb64_proj: torch.nn.Module | None = None
+    deep_emb64_proj: torch.nn.Module | None = None
+    if args.ultra_emb64_npy is not None and args.ultra_emb64_npy.is_file() and float(args.ultra_feat_weight) > 0.0:
+        emb_np = np.load(args.ultra_emb64_npy)
+        if emb_np.ndim == 2 and int(emb_np.shape[1]) == 64:
+            ultra_emb64_table = torch.from_numpy(np.ascontiguousarray(emb_np, dtype=np.float16)).to(device)
+            r0_emb64_proj = torch.nn.Linear(32, 64).to(device)
+            deep_emb64_proj = torch.nn.Linear(AI_END_V130, 64).to(device)
+            print(f"[v2.0-UltraManifold] Loaded zero-byte 64-d table {args.ultra_emb64_npy.name} shape={tuple(ultra_emb64_table.shape)} w={args.ultra_feat_weight}", flush=True)
 
     fcache = _StrictGroupOOFFeatureCacheV170(
         tokenizer, max_len=args.max_len, head_len=args.head_len,
@@ -1056,7 +1120,7 @@ def main() -> None:
             g["lr"] = new_lr * float(g.get("lr_mult", 1.0))
 
     # Stratified high-resolution validation selection subset (~8K rows -> 10x lower R@P99 variance for Auto-Ship-Gate!)
-    if len(cal_fit_rows) >= 200:
+    if len(cal_fit_rows) >= 200 or (len(cal_fit_rows) >= 16 and not val_g2):
         s_rng = random.Random(args.seed + 77)
         cf_pos = [r for r in cal_fit_rows if float(r.get("y_ai", 0.0)) >= 0.5]
         cf_neg = [r for r in cal_fit_rows if float(r.get("y_ai", 0.0)) < 0.5]
@@ -1109,7 +1173,8 @@ def main() -> None:
     best_r0_obj = -1e9
     if args.init_r0_ckpt is None or not args.init_r0_ckpt.is_file():
         r0_peak_lr = 1.6e-3
-        opt1 = _make_adamw([{"params": list(model.rung0.parameters()), "lr": r0_peak_lr, "weight_decay": 0.01}], device)
+        r0_opt_params = list(model.rung0.parameters()) + (list(r0_emb64_proj.parameters()) if r0_emb64_proj is not None else [])
+        opt1 = _make_adamw([{"params": r0_opt_params, "lr": r0_peak_lr, "weight_decay": 0.01}], device)
         best_r0_sd = {k: v.detach().cpu().clone() for k, v in model.rung0.state_dict().items()}
         n_pw_p1 = 0 if args.smoke_test else max(0, int(args.prefetch_workers))
         p1_pool = ThreadPoolExecutor(max_workers=n_pw_p1) if n_pw_p1 > 0 else None
@@ -1142,12 +1207,19 @@ def main() -> None:
                 loss_ai = (F.binary_cross_entropy_with_logits(z_r0, bk["y_ai"], reduction="none") * hw_ai).sum() / hw_ai.sum().clamp_min(1.0)
                 loss_pr = (F.binary_cross_entropy_with_logits(r0["logit_promo_r0"].float(), bk["y_pr"], reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0)
                 has_t = (bk["has_teacher"] > 0.5) & ai_v
-                l_kd = (F.binary_cross_entropy_with_logits(z_r0 / 1.5, torch.sigmoid(bk["t_ai_r0"] / 1.5), reduction="none") * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
+                if args.adaptive_kd_temp:
+                    t_kd_r0 = (1.5 + 0.8 * (bk["teacher_dis"] - 0.40).clamp_min(0.0)).clamp(1.5, 2.5)
+                    kd_sc_r0 = (t_kd_r0 / 1.5).pow(2)
+                else:
+                    t_kd_r0 = 1.5
+                    kd_sc_r0 = 1.0
+                l_kd = (F.binary_cross_entropy_with_logits(z_r0 / t_kd_r0, torch.sigmoid(bk["t_ai_r0"] / t_kd_r0), reduction="none") * kd_sc_r0 * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
                 tc_w = has_t.float() * bk["teacher_conf"]
                 l_hub_r0 = (F.smooth_l1_loss(z_r0.clamp(-7.0, 7.0), bk["t_ai_r0"].clamp(-7.0, 7.0), reduction="none") * tc_w).sum() / tc_w.sum().clamp_min(1.0)
                 has_t_any = (bk["has_teacher"] > 0.5).float()
                 l_kd_pr_r0 = (F.binary_cross_entropy_with_logits(r0["logit_promo_r0"].float() / 1.5, torch.sigmoid(bk["t_pr_lg"] / 1.5), reduction="none") * has_t_any).sum() / has_t_any.sum().clamp_min(1.0)
                 l_inv = _compute_6stratum_m7_y0_loss(z_r0, bk["y_ai"], ai_v & (bk["hard_w"] > 0.5), bk["m7_surf"])
+                l_emb_r0 = _manifold_align_loss_v200(r0_emb64_proj, r0["z_char"][:, :32], ultra_emb64_table, bk.get("emb64_idx")) if r0_emb64_proj is not None else torch.zeros((), device=device, dtype=torch.float32)
                 l_tcbr_r0 = torch.zeros((), device=device, dtype=torch.float32)
                 if args.use_tcbr_r:
                     hu_m = ai_v & (bk["hard_w"] > 0.5) & (bk["y_ai"] <= 0.20)
@@ -1162,7 +1234,7 @@ def main() -> None:
                 ai_def_w = (ai_v & (bk["hard_w"] > 0.5)).float()
                 l_def = 0.20 * ((F.binary_cross_entropy_with_logits(r0["defer_ai_r0_logit"].float(), err_ai, reduction="none") * ai_def_w).sum() / ai_def_w.sum().clamp_min(1.0)
                                 + (F.binary_cross_entropy_with_logits(r0["defer_pr_r0_logit"].float(), err_pr, reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0))
-                loss = loss_ai + 0.60 * loss_pr + float(args.r0_kd_weight) * l_kd + float(args.logit_huber_weight) * l_hub_r0 + 0.30 * l_kd_pr_r0 + 0.06 * l_inv + l_tcbr_r0 + l_def
+                loss = loss_ai + 0.60 * loss_pr + float(args.r0_kd_weight) * l_kd + float(args.logit_huber_weight) * l_hub_r0 + 0.30 * l_kd_pr_r0 + 0.06 * l_inv + float(args.ultra_feat_weight) * l_emb_r0 + l_tcbr_r0 + l_def
                 if has_cf and step % 4 == 0:
                     ch = sample_cf_mirror_batch_v140(corpus, 4 if args.smoke_test else 16, rng)
                     if ch:
@@ -1172,7 +1244,7 @@ def main() -> None:
                         pw = torch.tensor([float(x["pair_weight"]) for x in ch], dtype=torch.float32, device=device)
                         loss = loss + 0.14 * (F.softplus(1.6 - (r0_cf["logit_ai_r0"][:n_cf].float() - r0_cf["logit_ai_r0"][n_cf:].float())) * pw).mean()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.rung0.parameters(), 2.0)
+            torch.nn.utils.clip_grad_norm_(r0_opt_params, 2.0)
             opt1.step()
             if step == p1_steps or step % max(1, p1_steps // 4) == 0:
                 ev = _eval_quick(r0_only=True)
@@ -1234,10 +1306,18 @@ def main() -> None:
             hw_ai = ai_v.float() * iw * bk["hard_w"]
             loss = (per_ai * hw_ai).sum() / hw_ai.sum().clamp_min(1.0)
             loss = loss + 0.16 * (F.binary_cross_entropy_with_logits(od["logit_ai_r1"].float(), y_ai, reduction="none") * hw_ai).sum() / hw_ai.sum().clamp_min(1.0)
-            l_kd = (F.binary_cross_entropy_with_logits(z_last / 1.5, torch.sigmoid(bk["t_ai_lg"] / 1.5), reduction="none") * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
+            if args.adaptive_kd_temp:
+                t_kd = (1.5 + 0.8 * (bk["teacher_dis"] - 0.40).clamp_min(0.0)).clamp(1.5, 2.5)
+                kd_sc = (t_kd / 1.5).pow(2)
+            else:
+                t_kd = 1.5
+                kd_sc = 1.0
+            l_kd = (F.binary_cross_entropy_with_logits(z_last / t_kd, torch.sigmoid(bk["t_ai_lg"] / t_kd), reduction="none") * kd_sc * has_t.float() * bk["kd_w"]).sum() / has_t.float().sum().clamp_min(1.0)
             tc_w = has_t.float() * bk["teacher_conf"]
             l_hub = (F.smooth_l1_loss(z_last.clamp(-7.0, 7.0), bk["t_ai_lg"].clamp(-7.0, 7.0), reduction="none") * tc_w).sum() / tc_w.sum().clamp_min(1.0)
             loss = loss + float(args.deep_kd_weight) * l_kd + float(args.logit_huber_weight) * l_hub
+            if (not in_qat) and deep_emb64_proj is not None and ("emb_ai" in od):
+                loss = loss + float(args.ultra_feat_weight) * _manifold_align_loss_v200(deep_emb64_proj, od["emb_ai"], ultra_emb64_table, bk.get("emb64_idx"))
             l_pr = (F.binary_cross_entropy_with_logits(od["logit_promo"].float(), bk["y_pr"], reduction="none") * pr_v.float()).sum() / pr_v.float().sum().clamp_min(1.0)
             has_t_any = (bk["has_teacher"] > 0.5).float()
             l_kd_pr = (F.binary_cross_entropy_with_logits(od["logit_promo"].float() / 1.5, torch.sigmoid(bk["t_pr_lg"] / 1.5), reduction="none") * has_t_any).sum() / has_t_any.sum().clamp_min(1.0)
@@ -1352,12 +1432,13 @@ def main() -> None:
             rtd_layer_buckets.setdefault(depth_from_top, []).append(p)
         else:
             core_head_params.append(p)
+    deep_aux_params = list(era_grl.parameters()) + (list(deep_emb64_proj.parameters()) if deep_emb64_proj is not None else [])
     rtd_freeze_end = 0
     if model.use_rtd_stem and rtd_stem_params:
         rtd_freeze_end = min(max(1, stage2_start // 3), 2 if args.smoke_test else int(args.rtd_freeze_steps))
         llrd = max(0.50, min(1.0, float(args.rtd_llrd)))
         opt_groups: list[dict[str, Any]] = [
-            {"params": core_head_params + list(era_grl.parameters()), "lr": float(args.p2_lr), "lr_mult": 1.0, "is_rtd": False, "weight_decay": 0.01}
+            {"params": core_head_params + deep_aux_params, "lr": float(args.p2_lr), "lr_mult": 1.0, "is_rtd": False, "weight_decay": 0.01}
         ]
         for d_top in sorted(rtd_layer_buckets.keys()):
             mult_d = float(args.rtd_lr_mult) * (llrd ** d_top)
@@ -1371,7 +1452,7 @@ def main() -> None:
                 p.requires_grad_(False)
             print(f"  [v1.8.3-RTD WarmFreeze] Freezing {len(rtd_stem_params)} RTD stem tensors ({len(rtd_layer_buckets)} LLRD groups, llrd={llrd}) for first {rtd_freeze_end} steps (top_mult={args.rtd_lr_mult})", flush=True)
     else:
-        opt2a = _make_adamw([{"params": core_head_params + list(era_grl.parameters()), "lr": float(args.p2_lr), "lr_mult": 1.0, "is_rtd": False, "weight_decay": 0.01}], device)
+        opt2a = _make_adamw([{"params": core_head_params + deep_aux_params, "lr": float(args.p2_lr), "lr_mult": 1.0, "is_rtd": False, "weight_decay": 0.01}], device)
 
     _D02_TEMPLATES = (
         "楼上那套分析纯属胡扯：{ai}",
@@ -1539,7 +1620,8 @@ def main() -> None:
                     loss = loss + 0.25 * F.binary_cross_entropy_with_logits(da_l.float(), torch.tensor(doc_ya, device=device)) + 0.10 * F.binary_cross_entropy_with_logits(dp_l.float(), torch.tensor(doc_yp, device=device))
 
         loss.backward()
-        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.5)
+        clip_ps = [p for p in model.parameters() if p.requires_grad] + ([] if is_stage2 else deep_aux_params)
+        torch.nn.utils.clip_grad_norm_(clip_ps, 1.5)
         cur_opt.step()
 
         # M9 Tight J-Cert Projection (`r_echo <= 0.50`, `dr_v <= 6.0`) after every Phase 2b step!
@@ -1766,7 +1848,10 @@ def main() -> None:
         "long_focal_router": {"enabled": bool(args.use_kadane_focal_router), "win_chars": 160, "max_chunks": 6, "lambda": 0.92, "titan_gate": 0.85},
         "anytime_step_policy": {"enabled": True, "max_infer_steps": 4, "u_halt_thresh": 0.015, "disagree_dt_thresh": 1.35, "disagree_prob_thresh": 0.22, "uncertain_lo": 0.12, "uncertain_hi": 0.88, "t1_exit_enabled": True},
     }
-    export_rep = export_v180_bootable_and_onnx(model, export_tok_path, manifest, out_dir, args.version, charlm=full_charlm)
+    export_rep = export_v180_bootable_and_onnx(
+        model, export_tok_path, manifest, out_dir, args.version, charlm=full_charlm,
+        max_bootable_mib=float(args.max_bootable_mib),
+    )
     eng = MeguvizV180CascadeEngine(out_dir, threads=4, r0_threads=2)
     ci_gates = run_v180_ci_gates(model, tokenizer, export_rep, out_dir, device, charlm=full_charlm, engine=eng)
     # v1.8.1 Non-Blind Synthetic Sanity Audit (T1 exit% + synthetic human/AI probes; ZERO OjinjinBench!)

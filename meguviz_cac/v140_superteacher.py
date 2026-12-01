@@ -383,6 +383,135 @@ SUPERTEACHER_BACKBONES_V140: dict[str, dict[str, Any]] = {
         "lora_alpha": 64,
         "grad_ckpt": True,
     },
+    # --- v2.0-ApexPrism (B300 288GB) Frontier MoE Teachers + Full-FT Ultra & Multi-Stage Bridge Presets ---
+    "hunyuan_a13b_moe": {
+        "hf_name": "tencent/Hunyuan-A13B-Instruct",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.x `hunyuan_v1_moe` (80.4B total / 13B active Chinese MoE!)
+        "param_tag": "80.4B-13BAct-Hunyuan-V1-MoE",
+        "batch_size": 24,
+        "grad_accum": 5,
+        "eval_batch_size": 128,
+        "backbone_lr": 6.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 48,
+        "lora_alpha": 96,
+        "grad_ckpt": True,
+    },
+    "qwen35_35b_a3b": {
+        "hf_name": "Qwen/Qwen3.5-35B-A3B",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.22+ `qwen3_5_moe` (35.95B / 3B active DeltaNet+MoE!)
+        "param_tag": "35.95B-3BAct-Qwen3.5-DeltaNet-MoE",
+        "batch_size": 32,
+        "grad_accum": 4,
+        "eval_batch_size": 192,
+        "backbone_lr": 7.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 48,
+        "lora_alpha": 96,
+        "grad_ckpt": True,
+    },
+    "gemma4_26b_a4b": {
+        "hf_name": "google/gemma-4-26B-A4B-it",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers `gemma4` (25.81B / 3.8B active multilingual MoE!)
+        "param_tag": "25.81B-3.8BAct-Gemma4-MoE",
+        "batch_size": 32,
+        "grad_accum": 4,
+        "eval_batch_size": 192,
+        "backbone_lr": 6.5e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 48,
+        "lora_alpha": 96,
+        "grad_ckpt": True,
+    },
+    "qwen35_9b": {
+        "hf_name": "Qwen/Qwen3.5-9B",
+        "arch_type": "causal_lm",
+        "ft_mode": "full",
+        "trust_remote_code": False,  # Pure unwrapped ~8.9B text tower (248K vocab, Gated-DeltaNet + Full-Attn)
+        "param_tag": "8.9B-Qwen3.5-DeltaNet-FullFT",
+        "batch_size": 32,
+        "grad_accum": 4,
+        "eval_batch_size": 192,
+        "backbone_lr": 1.5e-5,
+        "head_lr": 2.0e-4,
+        "llrd": 0.92,
+        "lora_r": 0,
+        "lora_alpha": 0,
+        "grad_ckpt": True,
+    },
+    "qwen3_embedding_4b": {
+        "hf_name": "Qwen/Qwen3-Embedding-4B",
+        "arch_type": "causal_lm",
+        "ft_mode": "full",
+        "trust_remote_code": False,  # 4.02B pure text contrastive representation encoder (zero vision overhead!)
+        "param_tag": "4.02B-36L-Qwen3-Embedding-FullFT",
+        "batch_size": 48,
+        "grad_accum": 3,
+        "eval_batch_size": 256,
+        "backbone_lr": 1.8e-5,
+        "head_lr": 2.0e-4,
+        "llrd": 0.92,
+        "lora_r": 0,
+        "lora_alpha": 0,
+        "grad_ckpt": True,
+    },
+    "qwen35_2b": {
+        "hf_name": "Qwen/Qwen3.5-2B",
+        "arch_type": "causal_lm",
+        "ft_mode": "full",
+        "trust_remote_code": False,  # ~1.80B pure unwrapped text tower (248K vocab, 18 DeltaNet + 6 Full-Attn)
+        "param_tag": "1.80B-24L-Qwen3.5-DeltaNet-BridgeL",
+        "batch_size": 64,
+        "grad_accum": 2,
+        "eval_batch_size": 256,
+        "backbone_lr": 2.2e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 0.92,
+        "lora_r": 0,
+        "lora_alpha": 0,
+        "grad_ckpt": False,
+    },
+    "electra_base": {
+        "hf_name": "hfl/chinese-electra-180g-base-discriminator",
+        "arch_type": "encoder",
+        "ft_mode": "full",
+        "trust_remote_code": False,  # 102M 12L H=768 homologous Chinese RTD discriminator (Bridge-S ZH!)
+        "param_tag": "102M-12L-ELECTRA-Base-RTD-BridgeS",
+        "batch_size": 128,
+        "grad_accum": 1,
+        "eval_batch_size": 384,
+        "backbone_lr": 3.5e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 0.90,
+        "lora_r": 0,
+        "lora_alpha": 0,
+        "grad_ckpt": False,
+    },
+    "mmbert_small": {
+        "hf_name": "jhu-clsp/mmBERT-small",
+        "arch_type": "encoder",
+        "ft_mode": "full",
+        "trust_remote_code": False,  # 140M 22L H=384 1833-language ModernBERT encoder (Bridge-S Multilingual!)
+        "param_tag": "140M-22L-mmBERT-Small-BridgeS",
+        "batch_size": 128,
+        "grad_accum": 1,
+        "eval_batch_size": 384,
+        "backbone_lr": 4.0e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 0.92,
+        "lora_r": 0,
+        "lora_alpha": 0,
+        "grad_ckpt": False,
+    },
 }
 
 DEFAULT_MODELS_V140 = "electra_large,bge_m3,sensenova_loop_9b"
@@ -936,7 +1065,7 @@ class UniversalDualAxisSuperTeacherV140(nn.Module):
             if hasattr(cfg, "text_config") and hasattr(cfg.text_config, "use_cache"):
                 cfg.text_config.use_cache = False
             # Full-FT encoders MUST keep FP32 master weights (even if HF config.dtype is bfloat16, e.g. embeddinggemma-2!)
-            eff_load_dtype = load_dtype if ft_mode == "lora" else torch.float32
+            eff_load_dtype = load_dtype if ft_mode in ("lora", "hybrid_moe") else torch.float32
             self.encoder = _load_automodel_safe(
                 backbone_name_or_path,
                 cfg,
@@ -954,13 +1083,19 @@ class UniversalDualAxisSuperTeacherV140(nn.Module):
         except Exception:
             self._supports_use_cache = self.arch_type == "causal_lm"
 
-        if self.ft_mode == "lora":
+        if self.ft_mode in ("lora", "hybrid_moe"):
             self.lora_modules_count = inject_lora_v140(
                 self.encoder,
                 r=max(4, self.lora_r if not smoke_tiny else 8),
                 alpha=max(8, self.lora_alpha if not smoke_tiny else 16),
                 dropout=0.05,
             )
+            if self.ft_mode == "hybrid_moe":
+                # Keep routed MoE experts frozen in BF16, while unfreezing Norms + MoE Router/Gate for full routing adaptation!
+                for pname, p in self.encoder.named_parameters():
+                    pnl = pname.lower()
+                    if any(tok in pnl for tok in ("norm", "router", "mlp.gate.weight", "shared_expert_gate")):
+                        p.requires_grad_(True)
 
         self.h_dim = h_dim
         attn_mid = min(256, max(32, h_dim // 8))
@@ -1001,7 +1136,7 @@ class UniversalDualAxisSuperTeacherV140(nn.Module):
                 self.encoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             except TypeError:
                 self.encoder.gradient_checkpointing_enable()
-        if self.ft_mode == "lora":
+        if self.ft_mode in ("lora", "hybrid_moe"):
             if hasattr(self.encoder, "enable_input_require_grads"):
                 self.encoder.enable_input_require_grads()
             else:
@@ -1079,6 +1214,7 @@ class UniversalDualAxisSuperTeacherV140(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         pool_mask: torch.Tensor | None = None,
+        return_pooled: bool = False,
     ) -> dict[str, torch.Tensor]:
         if self._supports_use_cache:
             out = self.encoder(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
@@ -1090,11 +1226,14 @@ class UniversalDualAxisSuperTeacherV140(nn.Module):
         pr_h = self.promo_trunk(pooled)
         logit_promo = self.promo_head(pr_h).squeeze(-1)
         logit_sub4 = self.promo_sub4_head(pr_h)
-        return {
+        res = {
             "logit_ai": logit_ai,
             "logit_promo": logit_promo,
             "logit_sub4": logit_sub4,
         }
+        if return_pooled:
+            res["pooled"] = pooled
+        return res
 
 
 def build_optimizer_param_groups_v140(
@@ -1106,7 +1245,7 @@ def build_optimizer_param_groups_v140(
 ) -> list[dict[str, Any]]:
     """LLRD param groups for full-FT encoders OR clean LoRA/Head LR split for multi-billion LLMs."""
     no_decay = ("bias", "LayerNorm.weight", "LayerNorm.bias", "layer_norm", "norm.weight", "ln_s")
-    if model.ft_mode == "lora":
+    if model.ft_mode in ("lora", "hybrid_moe"):
         lora_decay, lora_nodecay, head_decay, head_nodecay = [], [], [], []
         for name, p in model.named_parameters():
             if not p.requires_grad:
