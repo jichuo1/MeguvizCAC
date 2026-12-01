@@ -527,7 +527,7 @@ def _run_teacher_stage(
     is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
     is_b300_tier = (device.type == "cuda") and (total_vram_gb >= 180.0)
     use_grad_ckpt = (not args.smoke_test) and bool(spec.get("grad_ckpt", False))
-    if is_b300_tier and key not in ("hunyuan_a13b_moe",):
+    if is_b300_tier and key not in ("hunyuan_a13b_moe", "qwen3_next_80b_a3b"):
         # B300 288GB holds <=40B activations without grad_ckpt -> instant +33% faster training!
         use_grad_ckpt = False
     if use_grad_ckpt:
@@ -537,6 +537,9 @@ def _run_teacher_stage(
     elif key == "hunyuan_a13b_moe":
         # 80.4B / 13B-active Chinese MoE (~161 GB BF16): B300 288GB leaves ~107 GB headroom!
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (16384, 128, 49152, 384, 128) if is_b300_tier else (3072, 24, 8192, 64, 128)
+    elif key == "qwen3_next_80b_a3b":
+        # 80.0B / 3B-active Hybrid DeltaNet MoE (~160 GB BF16): 4.3x lighter active compute than Hunyuan-13B -> huge B300 batches!
+        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (24576, 160, 65536, 512, 128) if is_b300_tier else (3072, 24, 8192, 64, 128)
     elif key in ("qwen35_35b_a3b", "qwen36_35b_a3b", "gemma4_26b_a4b"):
         # 26B-36B / 3-4B-act MoE (~52-72 GB BF16): enormous B300 headroom -> massive Tensor Core batches!
         if is_b300_tier:

@@ -32,8 +32,9 @@ V11_DATA_DIR="${V11_DATA_DIR:-${DATA_DIR}/v11_data}"
 V07_TOK="${V07_TOK:-${REPO_DIR}/models/bili_picky_bpe_12k.json}"
 
 # --- Feature & Performance Toggles ---
-RUN_STAGE0_NEW_MOES="${RUN_STAGE0_NEW_MOES:-1}"   # 1: Train Hunyuan-A13B (80B) + Qwen3.5-35B-A3B -> 16T 340B+
-RUN_STAGE1_MOE35B="${RUN_STAGE1_MOE35B:-1}"       # 1: Stage 1A Qwen3.5-35B-A3B hybrid_moe Ultra-Server
+RUN_STAGE0_NEW_MOES="${RUN_STAGE0_NEW_MOES:-1}"           # 1: Train Dual-80B (Hunyuan-80B + Qwen3-Next-80B) + Qwen3.5-35B -> 17T 420B+
+RUN_STAGE0_QWEN3_NEXT_80B="${RUN_STAGE0_QWEN3_NEXT_80B:-1}" # 1: Add Qwen/Qwen3-Next-80B-A3B-Instruct (80B/3B-act) alongside Hunyuan-80B!
+RUN_STAGE1_MOE35B="${RUN_STAGE1_MOE35B:-1}"               # 1: Stage 1A Qwen3.5-35B-A3B hybrid_moe Ultra-Server
 RUN_STAGE4_MMBERT="${RUN_STAGE4_MMBERT:-1}"       # 1: Stage 4B mmBERT-small 140M multilingual light bridge
 BUILD_PRO_RTD12="${BUILD_PRO_RTD12:-1}"           # 1: Build v2.0.0-Pro-RTD12 (<= 9.50 MiB) in PARALLEL with Nano!
 PRUNE_HF_CACHE="${PRUNE_HF_CACHE:-1}"             # 1: Free 161GB/72GB/16GB HF caches right after each giant stage!
@@ -192,8 +193,10 @@ S0_CKPT="${S0_DIR}/ckpts"
 mkdir -p "${S0_CKPT}"
 
 if [[ "${RUN_STAGE0_NEW_MOES}" == "1" ]]; then
-  # While Hunyuan-80B downloads/trains, prefetch Qwen3.5-35B-A3B in background (0s wait between Stage 0A and 0B!)
-  _prefetch_hf_bg "Qwen/Qwen3.5-35B-A3B"
+  # Stage 0A: Hunyuan-A13B (80.4B/13B-act). While it runs, prefetch Qwen3.5-35B-A3B (72GB) in background!
+  if [[ ! -f "${S0_CKPT}/v180_scores_hunyuan_a13b_moe.npz" ]]; then
+    _prefetch_hf_bg "Qwen/Qwen3.5-35B-A3B"
+  fi
   "${PY}" -m meguviz_cac.train_v180_superteacher \
     --master-train-pool "${MASTER_POOL}" \
     --cal-vidguard "${CAL_VIDGUARD}" \
@@ -202,12 +205,17 @@ if [[ "${RUN_STAGE0_NEW_MOES}" == "1" ]]; then
     --teachers "hunyuan_a13b_moe" \
     --epochs 1 --epoch-size 96000 --max-len 384 --head-len 256 \
     --resume --skip-export-pool
-  # Immediately free 161 GB Hunyuan-80B cache BEFORE running Qwen3.5-35B-A3B!
+  # Immediately free 161 GB Hunyuan-80B cache BEFORE downloading Qwen3-Next-80B!
   _prune_hf_repo "models--tencent--Hunyuan-A13B-Instruct"
 
-  # Ensure Qwen3.5-35B-A3B prefetch finished, then prefetch Stage 1B (Qwen3-Embedding-8B) while Qwen3.5-35B trains!
+  # Stage 0B: Qwen3.5-35B-A3B (already prefetched -> 0s wait!).
+  # While Qwen3.5-35B trains, prefetch Qwen3-Next-80B-A3B (160GB) in background (72+160=232GB <= 350GB)!
   _wait_all_prefetch
-  _prefetch_hf_bg "Qwen/Qwen3-Embedding-8B" "Qwen/Qwen3.5-2B"
+  if [[ "${RUN_STAGE0_QWEN3_NEXT_80B}" == "1" && ! -f "${S0_CKPT}/v180_scores_qwen3_next_80b_a3b.npz" ]]; then
+    _prefetch_hf_bg "Qwen/Qwen3-Next-80B-A3B-Instruct"
+  else
+    _prefetch_hf_bg "Qwen/Qwen3-Embedding-8B" "Qwen/Qwen3.5-2B"
+  fi
   "${PY}" -m meguviz_cac.train_v180_superteacher \
     --master-train-pool "${MASTER_POOL}" \
     --cal-vidguard "${CAL_VIDGUARD}" \
@@ -216,6 +224,22 @@ if [[ "${RUN_STAGE0_NEW_MOES}" == "1" ]]; then
     --teachers "qwen35_35b_a3b" \
     --epochs 1 --epoch-size 96000 --max-len 384 --head-len 256 \
     --resume --skip-export-pool
+
+  # Stage 0C: Qwen3-Next-80B-A3B-Instruct (Dual-80B Supreme Super-Teacher Array with Hunyuan-80B!)
+  if [[ "${RUN_STAGE0_QWEN3_NEXT_80B}" == "1" ]]; then
+    _wait_all_prefetch
+    "${PY}" -m meguviz_cac.train_v180_superteacher \
+      --master-train-pool "${MASTER_POOL}" \
+      --cal-vidguard "${CAL_VIDGUARD}" \
+      --out-dir "${S0_DIR}" \
+      --ckpt-dir "${S0_CKPT}" \
+      --teachers "qwen3_next_80b_a3b" \
+      --epochs 1 --epoch-size 96000 --max-len 384 --head-len 256 \
+      --resume --skip-export-pool
+    # Immediately free 160 GB Qwen3-Next-80B cache, then prefetch Stage 1B/2 (Qwen3-Emb-8B + Qwen3.5-2B)!
+    _prune_hf_repo "models--Qwen--Qwen3-Next-80B-A3B-Instruct"
+    _prefetch_hf_bg "Qwen/Qwen3-Embedding-8B" "Qwen/Qwen3.5-2B"
+  fi
 fi
 
 CKPT_DIRS_ARGS=(--ckpt-dirs "${S0_CKPT}")

@@ -400,6 +400,22 @@ SUPERTEACHER_BACKBONES_V140: dict[str, dict[str, Any]] = {
         "lora_alpha": 96,
         "grad_ckpt": True,
     },
+    "qwen3_next_80b_a3b": {
+        "hf_name": "Qwen/Qwen3-Next-80B-A3B-Instruct",
+        "arch_type": "causal_lm",
+        "ft_mode": "lora",
+        "trust_remote_code": False,  # Native transformers 5.x `qwen3_next` (80B total / 3B active Hybrid DeltaNet+MoE!)
+        "param_tag": "80.0B-3BAct-48L-Qwen3-Next-DeltaNet-MoE",
+        "batch_size": 32,
+        "grad_accum": 4,
+        "eval_batch_size": 192,
+        "backbone_lr": 6.5e-5,
+        "head_lr": 2.5e-4,
+        "llrd": 1.0,
+        "lora_r": 48,
+        "lora_alpha": 96,
+        "grad_ckpt": True,
+    },
     "qwen35_35b_a3b": {
         "hf_name": "Qwen/Qwen3.5-35B-A3B",
         "arch_type": "causal_lm",
