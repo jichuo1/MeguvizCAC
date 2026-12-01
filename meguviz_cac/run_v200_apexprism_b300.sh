@@ -28,10 +28,12 @@ RUN_STAGE0_NEW_MOES="${RUN_STAGE0_NEW_MOES:-1}"   # 1: Train Hunyuan-A13B (80B) 
 RUN_STAGE1_MOE35B="${RUN_STAGE1_MOE35B:-1}"       # 1: Stage 1A Qwen3.5-35B-A3B hybrid_moe Ultra-Server
 RUN_STAGE4_MMBERT="${RUN_STAGE4_MMBERT:-1}"       # 1: Stage 4B mmBERT-small 140M multilingual light bridge
 BUILD_PRO_RTD12="${BUILD_PRO_RTD12:-1}"           # 1: Also build v2.0.0-Pro-RTD12 (<= 9.50 MiB, 12L ELECTRA)
+PRUNE_HF_CACHE="${PRUNE_HF_CACHE:-1}"             # 1: Free 161GB/72GB/16GB HF hub caches right after each giant stage finishes!
 PY="${PY:-python3}"
 
 export HF_HOME="${HF_CACHE}"
 export HF_HUB_CACHE="${HF_CACHE}/hub"
+export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 export TOKENIZERS_PARALLELISM=false
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 
@@ -40,11 +42,23 @@ cd "${REPO_DIR}"
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
-# Auto-install lightweight export/eval dependencies on fresh Vast.ai / B300 containers
-if ! "${PY}" -c "import onnx, onnxruntime, onnxscript, tokenizers, scipy, sklearn" >/dev/null 2>&1; then
-  echo "[v2.0-ApexPrism] Installing missing lightweight deps (onnx, onnxruntime, onnxscript, tokenizers, scipy, scikit-learn)..."
-  pip install -q onnx onnxruntime onnxscript tokenizers scipy scikit-learn
+# Auto-install/upgrade lightweight deps + transformers >= 5.22 + hf_transfer on external rented Linux B300 containers
+if ! "${PY}" -c "
+import onnx, onnxruntime, onnxscript, tokenizers, scipy, sklearn, transformers
+v = tuple(int(x) for x in transformers.__version__.split('.')[:2])
+assert v >= (5, 22), f'Need transformers >= 5.22, got {transformers.__version__}'
+" >/dev/null 2>&1; then
+  echo "[v2.0-ApexPrism] Installing/upgrading transformers>=5.22, hf_transfer, onnx, onnxruntime, tokenizers..."
+  pip install -q -U "transformers>=5.22.0" hf_transfer accelerate safetensors onnx onnxruntime onnxscript tokenizers scipy scikit-learn
 fi
+
+_prune_hf_repo() {
+  local repo_dir_name="$1"
+  if [[ "${PRUNE_HF_CACHE}" == "1" ]] && [[ -d "${HF_HUB_CACHE}/${repo_dir_name}" ]]; then
+    echo "[v2.0-DiskGuard] Pruning finished HF cache ${repo_dir_name}..."
+    rm -rf "${HF_HUB_CACHE}/${repo_dir_name}"
+  fi
+}
 
 echo "================================================================================"
 echo "[v2.0-ApexPrism B300] Environment & Hardware Preflight"
@@ -112,6 +126,8 @@ if [[ "${RUN_STAGE0_NEW_MOES}" == "1" ]]; then
     --teachers "hunyuan_a13b_moe,qwen35_35b_a3b" \
     --epochs 1 --epoch-size 96000 --max-len 384 --head-len 256 \
     --resume --skip-export-pool
+  # Hunyuan-80B (~161 GB) is no longer needed after Stage 0 .npz scores are saved!
+  _prune_hf_repo "models--tencent--Hunyuan-A13B-Instruct"
 fi
 
 CKPT_DIRS_ARGS=(--ckpt-dirs "${S0_CKPT}")
@@ -156,6 +172,8 @@ if [[ "${RUN_STAGE1_MOE35B}" == "1" ]]; then
   S1_ANCHORS+=("${S1_DIR}/stage1a_ultra_35b_a3b_scores.npz")
   S1B_IN_POOL="${S1_DIR}/stage1a_ultra_35b_a3b_pool.jsonl.gz"
   S1B_IN_EMB_ARGS=(--in-emb64-npy "${S1_DIR}/stage1a_ultra_35b_a3b_emb64.npy")
+  # Free 72 GB Qwen3.5-35B-A3B HF cache before loading 8B Full-FT
+  _prune_hf_repo "models--Qwen--Qwen3.5-35B-A3B"
 fi
 
 S1B_MINE_ARGS=()
@@ -184,6 +202,7 @@ fi
 S1_POOL="${S1_DIR}/stage1b_ultra_qwen3_emb_8b_pool.jsonl.gz"
 S1_EMB="${S1_DIR}/stage1b_ultra_qwen3_emb_8b_emb64.npy"
 S1_ANCHORS+=("${S1_DIR}/stage1b_ultra_qwen3_emb_8b_scores.npz")
+_prune_hf_repo "models--Qwen--Qwen3-Embedding-8B"
 
 # ------------------------------------------------------------------------------
 # Stage 2: Bridge-L (~1.80B Full-FT Hybrid DeltaNet: Qwen/Qwen3.5-2B)
