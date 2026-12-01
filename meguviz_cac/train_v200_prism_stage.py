@@ -639,8 +639,8 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
     is_b300 = vram_gb >= 180.0
-    if args.grad_ckpt is None and is_b300 and args.backbone not in ("hunyuan_a13b_moe", "qwen3_next_80b_a3b", "gemma4_31b", "seed_oss_36b"):
-        # B300 288GB fits activations without grad_ckpt up to 36B MoE / 12B Full-FT -> instant +33% compute gain!
+    if args.grad_ckpt is None and is_b300 and args.backbone in ("bge_m3", "electra_base", "mmbert_small", "embeddinggemma_2"):
+        # B300 288GB fits activations without grad_ckpt cleanly on <=568M bidirectional encoders; >=1.8B Full-FT / DeltaNet / MoE keep grad_ckpt=True!
         use_grad_ckpt = False
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")

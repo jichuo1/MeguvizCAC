@@ -329,7 +329,7 @@ if [[ "${RUN_STAGE1_MOE35B}" == "1" ]]; then
   "${PY}" -m meguviz_cac.train_v200_prism_stage \
     --stage-name "stage1a_ultra_35b_a3b" \
     --backbone "qwen35_35b_a3b" \
-    --ft-mode "hybrid_moe" --lora-r 128 --prefetch-workers 4 \
+    --ft-mode "hybrid_moe" --lora-r 128 --grad-ckpt --prefetch-workers 4 \
     --in-pool "${S0_POOL}" \
     --cal-vidguard "${CAL_VIDGUARD}" \
     --stage0-z-matrix "${S0_ZMAT}" \
@@ -359,7 +359,7 @@ fi
 "${PY}" -m meguviz_cac.train_v200_prism_stage \
   --stage-name "stage1b_ultra_qwen3_emb_8b" \
   --backbone "qwen3_embedding_8b" \
-  --ft-mode "full" --backbone-lr 1.6e-5 --head-lr 2.0e-4 --llrd 0.92 \
+  --ft-mode "full" --backbone-lr 1.6e-5 --head-lr 2.0e-4 --llrd 0.92 --grad-ckpt \
   --prefetch-workers 4 \
   --in-pool "${S1B_IN_POOL}" \
   --cal-vidguard "${CAL_VIDGUARD}" \
@@ -386,7 +386,7 @@ S2_DIR="${WORK_DIR}/stage2_bridge_2b"
 "${PY}" -m meguviz_cac.train_v200_prism_stage \
   --stage-name "stage2_bridge_qwen35_2b" \
   --backbone "qwen35_2b" \
-  --ft-mode "full" --backbone-lr 2.2e-5 --head-lr 2.5e-4 --llrd 0.92 --prefetch-workers 4 \
+  --ft-mode "full" --backbone-lr 2.2e-5 --head-lr 2.5e-4 --llrd 0.92 --grad-ckpt --prefetch-workers 4 \
   --in-pool "${S1_POOL}" \
   --cal-vidguard "${CAL_VIDGUARD}" \
   --stage0-z-matrix "${S0_ZMAT}" \
