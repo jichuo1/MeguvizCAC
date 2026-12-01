@@ -256,6 +256,39 @@ ARCH_PRESETS_V180: dict[str, dict[str, Any]] = {
         "r0_b2": 32768,
         "r0_b3": 16384,
     },
+    # Ultimate Harvest `v1.8.3-RTD6-Pro`:
+    # Exact Full `48K/32K R0-Turbo v2` (reuses `shared_r0_v1.8.3_turbo.pt`, v3-hard=0.8247!)
+    # + ALL 6 Pretrained `ELECTRA-180G-Small` RTD Layers (0..5, gs=128 FFN, V=6000 W4)
+    # + Full Looped MesosphereCore (D=1, T1..T4, FFN=320 W4) + W4 Coda + B2b + M6/M7 + DynaSeam-v2 (~4.82 MiB <= 5.00 MiB)!
+    "rtd6pro": {
+        "dim": 256,
+        "ffn_dim": 320,
+        "prelude_ffn": 1024,
+        "prelude_layers": 6,
+        "prelude_global_se": False,
+        "rtd_stem": True,
+        "rtd_heads": 4,
+        "rtd_ffn_gs": 128,
+        "rtd_emb_gs": 128,
+        "rtd_pos_w4": True,
+        "coda_w4": True,
+        "core_w4": True,
+        "num_heads": 4,
+        "d_kv": 128,
+        "kv_heads": 4,
+        "n_slow": 4,
+        "n_pros": 2,
+        "n_def": 2,
+        "n_span": 4,
+        "core_depth": 1,
+        "word_emb_dim": 128,
+        "engram_buckets": 1024,
+        "r0_hid": 160,
+        "r0_d_emb": 24,
+        "r0_stages": 2,
+        "r0_b2": 49152,
+        "r0_b3": 32768,
+    },
 }
 
 
@@ -279,6 +312,7 @@ class PadExactRTDTransformerBlockV182(nn.Module):
         ffn_dim: int = 1024,
         bits: int = 4,
         group_size: int = 64,
+        ffn_group_size: int | None = None,
         eps: float = 1e-12,
     ) -> None:
         super().__init__()
@@ -286,14 +320,15 @@ class PadExactRTDTransformerBlockV182(nn.Module):
         self.num_heads = int(num_heads)
         self.head_dim = self.dim // self.num_heads
         self.ffn_dim = int(ffn_dim)
+        f_gs = int(ffn_group_size) if ffn_group_size is not None else int(group_size)
 
         self.q_proj = QuantLinearV130(self.dim, self.dim, bias=True, bits=bits, group_size=group_size)
         self.k_proj = QuantLinearV130(self.dim, self.dim, bias=True, bits=bits, group_size=group_size)
         self.v_proj = QuantLinearV130(self.dim, self.dim, bias=True, bits=bits, group_size=group_size)
         self.o_proj = QuantLinearV130(self.dim, self.dim, bias=True, bits=bits, group_size=group_size)
         self.attn_ln = nn.LayerNorm(self.dim, eps=eps)
-        self.ffn_up = QuantLinearV130(self.dim, self.ffn_dim, bias=True, bits=bits, group_size=group_size)
-        self.ffn_down = QuantLinearV130(self.ffn_dim, self.dim, bias=True, bits=bits, group_size=group_size)
+        self.ffn_up = QuantLinearV130(self.dim, self.ffn_dim, bias=True, bits=bits, group_size=f_gs)
+        self.ffn_down = QuantLinearV130(self.ffn_dim, self.dim, bias=True, bits=bits, group_size=f_gs)
         self.ffn_ln = nn.LayerNorm(self.dim, eps=eps)
 
     def forward(self, x: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
@@ -977,9 +1012,10 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
         )
         self.apd_exit_head = APDv2ExitHeadV180()
 
-        # Stage 1: Either Pretrained ELECTRA-180G-Small RTD Stem (`arch="rtd"`) OR Factorized BPE + DWConv Prelude!
+        # Stage 1: Either Pretrained ELECTRA-180G-Small RTD Stem (`arch in {"rtd","rtd6","rtd6pro"}`) OR Factorized BPE + DWConv Prelude!
         if self.use_rtd_stem:
-            self.word_emb_a = QuantEmbeddingV130(vocab_size, self.word_emb_dim, bits=4, padding_idx=0, group_size=64)
+            emb_gs = int(cfg.get("rtd_emb_gs", 64))
+            self.word_emb_a = QuantEmbeddingV130(vocab_size, self.word_emb_dim, bits=4, padding_idx=0, group_size=emb_gs)
             self.rtd_pos_emb = nn.Parameter(torch.randn(1, max_len, self.word_emb_dim) * 0.02)
             self.rtd_emb_ln = nn.LayerNorm(self.word_emb_dim, eps=1e-12)
             self.word_emb_p = QuantLinearV130(self.word_emb_dim, D, bias=True, bits=8)
@@ -1012,9 +1048,11 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
             self.disc_pr_gate = nn.Parameter(torch.tensor(0.25))
 
         if self.use_rtd_stem:
+            ffn_gs = int(cfg.get("rtd_ffn_gs", 64))
             self.prelude_blocks = nn.ModuleList([
                 PadExactRTDTransformerBlockV182(
-                    dim=D, num_heads=self.rtd_heads, ffn_dim=int(cfg["prelude_ffn"]), bits=4, group_size=64, eps=1e-12
+                    dim=D, num_heads=self.rtd_heads, ffn_dim=int(cfg["prelude_ffn"]),
+                    bits=4, group_size=64, ffn_group_size=ffn_gs, eps=1e-12,
                 )
                 for _ in range(int(cfg["prelude_layers"]))
             ])
@@ -1038,6 +1076,7 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
         self.m6_script_gate = nn.Linear(M7_SURF_DIM_V170, 32)
 
         # Stage 2: `DreamCore_180^Prime`
+        core_w8_eff = self.lardo_w8_core and (not bool(cfg.get("core_w4", False)))
         self.core = MesosphereLoopCoreV180(
             dim=D, ffn_dim=int(cfg["ffn_dim"]), num_heads=int(cfg["num_heads"]),
             d_kv=int(cfg["d_kv"]), kv_heads=int(cfg["kv_heads"]),
@@ -1045,7 +1084,7 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
             core_depth=int(cfg["core_depth"]), use_ar_uloop=self.use_ar_uloop,
             use_step_lora=self.use_step_lora, step_lora_r=self.step_lora_r,
             use_delta_rule=self.use_delta_rule, delta_rule_dim=DELTA_RULE_DIM_V170,
-            r_cap=SLOT_R_CAP_V160, lardo_w8_core=self.lardo_w8_core,
+            r_cap=SLOT_R_CAP_V160, lardo_w8_core=core_w8_eff,
         )
 
         # Per-Modality Pre-Concat LayerNorms (eliminates 81x static blowout!)
@@ -1721,7 +1760,7 @@ def _quant_spec_map_v180(model: MeguvizV180MesospherePrimeModel) -> dict[str, tu
         "core.sketch_P": ("w8", 0),
     }
     if model.use_rtd_stem:
-        spec["rtd_pos_emb"] = ("w8", 0)
+        spec["rtd_pos_emb"] = ("w4", 64) if bool(model.cfg.get("rtd_pos_w4", False)) else ("w8", 0)
     else:
         spec["pos_emb"] = ("w8", 0) if model.lardo_w8_core else ("w4", 32)
     if model.b2b_hopfield is not None:
