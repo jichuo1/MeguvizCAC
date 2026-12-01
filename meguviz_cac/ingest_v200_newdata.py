@@ -32,16 +32,19 @@ from .v150_heaven_loop import canonicalize_zero_pii_v150
 
 
 _TEXT_KEYS = ("text", "content", "message", "comment", "body", "raw_text")
-_AI_KEYS = ("y_ai", "label_ai", "is_ai", "ai_label", "label")
-_PR_KEYS = ("y_pr", "label_promo", "is_promo", "promo_label", "y_promo")
+_AI_KEYS = ("y_ai", "eff_ai_score", "ai_score", "label_ai", "is_ai", "ai_label", "label")
+_PR_KEYS = ("y_pr", "eff_promo_score", "promo_score", "label_promo", "is_promo", "promo_label", "y_promo")
 _VID_KEYS = ("video_id", "aid", "bvid", "oid", "group_id")
 
 _TIER_RANK = {
     "T0_DIAMOND_GOLD": 4,
     "T0_GOLD": 3,
+    "T1_VERIFIED_CLEAN": 2,
     "T1_REAL": 2,
     "T1": 1,
+    "T2_SOFT_COMMITTEE12": 0,
     "T2_UNLABELED": 0,
+    "T2_SOFT_MIDBAND": -1,
 }
 
 
@@ -49,15 +52,21 @@ def _norm_key(text: str) -> str:
     return " ".join(str(text or "").lower().split())
 
 
-def _parse_binary_label(val: Any) -> float | None:
+def _parse_binary_label(val: Any, key: str = "") -> float | None:
+    """Parse binary/continuous label in [0, 1] OR 0..100 forensic score (`*_score` or > 1.0)."""
     if val is None or val == "":
         return None
     if isinstance(val, bool):
         return 1.0 if val else 0.0
+    is_pct_key = str(key or "").lower().endswith("_score")
     if isinstance(val, (int, float)):
         fv = float(val)
+        if is_pct_key and 0.0 <= fv <= 100.0:
+            return round(fv / 100.0, 4)
         if 0.0 <= fv <= 1.0:
             return fv
+        if 1.0 < fv <= 100.0:
+            return round(fv / 100.0, 4)
         return None
     s = str(val).strip().lower()
     if s in ("1", "true", "yes", "ai", "bot", "llm", "pos", "positive", "promo", "ad"):
@@ -66,7 +75,13 @@ def _parse_binary_label(val: Any) -> float | None:
         return 0.0
     try:
         fv = float(s)
-        return fv if (0.0 <= fv <= 1.0) else None
+        if is_pct_key and 0.0 <= fv <= 100.0:
+            return round(fv / 100.0, 4)
+        if 0.0 <= fv <= 1.0:
+            return fv
+        if 1.0 < fv <= 100.0:
+            return round(fv / 100.0, 4)
+        return None
     except Exception:
         return None
 
@@ -76,6 +91,35 @@ def _extract_first(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
         if k in row and row[k] is not None and row[k] != "":
             return row[k]
     return None
+
+
+def _extract_first_with_key(row: dict[str, Any], keys: tuple[str, ...]) -> tuple[Any, str]:
+    for k in keys:
+        if k in row and row[k] is not None and row[k] != "":
+            return row[k], k
+    return None, ""
+
+
+def _is_midband_or_non_verifiable(row: dict[str, Any], ya: float | None) -> bool:
+    tier = str(row.get("epistemic_tier") or row.get("tier") or "")
+    c_status = str(row.get("consensus_status") or "")
+    if tier == "T2_SOFT_MIDBAND" or c_status == "midband_uncertain":
+        return True
+    if row.get("text_only_verifiable") is False:
+        return True
+    if ya is not None and (0.30 < ya < 0.70):
+        return True
+    return False
+
+
+def _is_eval_or_canary_row(row: dict[str, Any]) -> bool:
+    if bool(row.get("is_eval_frozen")):
+        return True
+    if str(row.get("epistemic_tier") or row.get("tier") or "") == "T3_QUARANTINE":
+        return True
+    if str(row.get("kind") or "").startswith("canary_"):
+        return True
+    return False
 
 
 def _expand_paths(inputs: list[Path] | None) -> list[Path]:
@@ -167,6 +211,13 @@ def main() -> None:
     ap.add_argument("--base-pool", type=Path, required=True, help="Existing 14T base distill pool (v182_superteacher_14t_mined_pool.jsonl.gz)")
     ap.add_argument("--cal-vidguard", type=Path, required=True, help="Authoritative video-guarded calibration/cert pack (v180_cal_vidguard_40k.jsonl.gz)")
     ap.add_argument("--new-labeled", type=Path, nargs="*", default=[], help="Optional newly produced labeled file(s) or dir(s)")
+    ap.add_argument(
+        "--override-verdicts",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="Optional authoritative committee override file(s)/dir(s) (e.g. v184 3-judge clean verdicts: supports forced flips, T2_SOFT_MIDBAND demotions, and poisoned old-teacher logit purges)",
+    )
     ap.add_argument("--new-unlabeled", type=Path, nargs="*", default=[], help="Optional newly produced unlabeled comment file(s) or dir(s)")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--default-new-tier", type=str, default="T0_DIAMOND_GOLD", help="Default tier for newly ingested labeled rows if unspecified")
@@ -220,6 +271,18 @@ def main() -> None:
         "new_labeled_upgraded_existing": 0,
         "new_labeled_blocked_leak": 0,
         "new_labeled_skipped_invalid": 0,
+        "override_read": 0,
+        "override_applied_existing": 0,
+        "override_added_new": 0,
+        "override_demoted_midband": 0,
+        "override_flipped_ai_0to1": 0,
+        "override_flipped_ai_1to0": 0,
+        "override_flipped_pr_0to1": 0,
+        "override_flipped_pr_1to0": 0,
+        "override_purged_poisoned_t_ai": 0,
+        "override_purged_poisoned_t_pr": 0,
+        "override_blocked_leak": 0,
+        "override_skipped_invalid": 0,
         "new_unlabeled_read": 0,
         "new_unlabeled_kept": 0,
         "new_unlabeled_blocked_leak": 0,
@@ -236,23 +299,26 @@ def main() -> None:
         if len(txt) < args.min_chars:
             continue
         cl = canonicalize_zero_pii_v150(txt)[0]
-        sh = str(r.get("sha16") or text_sha16_v140(cl))
+        raw_sh = str(r.get("sha16") or "").strip()
+        can_sh = text_sha16_v140(cl)
         nk = _norm_key(cl)
         vid = str(_extract_first(r, _VID_KEYS) or "").strip()
-        if sh in blocked_sha or nk in blocked_norm or (vid and vid in blocked_vid):
+        if (raw_sh and raw_sh in blocked_sha) or can_sh in blocked_sha or nk in blocked_norm or (vid and vid in blocked_vid):
             stats["base_blocked_leak"] += 1
             continue
-        if sh in sha_to_idx or nk in norm_to_idx:
+        if (raw_sh and raw_sh in sha_to_idx) or can_sh in sha_to_idx or nk in norm_to_idx:
             stats["base_dedup"] += 1
             continue
         rec = dict(r)
         rec["text"] = cl
-        rec["sha16"] = sh
+        rec["sha16"] = can_sh
         rec["regime"] = _regime_tag(cl)
         rec.setdefault("data_wave", "v182_14t_base")
         idx = len(master_rows)
         master_rows.append(rec)
-        sha_to_idx[sh] = idx
+        sha_to_idx[can_sh] = idx
+        if raw_sh and raw_sh != can_sh:
+            sha_to_idx[raw_sh] = idx
         norm_to_idx[nk] = idx
         stats["base_kept"] += 1
         regime_counts[rec["regime"]] += 1
@@ -262,6 +328,9 @@ def main() -> None:
     for lf in labeled_files:
         for r in _iter_records(lf):
             stats["new_labeled_read"] += 1
+            if _is_eval_or_canary_row(r):
+                stats["new_labeled_blocked_leak"] += 1
+                continue
             txt = str(_extract_first(r, _TEXT_KEYS) or "").strip()
             if len(txt) < args.min_chars:
                 stats["new_labeled_skipped_invalid"] += 1
@@ -277,24 +346,36 @@ def main() -> None:
                 stats["new_labeled_blocked_leak"] += 1
                 continue
 
-            ya = _parse_binary_label(_extract_first(r, _AI_KEYS))
-            yp = _parse_binary_label(_extract_first(r, _PR_KEYS))
+            ya_raw, ya_k = _extract_first_with_key(r, _AI_KEYS)
+            yp_raw, yp_k = _extract_first_with_key(r, _PR_KEYS)
+            ya = _parse_binary_label(ya_raw, ya_k)
+            yp = _parse_binary_label(yp_raw, yp_k)
             if ya is None and yp is None:
                 stats["new_labeled_skipped_invalid"] += 1
                 continue
 
-            tier = str(r.get("tier") or args.default_new_tier)
+            is_mid = _is_midband_or_non_verifiable(r, ya)
+            tier = "T2_SOFT_MIDBAND" if is_mid else str(r.get("epistemic_tier") or r.get("tier") or args.default_new_tier)
             origin = str(r.get("origin_type") or args.default_new_origin)
-            src = str(r.get("eff_ai_source") or r.get("source") or f"{args.default_new_source}:{lf.stem}")
-            tw = float(r.get("trust_weight", 1.15 if tier == "T0_DIAMOND_GOLD" else 1.0))
-            hw = float(r["hard_w"]) if ("hard_w" in r and r["hard_w"] is not None) else 1.0
+            src = str(r.get("eff_ai_source") or r.get("source_tag") or r.get("source") or f"{args.default_new_source}:{lf.stem}")
+            tw = 0.55 if is_mid else float(r.get("trust_weight", 1.15 if tier == "T0_DIAMOND_GOLD" else 1.0))
+            hw = 0.0 if is_mid else (float(r["hard_w"]) if ("hard_w" in r and r["hard_w"] is not None) else 1.0)
 
             existing_idx = sha_to_idx.get(sh, norm_to_idx.get(nk, -1))
             if existing_idx >= 0:
                 old = master_rows[existing_idx]
                 old_rank = _TIER_RANK.get(str(old.get("tier", "T1")), 1)
                 new_rank = _TIER_RANK.get(tier, 1)
-                if new_rank >= old_rank:
+                if is_mid:
+                    # Demote ambiguous / Track-B non-verifiable row to soft-KD only (`hard_w=0.0`)
+                    old["tier"] = "T2_SOFT_MIDBAND"
+                    old["has_ai"] = 0.0
+                    old["has_pr"] = 0.0
+                    old["hard_w"] = 0.0
+                    old["trust_weight"] = 0.55
+                    old["upgraded_by_v200"] = src
+                    stats["new_labeled_upgraded_existing"] += 1
+                elif new_rank >= old_rank:
                     # Preserve ALL existing 14-teacher `t_ai_*` / `t_pr_*` / `h7_*` columns while upgrading gold label!
                     if ya is not None:
                         old["y_ai"] = ya
@@ -313,10 +394,10 @@ def main() -> None:
                 "text": cl,
                 "sha16": sh,
                 "video_id": vid,
-                "y_ai": ya if ya is not None else 0.0,
-                "has_ai": 1.0 if ya is not None else 0.0,
-                "y_pr": yp if yp is not None else 0.0,
-                "has_pr": 1.0 if yp is not None else 0.0,
+                "y_ai": 0.0 if is_mid else (ya if ya is not None else 0.0),
+                "has_ai": 0.0 if is_mid else (1.0 if ya is not None else 0.0),
+                "y_pr": 0.0 if is_mid else (yp if yp is not None else 0.0),
+                "has_pr": 0.0 if is_mid else (1.0 if yp is not None else 0.0),
                 "tier": tier,
                 "origin_type": origin,
                 "eff_ai_source": src,
@@ -338,6 +419,143 @@ def main() -> None:
             stats["new_labeled_added"] += 1
             regime_counts[rec["regime"]] += 1
             if args.smoke_test and stats["new_labeled_added"] >= 64:
+                break
+
+    # 3B. Authoritative Committee Override Pass (e.g. v184 3-Judge Consensus Verdicts)
+    #     - Force-updates colliding T0/T1/T2 rows regardless of old tier
+    #     - Demotes `T2_SOFT_MIDBAND` / Track-B non-verifiable rows cleanly to `hard_w=0.0, has_ai=0.0, has_pr=0.0`
+    #     - Purges ONLY contradicted old `t_ai_*` / `t_pr_*` teacher logits on flipped rows so Stage-0 B300 MoEs
+    #       re-score them cleanly without re-injecting poisoned old-label logits (preserves 14T where teachers agreed!)
+    override_files = _expand_paths(args.override_verdicts)
+    for ovf in override_files:
+        for r in _iter_records(ovf):
+            stats["override_read"] += 1
+            if _is_eval_or_canary_row(r):
+                stats["override_blocked_leak"] += 1
+                continue
+            txt = str(_extract_first(r, _TEXT_KEYS) or "").strip()
+            if len(txt) < args.min_chars:
+                stats["override_skipped_invalid"] += 1
+                continue
+            cl = canonicalize_zero_pii_v150(txt)[0]
+            if len(cl) < args.min_chars:
+                stats["override_skipped_invalid"] += 1
+                continue
+            sh = text_sha16_v140(cl)
+            nk = _norm_key(cl)
+            vid = str(_extract_first(r, _VID_KEYS) or "").strip()
+            if sh in blocked_sha or nk in blocked_norm or (vid and vid in blocked_vid):
+                stats["override_blocked_leak"] += 1
+                continue
+
+            ya_raw, ya_k = _extract_first_with_key(r, _AI_KEYS)
+            yp_raw, yp_k = _extract_first_with_key(r, _PR_KEYS)
+            ya = _parse_binary_label(ya_raw, ya_k)
+            yp = _parse_binary_label(yp_raw, yp_k)
+            if ya is None and yp is None:
+                stats["override_skipped_invalid"] += 1
+                continue
+
+            is_mid = _is_midband_or_non_verifiable(r, ya)
+            src = str(r.get("eff_ai_source") or r.get("source_tag") or f"v200_override:{ovf.stem}")
+            c_status = str(r.get("consensus_status") or "")
+            default_tw = 1.35 if c_status == "2of2_unanimous" else (1.30 if c_status == "3judge_majority" else 1.30)
+            tw = 0.55 if is_mid else float(r.get("trust_weight") or default_tw)
+            tier = "T2_SOFT_MIDBAND" if is_mid else "T0_DIAMOND_GOLD"
+            origin = str(r.get("origin_type") or args.default_new_origin)
+
+            existing_idx = sha_to_idx.get(sh, norm_to_idx.get(nk, -1))
+            if existing_idx >= 0:
+                old = master_rows[existing_idx]
+                if is_mid:
+                    old["tier"] = "T2_SOFT_MIDBAND"
+                    old["has_ai"] = 0.0
+                    old["has_pr"] = 0.0
+                    old["hard_w"] = 0.0
+                    old["trust_weight"] = 0.55
+                    old["upgraded_by_v200"] = src
+                    stats["override_demoted_midband"] += 1
+                    stats["override_applied_existing"] += 1
+                    continue
+
+                old_ha = float(old.get("has_ai", 0.0)) >= 0.5
+                old_ya = float(old.get("y_ai", 0.0))
+                old_hp = float(old.get("has_pr", 0.0)) >= 0.5
+                old_yp = float(old.get("y_pr", 0.0))
+
+                if ya is not None:
+                    if old_ha and old_ya < 0.5 and ya >= 0.5:
+                        stats["override_flipped_ai_0to1"] += 1
+                    elif old_ha and old_ya >= 0.5 and ya < 0.5:
+                        stats["override_flipped_ai_1to0"] += 1
+                    # Check if old 14T logits actively contradict the authoritative 3-judge gold verdict
+                    t_ai_vals = [float(v) for k, v in old.items() if k.startswith("t_ai_") and k not in ("t_ai_ens", "t_ai_14t") and v is not None]
+                    if not t_ai_vals and old.get("t_ai_ens") is not None:
+                        t_ai_vals = [float(old["t_ai_ens"])]
+                    if t_ai_vals:
+                        t_ai_mean = sum(t_ai_vals) / len(t_ai_vals)
+                        if (ya >= 0.70 and t_ai_mean < 0.0) or (ya <= 0.30 and t_ai_mean > 0.0):
+                            for tk_del in [k for k in list(old.keys()) if k.startswith("t_ai_")]:
+                                old.pop(tk_del, None)
+                            old["override_purged_old_t_ai"] = 1
+                            stats["override_purged_poisoned_t_ai"] += 1
+                    old["y_ai"] = ya
+                    old["has_ai"] = 1.0
+
+                if yp is not None:
+                    if old_hp and old_yp < 0.5 and yp >= 0.5:
+                        stats["override_flipped_pr_0to1"] += 1
+                    elif old_hp and old_yp >= 0.5 and yp < 0.5:
+                        stats["override_flipped_pr_1to0"] += 1
+                    t_pr_vals = [float(v) for k, v in old.items() if k.startswith("t_pr_") and k not in ("t_pr_ens", "t_pr_14t") and v is not None]
+                    if not t_pr_vals and old.get("t_pr_ens") is not None:
+                        t_pr_vals = [float(old["t_pr_ens"])]
+                    if t_pr_vals:
+                        t_pr_mean = sum(t_pr_vals) / len(t_pr_vals)
+                        if (yp >= 0.70 and t_pr_mean < 0.0) or (yp <= 0.30 and t_pr_mean > 0.0):
+                            for tk_del in [k for k in list(old.keys()) if k.startswith("t_pr_")]:
+                                old.pop(tk_del, None)
+                            old["override_purged_old_t_pr"] = 1
+                            stats["override_purged_poisoned_t_pr"] += 1
+                    old["y_pr"] = yp
+                    old["has_pr"] = 1.0
+
+                old["tier"] = tier
+                old["hard_w"] = 1.0
+                old["trust_weight"] = max(float(old.get("trust_weight", 1.0)), tw)
+                old["eff_ai_source"] = src
+                old["upgraded_by_v200"] = src
+                stats["override_applied_existing"] += 1
+                continue
+
+            # Net-new override row (not in base_pool)
+            rec = {
+                "text": cl,
+                "sha16": sh,
+                "video_id": vid,
+                "y_ai": 0.0 if is_mid else (ya if ya is not None else 0.0),
+                "has_ai": 0.0 if is_mid else (1.0 if ya is not None else 0.0),
+                "y_pr": 0.0 if is_mid else (yp if yp is not None else 0.0),
+                "has_pr": 0.0 if is_mid else (1.0 if yp is not None else 0.0),
+                "tier": tier,
+                "origin_type": origin,
+                "eff_ai_source": src,
+                "trust_weight": tw,
+                "hard_w": 0.0 if is_mid else 1.0,
+                "era5": int(r.get("era5", -1)),
+                "sub4": int(r.get("sub4", -1)),
+                "regime": _regime_tag(cl),
+                "data_wave": "v200_override_midband" if is_mid else "v200_override_gold",
+            }
+            idx = len(master_rows)
+            master_rows.append(rec)
+            sha_to_idx[sh] = idx
+            norm_to_idx[nk] = idx
+            if is_mid:
+                stats["override_demoted_midband"] += 1
+            stats["override_added_new"] += 1
+            regime_counts[rec["regime"]] += 1
+            if args.smoke_test and stats["override_added_new"] >= 64:
                 break
 
     # 4. Write merged v200_master_pool.jsonl.gz
@@ -395,13 +613,16 @@ def main() -> None:
                     stats["new_unlabeled_kept"] += 1
 
     # Fingerprint for reproducibility & resume validation
-    fp = hashlib.sha256(f"{len(master_rows)}|{stats['new_labeled_added']}|{stats['new_unlabeled_kept']}".encode()).hexdigest()[:16]
+    fp = hashlib.sha256(
+        f"{len(master_rows)}|{stats['new_labeled_added']}|{stats['override_applied_existing']}|{stats['override_added_new']}|{stats['new_unlabeled_kept']}".encode()
+    ).hexdigest()[:16]
     report = {
         "version": "v2.0.0-stage-neg1-ingest",
         "fingerprint": fp,
         "c1_zero_pii_verified": True,
         "zero_leakage_cal_vidguard_verified": True,
         "labeled_files": [str(p) for p in labeled_files],
+        "override_files": [str(p) for p in override_files],
         "unlabeled_files": [str(p) for p in unlab_files],
         "stats": stats,
         "master_total_rows": len(master_rows),

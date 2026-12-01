@@ -22,6 +22,7 @@ CAL_VIDGUARD="${CAL_VIDGUARD:-${DATA_DIR}/v180_cal_vidguard_40k.jsonl.gz}"
 CHARLM_CACHE="${CHARLM_CACHE:-${DATA_DIR}/shared_oof_charlm_v161.pkl}"
 OLD_14T_NPZ_DIR="${OLD_14T_NPZ_DIR:-${DATA_DIR}/old_14t_npz}"
 NEW_LABELED_DIR="${NEW_LABELED_DIR:-${DATA_DIR}/new_labeled}"
+OVERRIDE_VERDICTS_DIR="${OVERRIDE_VERDICTS_DIR:-${DATA_DIR}/override_verdicts}"
 NEW_UNLABELED_DIR="${NEW_UNLABELED_DIR:-${DATA_DIR}/new_unlabeled}"
 
 SIBLING_DIR="${SIBLING_DIR:-${DATA_DIR}/sibling_data}"
@@ -165,6 +166,9 @@ INGEST_ARGS=(
 )
 if [[ -d "${NEW_LABELED_DIR}" ]] && [[ -n "$(ls -A "${NEW_LABELED_DIR}" 2>/dev/null || true)" ]]; then
   INGEST_ARGS+=(--new-labeled "${NEW_LABELED_DIR}")
+fi
+if [[ -d "${OVERRIDE_VERDICTS_DIR}" ]] && [[ -n "$(ls -A "${OVERRIDE_VERDICTS_DIR}" 2>/dev/null || true)" ]]; then
+  INGEST_ARGS+=(--override-verdicts "${OVERRIDE_VERDICTS_DIR}")
 fi
 if [[ -d "${NEW_UNLABELED_DIR}" ]] && [[ -n "$(ls -A "${NEW_UNLABELED_DIR}" 2>/dev/null || true)" ]]; then
   INGEST_ARGS+=(--new-unlabeled "${NEW_UNLABELED_DIR}")

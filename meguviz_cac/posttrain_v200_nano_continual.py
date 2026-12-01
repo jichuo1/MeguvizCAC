@@ -50,6 +50,9 @@ from .ingest_v200_newdata import (
     _VID_KEYS,
     _expand_paths,
     _extract_first,
+    _extract_first_with_key,
+    _is_eval_or_canary_row,
+    _is_midband_or_non_verifiable,
     _iter_records,
     _norm_key,
     _parse_binary_label,
@@ -98,17 +101,21 @@ def _load_new_gold_split(
     blocked_norm: set[str],
     blocked_vid: set[str],
     smoke_test: bool = False,
+    midband_out: tuple[set[str], set[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
     """Deterministic video-grouped 80% train / 10% cal_fit / 10% cal_cert split strictly excluding cal_vidguard."""
     files = _expand_paths(new_paths)
     seen_sha: set[str] = set()
     seen_norm: set[str] = set()
     rows: list[dict[str, Any]] = []
-    stats = {"read": 0, "blocked_leak": 0, "dedup": 0, "skipped_invalid": 0, "kept": 0}
+    stats = {"read": 0, "blocked_leak": 0, "dedup": 0, "skipped_invalid": 0, "midband_quarantined": 0, "kept": 0}
 
     for fp in files:
         for r in _iter_records(fp):
             stats["read"] += 1
+            if _is_eval_or_canary_row(r):
+                stats["blocked_leak"] += 1
+                continue
             txt = str(_extract_first(r, _TEXT_KEYS) or "").strip()
             if len(txt) < 2:
                 stats["skipped_invalid"] += 1
@@ -126,10 +133,18 @@ def _load_new_gold_split(
             if sh in seen_sha or nk in seen_norm:
                 stats["dedup"] += 1
                 continue
-            ya = _parse_binary_label(_extract_first(r, _AI_KEYS))
-            yp = _parse_binary_label(_extract_first(r, _PR_KEYS))
+            ya_raw, ya_k = _extract_first_with_key(r, _AI_KEYS)
+            yp_raw, yp_k = _extract_first_with_key(r, _PR_KEYS)
+            ya = _parse_binary_label(ya_raw, ya_k)
+            yp = _parse_binary_label(yp_raw, yp_k)
             if ya is None and yp is None:
                 stats["skipped_invalid"] += 1
+                continue
+            if _is_midband_or_non_verifiable(r, ya):
+                stats["midband_quarantined"] += 1
+                if midband_out is not None:
+                    midband_out[0].add(sh)
+                    midband_out[1].add(nk)
                 continue
             seen_sha.add(sh)
             seen_norm.add(nk)
@@ -463,9 +478,11 @@ def main() -> None:
             if args.smoke_test and len(cal_fit_old) >= 80 and len(cal_cert_old) >= 80:
                 break
 
-    # 3. Load & deterministically 80/10/10 split the new high-accuracy data
+    # 3. Load & deterministically 80/10/10 split the new high-accuracy data (capturing midband rows for replay quarantine!)
+    midband_q_sha: set[str] = set()
+    midband_q_norm: set[str] = set()
     train_new, cal_fit_new, cal_cert_new, new_stats = _load_new_gold_split(
-        args.new_gold, blocked_sha, blocked_norm, blocked_vid, smoke_test=args.smoke_test,
+        args.new_gold, blocked_sha, blocked_norm, blocked_vid, smoke_test=args.smoke_test, midband_out=(midband_q_sha, midband_q_norm),
     )
     print(
         f"[v2.0-NewGold] stats={new_stats} | split: train_new={len(train_new):,} | "
@@ -522,12 +539,18 @@ def main() -> None:
                     if not txt:
                         continue
                     cl = canonicalize_zero_pii_v150(txt)[0]
-                    sh = str(r.get("sha16") or text_sha16_v140(cl))
+                    can_sh = text_sha16_v140(cl)
+                    raw_sh = str(r.get("sha16") or can_sh)
+                    nk_r = _norm_key(cl)
                     vid = str(r.get("video_id") or "").strip()
-                    if sh in blocked_sha or (vid and vid in blocked_vid):
+                    if (
+                        can_sh in blocked_sha or raw_sh in blocked_sha or nk_r in blocked_norm
+                        or (vid and vid in blocked_vid)
+                        or can_sh in midband_q_sha or nk_r in midband_q_norm
+                    ):
                         continue
                     raw_replay.append({
-                        "text": cl, "sha16": sh, "_orig_idx": orig_i,
+                        "text": cl, "sha16": can_sh, "_orig_idx": orig_i,
                         "y_ai": float(r.get("y_ai", 0.0)), "y_pr": float(r.get("y_pr", 0.0)),
                         "has_ai": float(r.get("has_ai", 1.0)), "has_pr": float(r.get("has_pr", 0.0)),
                         "has_teacher": 1.0, "kd_w": float(r.get("trust_weight", 1.0)),

@@ -66,25 +66,26 @@ def _sample_v180_curriculum_epoch(
         rng.shuffle(ep)
         return ep
 
-    v04_rows = [r for r in pool_rows if r.get("eff_ai_source") == "v04_confirmed_ai_plugin"]
-    real_ai = [r for r in pool_rows if r.get("origin_type") == "real_bili" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) >= 0.70]
+    v04_rows = [r for r in pool_rows if r.get("eff_ai_source") == "v04_confirmed_ai_plugin" and float(r.get("hard_w", 1.0)) > 0.5]
+    real_ai = [r for r in pool_rows if r.get("origin_type") == "real_bili" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("hard_w", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) >= 0.70]
     short_real_ai = [r for r in real_ai if len(str(r.get("text", ""))) <= 65]
     other_ai = [
         r for r in pool_rows
         if r.get("eff_ai_source") != "v04_confirmed_ai_plugin"
         and r.get("origin_type") != "real_bili"
         and float(r.get("has_ai", 1.0)) > 0.5
+        and float(r.get("hard_w", 1.0)) > 0.5
         and float(r.get("y_ai", 0.0)) >= 0.70
     ]
-    t0_hu = [r for r in pool_rows if r.get("tier") == "T0_DIAMOND_GOLD" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) <= 0.25]
-    t1_hu = [r for r in pool_rows if r.get("tier") != "T0_DIAMOND_GOLD" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) <= 0.25]
+    t0_hu = [r for r in pool_rows if r.get("tier") == "T0_DIAMOND_GOLD" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("hard_w", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) <= 0.25]
+    t1_hu = [r for r in pool_rows if r.get("tier") != "T0_DIAMOND_GOLD" and float(r.get("has_ai", 1.0)) > 0.5 and float(r.get("hard_w", 1.0)) > 0.5 and float(r.get("y_ai", 0.0)) <= 0.25]
     ml_hu = [
         r for r in (t0_hu + t1_hu)
         if any(0x3040 <= ord(c) <= 0x30FF for c in str(r.get("text", ""))[:160])
         or (sum(1 for c in str(r.get("text", ""))[:160] if "a" <= c.lower() <= "z") / max(1, len(str(r.get("text", ""))[:160])) >= 0.45)
     ]
     q4_hu_promo = [r for r in (t0_hu + t1_hu) if float(r.get("has_pr", 0.0)) > 0.5 and float(r.get("y_pr", 0.0)) >= 0.65]
-    all_pr_pos = [r for r in pool_rows if float(r.get("has_pr", 0.0)) > 0.5 and float(r.get("y_pr", 0.0)) >= 0.65]
+    all_pr_pos = [r for r in pool_rows if float(r.get("has_pr", 0.0)) > 0.5 and float(r.get("hard_w", 1.0)) > 0.5 and float(r.get("y_pr", 0.0)) >= 0.65]
 
     scale = max(0.35, min(1.5, float(epoch_size) / 84000.0))
     out: list[dict[str, Any]] = []

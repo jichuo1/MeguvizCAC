@@ -485,10 +485,16 @@ def main() -> None:
                 pool_ai_ens[i] = float(0.65 * float(old_ai) + 0.35 * float(pool_ai_ens[i]))
             elif old_ai is not None and n_cal_teachers == 0:
                 pool_ai_ens[i] = float(old_ai)
+            elif old_ai is None and int(pool_nav[i]) == 0 and float(r.get("has_ai", 0.0)) >= 0.5 and float(r.get("hard_w", 1.0)) > 0.5:
+                # Authoritative override purged poisoned old 14T logits & no fresh Stage-0 MoE scored it -> clean hard anchor
+                pool_ai_ens[i] = 2.5 if float(r.get("y_ai", 0.0)) >= 0.5 else -2.5
+                pool_dis[i] = 2.0
             if old_pr is not None and n_cal_teachers > 0:
                 pool_pr_ens[i] = float(0.65 * float(old_pr) + 0.35 * float(pool_pr_ens[i]))
             elif old_pr is not None and n_cal_teachers == 0:
                 pool_pr_ens[i] = float(old_pr)
+            elif old_pr is None and float(r.get("has_pr", 0.0)) >= 0.5 and float(r.get("hard_w", 1.0)) > 0.5 and r.get("override_purged_old_t_pr"):
+                pool_pr_ens[i] = 2.5 if float(r.get("y_pr", 0.0)) >= 0.5 else -2.5
 
     # 4. Write enriched v200_stage0_16t_pool.jsonl.gz + compact FP16 z_K sidecar matrix
     with gzip.open(out_pool, "wt", encoding="utf-8", compresslevel=2) as gf:
