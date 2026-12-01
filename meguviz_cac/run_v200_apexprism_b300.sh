@@ -32,9 +32,10 @@ V11_DATA_DIR="${V11_DATA_DIR:-${DATA_DIR}/v11_data}"
 V07_TOK="${V07_TOK:-${REPO_DIR}/models/bili_picky_bpe_12k.json}"
 
 # --- Feature & Performance Toggles ---
-RUN_STAGE0_NEW_MOES="${RUN_STAGE0_NEW_MOES:-1}"           # 1: Train Dual-80B (Hunyuan-80B + Qwen3-Next-80B) + Qwen3.5-35B -> 17T 420B+
-RUN_STAGE0_QWEN3_NEXT_80B="${RUN_STAGE0_QWEN3_NEXT_80B:-1}" # 1: Add Qwen/Qwen3-Next-80B-A3B-Instruct (80B/3B-act) alongside Hunyuan-80B!
-RUN_STAGE1_MOE35B="${RUN_STAGE1_MOE35B:-1}"               # 1: Stage 1A Qwen3.5-35B-A3B hybrid_moe Ultra-Server
+RUN_STAGE0_NEW_MOES="${RUN_STAGE0_NEW_MOES:-1}"             # 1: Train 18T 447B+ (Hunyuan-80B + Qwen3.5-35B + Qwen3-Next-80B + Qwen3.8-27B)
+RUN_STAGE0_QWEN3_NEXT_80B="${RUN_STAGE0_QWEN3_NEXT_80B:-1}" # 1: Stage 0C Qwen/Qwen3-Next-80B-A3B-Instruct (80B/3B-act)
+RUN_STAGE0_QWEN38_27B="${RUN_STAGE0_QWEN38_27B:-1}"         # 1: Stage 0D Qwen/Qwen3.8-27B (27B Dense -> 18-Teacher Array!)
+RUN_STAGE1_MOE35B="${RUN_STAGE1_MOE35B:-1}"                 # 1: Stage 1A Qwen3.5-35B-A3B hybrid_moe Ultra-Server
 RUN_STAGE4_MMBERT="${RUN_STAGE4_MMBERT:-1}"       # 1: Stage 4B mmBERT-small 140M multilingual light bridge
 BUILD_PRO_RTD12="${BUILD_PRO_RTD12:-1}"           # 1: Build v2.0.0-Pro-RTD12 (<= 9.50 MiB) in PARALLEL with Nano!
 PRUNE_HF_CACHE="${PRUNE_HF_CACHE:-1}"             # 1: Free 161GB/72GB/16GB HF caches right after each giant stage!
@@ -118,9 +119,43 @@ _wait_all_prefetch() {
 
 _prune_hf_repo() {
   local repo_dir_name="$1"
-  if [[ "${PRUNE_HF_CACHE}" == "1" ]] && [[ -d "${HF_HUB_CACHE}/${repo_dir_name}" ]]; then
-    echo "[v2.0-DiskGuard] Pruning finished HF cache ${repo_dir_name}..."
-    rm -rf "${HF_HUB_CACHE}/${repo_dir_name}"
+  if [[ "${PRUNE_HF_CACHE}" == "1" ]]; then
+    if [[ -d "${HF_HUB_CACHE}/${repo_dir_name}" ]]; then
+      echo "[v2.0-DiskGuard] Pruning finished HF cache ${repo_dir_name} + orphaned hub/blobs..."
+      rm -rf "${HF_HUB_CACHE}/${repo_dir_name}"
+    fi
+    # Modern huggingface_hub/xet stores shards in shared hub/blobs/<2hex>/ referenced by symlinks;
+    # garbage-collect any unreferenced blobs by (st_dev, st_ino) so deleting models--* actually frees disk!
+    "${PY}" - "${HF_HUB_CACHE}" <<'PYEOF' || true
+import sys
+from pathlib import Path
+hub = Path(sys.argv[1])
+blobs = hub / "blobs"
+if blobs.is_dir():
+    active_inodes = set()
+    for repo in hub.glob("models--*"):
+        for p in repo.rglob("*"):
+            try:
+                if p.is_symlink() or p.is_file():
+                    st = p.stat()
+                    active_inodes.add((st.st_dev, st.st_ino))
+            except Exception:
+                pass
+    freed_b = freed_n = 0
+    for b in blobs.rglob("*"):
+        if not b.is_file():
+            continue
+        try:
+            st = b.stat()
+            if (st.st_dev, st.st_ino) not in active_inodes:
+                b.unlink()
+                freed_b += st.st_size
+                freed_n += 1
+        except Exception:
+            pass
+    if freed_n > 0:
+        print(f"[v2.0-DiskGuard] Reclaimed {freed_n} orphaned blobs ({freed_b/1e9:.2f} GB)", flush=True)
+PYEOF
   fi
 }
 
@@ -236,8 +271,23 @@ if [[ "${RUN_STAGE0_NEW_MOES}" == "1" ]]; then
       --teachers "qwen3_next_80b_a3b" \
       --epochs 1 --epoch-size 96000 --max-len 384 --head-len 256 \
       --resume --skip-export-pool
-    # Immediately free 160 GB Qwen3-Next-80B cache, then prefetch Stage 1B/2 (Qwen3-Emb-8B + Qwen3.5-2B)!
+    # Immediately free 160 GB Qwen3-Next-80B cache + orphaned blobs BEFORE pulling Qwen3.8-27B!
     _prune_hf_repo "models--Qwen--Qwen3-Next-80B-A3B-Instruct"
+  fi
+
+  # Stage 0D: Qwen3.8-27B Dense (18-Teacher ~447B+ Supreme Array: Dual-80B + 35B + 27B + 14T!)
+  if [[ "${RUN_STAGE0_QWEN38_27B}" == "1" ]]; then
+    _prefetch_hf_bg "Qwen/Qwen3-Embedding-8B" "Qwen/Qwen3.5-2B"
+    "${PY}" -m meguviz_cac.train_v180_superteacher \
+      --master-train-pool "${MASTER_POOL}" \
+      --cal-vidguard "${CAL_VIDGUARD}" \
+      --out-dir "${S0_DIR}" \
+      --ckpt-dir "${S0_CKPT}" \
+      --teachers "qwen38_27b" \
+      --epochs 1 --epoch-size 96000 --max-len 384 --head-len 256 \
+      --resume --skip-export-pool
+    _prune_hf_repo "models--Qwen--Qwen3.8-27B"
+  else
     _prefetch_hf_bg "Qwen/Qwen3-Embedding-8B" "Qwen/Qwen3.5-2B"
   fi
 fi
@@ -339,7 +389,7 @@ S2_DIR="${WORK_DIR}/stage2_bridge_2b"
   --anchor-scores-npz "${S1_ANCHORS[@]}" \
   --out-dir "${S2_DIR}" \
   --epochs 1 --epoch-size 0 --max-len 384 --head-len 256 \
-  --min-anchor-w 0.55 --max-stage-beta 0.35 --resume
+  --min-anchor-w 0.55 --min-stage-beta 0.12 --max-stage-beta 0.35 --resume
 
 S2_POOL="${S2_DIR}/stage2_bridge_qwen35_2b_pool.jsonl.gz"
 S2_EMB="${S2_DIR}/stage2_bridge_qwen35_2b_emb64.npy"
@@ -366,7 +416,7 @@ S3_DIR="${WORK_DIR}/stage3_bridge_bge_m3"
   --anchor-scores-npz "${S1_ANCHORS[@]}" "${S2_SC}" \
   --out-dir "${S3_DIR}" \
   --epochs 1 --epoch-size 0 --max-len 384 --head-len 256 \
-  --min-anchor-w 0.55 --max-stage-beta 0.30 --resume
+  --min-anchor-w 0.55 --min-stage-beta 0.15 --max-stage-beta 0.30 --resume
 
 S3_POOL="${S3_DIR}/stage3_bridge_bge_m3_pool.jsonl.gz"
 S3_EMB="${S3_DIR}/stage3_bridge_bge_m3_emb64.npy"
@@ -391,7 +441,7 @@ S4_DIR="${WORK_DIR}/stage4_bridge_light"
   --anchor-scores-npz "${S1_ANCHORS[@]}" "${S3_SC}" \
   --out-dir "${S4_DIR}" \
   --epochs 2 --epoch-size 0 --max-len 384 --head-len 256 \
-  --min-anchor-w 0.55 --max-stage-beta 0.30 --resume
+  --min-anchor-w 0.55 --min-stage-beta 0.15 --max-stage-beta 0.30 --resume
 
 FINAL_DISTILL_POOL="${S4_DIR}/stage4a_bridge_electra_102m_pool.jsonl.gz"
 FINAL_EMB64="${S4_DIR}/stage4a_bridge_electra_102m_emb64.npy"
@@ -405,11 +455,12 @@ if [[ "${RUN_STAGE4_MMBERT}" == "1" ]]; then
     --in-pool "${FINAL_DISTILL_POOL}" \
     --cal-vidguard "${CAL_VIDGUARD}" \
     --stage0-z-matrix "${S0_ZMAT}" \
-    --in-emb64-npy "${FINAL_EMB64}" \
+    --in-emb64-npy "${S3_EMB}" \
+    --merge-sibling-emb64-npy "${S4_DIR}/stage4a_bridge_electra_102m_emb64.npy" \
     --anchor-scores-npz "${S1_ANCHORS[@]}" "${S3_SC}" "${S4_DIR}/stage4a_bridge_electra_102m_scores.npz" \
     --out-dir "${S4_DIR}" \
     --epochs 2 --epoch-size 0 --max-len 384 --head-len 256 \
-    --min-anchor-w 0.55 --max-stage-beta 0.25 --resume
+    --min-anchor-w 0.55 --min-stage-beta 0.10 --max-stage-beta 0.25 --resume
   FINAL_DISTILL_POOL="${S4_DIR}/stage4b_bridge_mmbert_140m_pool.jsonl.gz"
   FINAL_EMB64="${S4_DIR}/stage4b_bridge_mmbert_140m_emb64.npy"
 fi

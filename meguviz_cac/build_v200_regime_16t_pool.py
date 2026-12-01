@@ -40,7 +40,10 @@ from .v150_heaven_loop import canonicalize_zero_pii_v150
 
 
 REGIMES_V200 = ("ZH_short", "ZH_med", "ZH_long", "Multilingual")
-_LEGACY_TEACHER_SKIP = frozenset({"ens", "9b", "ink", "m3", "14t", "16t", "v171_dc", "takd_102m", "ojinjin"})
+_LEGACY_TEACHER_SKIP = frozenset({
+    "ens", "9b", "ink", "m3", "12t", "14t", "16t", "18t", "v171_dc", "takd_102m", "ojinjin", "oj15",
+})
+_AUX_PROFILE_LEGACY_COLS = ("t_ai_ens", "t_ai_9b", "t_ai_ink")
 
 
 def _eval_vec(y: np.ndarray, s: np.ndarray) -> dict[str, Any]:
@@ -214,7 +217,7 @@ def _fit_4regime_oof_fusion(
         for idx, r in enumerate(rm)
     ], dtype=np.int32)
 
-    max_w = float(max_w_cap) if k_cal >= 10 else (0.32 if k_cal >= 4 else (0.75 if k_cal >= 2 else 1.0))
+    max_w = float(max_w_cap) if k_cal >= 10 else (0.38 if k_cal >= 4 else (0.75 if k_cal >= 2 else 1.0))
     singles = [(_axis_sel(ym, Zcal[:, j], axis), j) for j in range(k_cal)]
     singles.sort(reverse=True)
     ranked = [j for _, j in singles]
@@ -223,7 +226,7 @@ def _fit_4regime_oof_fusion(
     best_w_cal = np.full((k_cal,), 1.0 / k_cal, dtype=np.float64)
 
     # 1. Zero-overfit Top-M Softmax-OOF
-    m_base = (8, 10, 12, k_cal) if k_cal >= 10 else (2, 4, 6, k_cal)
+    m_base = (8, 10, 12, k_cal) if k_cal >= 10 else (2, 3, 4, 6, k_cal)
     for m_top in sorted(set(m for m in m_base if 1 <= m <= k_cal)):
         if k_cal >= 6 and m_top < min(6, k_cal):
             continue
@@ -239,7 +242,7 @@ def _fit_4regime_oof_fusion(
                 best_oof, best_name, best_w_cal = sc, f"top{m_top}_softmax_t{tau}", w_c
 
     # 2. Video-Grouped 5-Fold OOF Diversity-Capped Simplex Stacking
-    m_stk = (8, 10, 12, k_cal) if k_cal >= 10 else (4, 6, k_cal)
+    m_stk = (8, 10, 12, k_cal) if k_cal >= 10 else (2, 3, 4, 6, k_cal)
     for m_top in sorted(set(m for m in m_stk if min(2, k_cal) <= m <= k_cal)):
         top_j = ranked[:m_top]
         Zsub = Zcal[:, top_j]
@@ -457,16 +460,11 @@ def main() -> None:
     used_4regime_ai = bool(fus_ai["active_regimes"] and sel_reg >= sel_glob - 0.0003)
     w_ai_reg_final = fus_ai["w_by_regime"] if used_4regime_ai else {rg: fus_ai["w_global"] for rg in REGIMES_V200}
 
-    # Check if we are in partial-npz fallback mode (pool has 14T columns whose .npz weren't uploaded!)
+    # Check how many fresh full-pool B300 teachers (`len(pool_ai) == n_pool`) we have vs legacy pre-fused 14T `t_ai_ens`!
     n_cal_teachers = int((M_fit_ai.mean(axis=0) > 0.5).sum())
+    n_fresh_pool_teachers = int(((M_pool_ai.mean(axis=0) > 0.85) & (M_fit_ai.mean(axis=0) > 0.5)).sum())
     n_pool_only = int(((M_pool_ai.mean(axis=0) > 0.2) & (M_fit_ai.mean(axis=0) <= 0.5)).sum())
-    if n_pool_only > 0 and n_cal_teachers > 0:
-        # Preserve 14T sovereignty on rows that have existing 14T `t_ai_ens` while incorporating new B300 teachers!
-        print(
-            f"[v2.0-Stage0 INFO] Partial .npz mode: {n_cal_teachers} teachers have cal .npz, "
-            f"{n_pool_only} base-pool teachers kept via preserved t_ai_ens blend + z_K profile.",
-            flush=True,
-        )
+    has_legacy_14t = any((r.get("t_ai_14t") is not None or r.get("t_ai_ens") is not None) for r in pool_rows[: min(500, n_pool)])
 
     fit_ai_ens, _, _ = _apply_masked_regime_fusion(Z_fit_ai, M_fit_ai, reg_fit, fus_ai["w_global"], w_ai_reg_final)
     cert_ai_ens, _, _ = _apply_masked_regime_fusion(Z_cert_ai, M_cert_ai, reg_cert, fus_ai["w_global"], w_ai_reg_final)
@@ -476,25 +474,103 @@ def main() -> None:
     cert_pr_ens, _, _ = _apply_masked_regime_fusion(Z_cert_pr, M_cert_pr, reg_cert, fus_pr["w_global"], fus_pr["w_by_regime"])
     pool_pr_ens, _, _ = _apply_masked_regime_fusion(Z_pool_pr, M_pool_pr, reg_pool, fus_pr["w_global"], fus_pr["w_by_regime"])
 
-    # In partial-npz mode, blend new B300 teachers (weight=0.35) with preserved 14T Drive OOF ensemble (weight=0.65) on base rows!
-    if n_pool_only > 0:
+    # Scale-aligned dynamic fusion between fresh B300 v1.8.4-trained giants and preserved legacy 14T ensemble!
+    #   - 1 fresh B300 giant  -> w_new = 0.36
+    #   - 2 fresh B300 giants -> w_new = 0.47
+    #   - 3 fresh B300 giants -> w_new = 0.58
+    #   - 4+ fresh B300 giants (Dual-80B + 35B + 27B) -> w_new = 0.65 (and 0.90 on v1.8.4-upgraded rows!)
+    legacy_blend_info: dict[str, Any] = {"enabled": False, "n_fresh_pool_teachers": n_fresh_pool_teachers}
+    if has_legacy_14t and n_cal_teachers < 10:
+        w_new_base = min(0.65, 0.25 + 0.11 * max(1, n_fresh_pool_teachers)) if n_cal_teachers > 0 else 0.0
+        # Fit robust scale/shift alignment of old_14t onto calibrated B300 logit scale on clean shared rows
+        sh_old_ai, sh_new_ai = [], []
+        sh_old_pr, sh_new_pr = [], []
+        for i, r in enumerate(pool_rows):
+            if r.get("upgraded_by_v200") or int(pool_nav[i]) <= 0:
+                continue
+            oa = r.get("t_ai_14t", r.get("t_ai_ens"))
+            if oa is not None:
+                sh_old_ai.append(float(oa))
+                sh_new_ai.append(float(pool_ai_ens[i]))
+            op = r.get("t_pr_14t", r.get("t_pr_ens"))
+            if op is not None:
+                sh_old_pr.append(float(op))
+                sh_new_pr.append(float(pool_pr_ens[i]))
+
+        def _fit_scale_shift(old_v: list[float], new_v: list[float]) -> tuple[float, float]:
+            if len(old_v) < 64:
+                return 1.0, 0.0
+            oa_a = np.asarray(old_v, dtype=np.float64)
+            na_a = np.asarray(new_v, dtype=np.float64)
+            s_o, s_n = float(np.std(oa_a)), float(np.std(na_a))
+            sc = float(np.clip(s_n / max(1e-4, s_o), 0.50, 2.00)) if (s_o > 0.2 and s_n > 0.2) else 1.0
+            sh = float(np.clip(float(np.mean(na_a)) - sc * float(np.mean(oa_a)), -1.5, 1.5))
+            return sc, sh
+
+        sc_ai, sh_ai = _fit_scale_shift(sh_old_ai, sh_new_ai)
+        sc_pr, sh_pr = _fit_scale_shift(sh_old_pr, sh_new_pr)
+        n_blended = 0
         for i, r in enumerate(pool_rows):
             old_ai = r.get("t_ai_14t", r.get("t_ai_ens"))
             old_pr = r.get("t_pr_14t", r.get("t_pr_ens"))
-            if old_ai is not None and n_cal_teachers > 0:
-                pool_ai_ens[i] = float(0.65 * float(old_ai) + 0.35 * float(pool_ai_ens[i]))
-            elif old_ai is not None and n_cal_teachers == 0:
+            is_v184 = bool(r.get("upgraded_by_v200"))
+            w_n = 0.90 if is_v184 else w_new_base
+            if old_ai is not None and int(pool_nav[i]) > 0 and n_cal_teachers > 0:
+                old_ai_cal = float(np.clip(sc_ai * float(old_ai) + sh_ai, -10.0, 10.0))
+                pool_ai_ens[i] = float((1.0 - w_n) * old_ai_cal + w_n * float(pool_ai_ens[i]))
+                # Include cross-wave disagreement between fresh B300 giants and legacy 14T
+                pool_dis[i] = float(max(float(pool_dis[i]), 0.35 * abs(float(pool_ai_ens[i]) - old_ai_cal)))
+                n_blended += 1
+            elif old_ai is not None and (int(pool_nav[i]) == 0 or n_cal_teachers == 0):
                 pool_ai_ens[i] = float(old_ai)
             elif old_ai is None and int(pool_nav[i]) == 0 and float(r.get("has_ai", 0.0)) >= 0.5 and float(r.get("hard_w", 1.0)) > 0.5:
-                # Authoritative override purged poisoned old 14T logits & no fresh Stage-0 MoE scored it -> clean hard anchor
                 pool_ai_ens[i] = 2.5 if float(r.get("y_ai", 0.0)) >= 0.5 else -2.5
                 pool_dis[i] = 2.0
-            if old_pr is not None and n_cal_teachers > 0:
-                pool_pr_ens[i] = float(0.65 * float(old_pr) + 0.35 * float(pool_pr_ens[i]))
-            elif old_pr is not None and n_cal_teachers == 0:
+
+            if old_pr is not None and int(pool_nav[i]) > 0 and n_cal_teachers > 0:
+                old_pr_cal = float(np.clip(sc_pr * float(old_pr) + sh_pr, -10.0, 10.0))
+                pool_pr_ens[i] = float((1.0 - w_n) * old_pr_cal + w_n * float(pool_pr_ens[i]))
+            elif old_pr is not None and (int(pool_nav[i]) == 0 or n_cal_teachers == 0):
                 pool_pr_ens[i] = float(old_pr)
             elif old_pr is None and float(r.get("has_pr", 0.0)) >= 0.5 and float(r.get("hard_w", 1.0)) > 0.5 and r.get("override_purged_old_t_pr"):
                 pool_pr_ens[i] = 2.5 if float(r.get("y_pr", 0.0)) >= 0.5 else -2.5
+
+        legacy_blend_info = {
+            "enabled": True,
+            "n_fresh_pool_teachers": n_fresh_pool_teachers,
+            "w_new_b300_base": round(w_new_base, 4),
+            "w_new_b300_v184": 0.90,
+            "legacy_ai_scale": round(sc_ai, 4),
+            "legacy_ai_shift": round(sh_ai, 4),
+            "legacy_pr_scale": round(sc_pr, 4),
+            "legacy_pr_shift": round(sh_pr, 4),
+            "rows_blended": n_blended,
+        }
+        print(f"[v2.0-Stage0 DynamicLegacyBlend] {legacy_blend_info}", flush=True)
+
+    # Append clean high-signal legacy profile columns (old 14T ens, SenseNova-9B, Inkling-26B — NEVER oj15!) to Z_prof_out
+    aux_cols_z: list[np.ndarray] = []
+    aux_cols_m: list[np.ndarray] = []
+    aux_names: list[str] = []
+    if has_legacy_14t and n_cal_teachers < 10:
+        for col_k in _AUX_PROFILE_LEGACY_COLS:
+            z_c = np.zeros((n_pool,), dtype=np.float32)
+            m_c = np.zeros((n_pool,), dtype=np.uint8)
+            cnt = 0
+            for i, r in enumerate(pool_rows):
+                v = r.get(col_k)
+                if v is not None:
+                    z_c[i] = float(np.clip(float(v), -10.0, 10.0))
+                    m_c[i] = 1
+                    cnt += 1
+            if cnt >= max(16, int(0.10 * n_pool)):
+                aux_cols_z.append(z_c)
+                aux_cols_m.append(m_c)
+                aux_names.append(f"legacy_{col_k[5:]}")
+
+    Z_prof_export = np.column_stack([Z_pool_ai] + aux_cols_z) if aux_cols_z else Z_pool_ai
+    M_prof_export = np.column_stack([M_pool_ai] + aux_cols_m) if aux_cols_m else M_pool_ai
+    prof_keys = list(teacher_keys) + aux_names
 
     # 4. Write enriched v200_stage0_16t_pool.jsonl.gz + compact FP16 z_K sidecar matrix
     with gzip.open(out_pool, "wt", encoding="utf-8", compresslevel=2) as gf:
@@ -516,9 +592,9 @@ def main() -> None:
 
     np.savez_compressed(
         out_z,
-        teacher_keys=np.array(teacher_keys, dtype=object),
-        Z_pool_ai=Z_pool_ai.astype(np.float16),
-        M_pool_ai=M_pool_ai.astype(np.uint8),
+        teacher_keys=np.array(prof_keys, dtype=object),
+        Z_pool_ai=Z_prof_export.astype(np.float16),
+        M_pool_ai=M_prof_export.astype(np.uint8),
         Z_fit_ai=Z_fit_ai.astype(np.float16),
         M_fit_ai=M_fit_ai.astype(np.uint8),
         Z_cert_ai=Z_cert_ai.astype(np.float16),
@@ -545,9 +621,12 @@ def main() -> None:
     report = {
         "version": f"v2.0.0-stage0-4regime-{K}T",
         "teachers": teacher_keys,
+        "z_profile_keys": prof_keys,
         "n_pool": n_pool,
         "n_cal_teachers": n_cal_teachers,
+        "n_fresh_pool_teachers": n_fresh_pool_teachers,
         "n_pool_only_teachers": n_pool_only,
+        "legacy_blend": legacy_blend_info,
         "used_4regime_ai": used_4regime_ai,
         "fusion_ai": {
             "global_mode": fus_ai["global_mode"],

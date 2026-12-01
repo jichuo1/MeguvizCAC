@@ -527,8 +527,16 @@ def _run_teacher_stage(
     is_80g_tier = (device.type == "cuda") and (total_vram_gb < 88.0)
     is_b300_tier = (device.type == "cuda") and (total_vram_gb >= 180.0)
     use_grad_ckpt = (not args.smoke_test) and bool(spec.get("grad_ckpt", False))
-    if is_b300_tier and key not in ("hunyuan_a13b_moe", "qwen3_next_80b_a3b"):
-        # B300 288GB holds <=40B activations without grad_ckpt -> instant +33% faster training!
+    has_fla_gdr = False
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _chk_gdr  # noqa: F401
+        has_fla_gdr = True
+    except Exception:
+        has_fla_gdr = False
+    is_deltanet_key = key in ("qwen35_35b_a3b", "qwen36_35b_a3b", "qwen38_27b", "qwen3_next_80b_a3b")
+    if is_b300_tier and key not in ("hunyuan_a13b_moe", "qwen3_next_80b_a3b") and ((not is_deltanet_key) or has_fla_gdr):
+        # B300 288GB holds <=40B activations without grad_ckpt when Triton fla is active -> instant +33% faster training!
+        # (If Triton fla fell back to pure PyTorch O(L) DeltaNet, keep grad_ckpt=True to avoid 286GB peak VRAM OOM!)
         use_grad_ckpt = False
     if use_grad_ckpt:
         model.enable_gradient_checkpointing()
@@ -554,8 +562,11 @@ def _run_teacher_stage(
         # 36.1B ByteDance Doubao/Seed dense (~70.7 GB BF16 text-only): tailored for 96 GB Blackwell G4!
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (2048, 24, 8192, 64, 128) if is_80g_tier else (6144, 48, 20480, 160, 128)
     elif key == "qwen38_27b":
-        # 27B Dense Hybrid Gated-DeltaNet + Attention (~51.0 GB BF16 text-only): spacious on both 96 GB G4 & 80 GB A100!
-        tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 48, 20480, 160, 128) if is_80g_tier else (12288, 96, 32768, 256, 128)
+        # 27B Dense Hybrid Gated-DeltaNet + Attention (~54 GB BF16 text-only): massive headroom on B300 288GB!
+        if is_b300_tier:
+            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 32768, 192, 98304, 768, 128
+        else:
+            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (6144, 48, 20480, 160, 128) if is_80g_tier else (12288, 96, 32768, 256, 128)
     elif key == "gemma4_31b":
         # 31.3B dense (~56.4 GB text-only BF16): compact train tokens + frame-clean OOM halving fits 80 GB A100 cleanly!
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (4096, 48, 16384, 128, 128) if is_80g_tier else (8192, 64, 24576, 192, 128)

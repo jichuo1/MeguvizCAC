@@ -356,13 +356,23 @@ def _fit_residual_prism_blend(
     anchor_indices: list[int],
     min_anchor_w: float = 0.50,
     max_cur_w: float = 0.50,
+    min_cur_w: float = 0.0,
+    max_smooth_drop: float = 0.0020,
     cur_idx: int = -1,
+    metric_mode: str = "ai",
 ) -> tuple[np.ndarray, float, str]:
-    """5-Fold video-grouped OOF residual blend enforcing anchor sovereignty (`sum(w[anchors]) >= min_anchor_w`)."""
+    """5-Fold video-grouped OOF residual blend enforcing anchor sovereignty (`sum(w[anchors]) >= min_anchor_w`)
+    AND guarded TAKD bridge smoothing (`w[cur_idx] >= min_cur_w` whenever OOF drift <= `max_smooth_drop`)."""
+    def _score_fn(yt: np.ndarray, sc: np.ndarray) -> float:
+        if metric_mode == "promo":
+            ev = _eval_vec(yt, sc)
+            return float(ev["pr"])
+        return _sel_ai(yt, sc)
+
     k = Z_fit.shape[1]
     if k == 1 or len(y_fit) < 16 or y_fit.sum() < 4:
         w = np.full((k,), 1.0 / max(1, k), dtype=np.float64)
-        return w, _sel_ai(y_fit, Z_fit[:, 0]) if k >= 1 else 0.0, "single_fallback"
+        return w, _score_fn(y_fit, Z_fit[:, 0]) if k >= 1 else 0.0, "single_fallback"
 
     Zc = np.clip(np.asarray(Z_fit, dtype=np.float64), -10.0, 10.0)
     ym = np.asarray(y_fit, dtype=np.int32)
@@ -371,19 +381,31 @@ def _fit_residual_prism_blend(
         for idx, r in enumerate(rows_fit)
     ], dtype=np.int32)
 
-    def _project_constraints(w_in: np.ndarray) -> np.ndarray:
+    def _project_constraints(w_in: np.ndarray, floor_cur: float = 0.0) -> np.ndarray:
         w = np.maximum(0.0, np.asarray(w_in, dtype=np.float64))
         s = float(w.sum())
         w = (w / s) if s > 1e-12 else np.full((k,), 1.0 / k, dtype=np.float64)
-        if 0 <= cur_idx < k and w[cur_idx] > max_cur_w:
-            excess = w[cur_idx] - max_cur_w
-            w[cur_idx] = max_cur_w
-            other_idx = [j for j in range(k) if j != cur_idx]
-            os = float(w[other_idx].sum())
-            if os > 1e-12:
-                w[other_idx] += excess * (w[other_idx] / os)
-            else:
-                w[other_idx] = excess / max(1, len(other_idx))
+        eff_min_cur = min(max(0.0, floor_cur), max_cur_w, max(0.0, 1.0 - min_anchor_w))
+        if 0 <= cur_idx < k:
+            if w[cur_idx] > max_cur_w:
+                excess = w[cur_idx] - max_cur_w
+                w[cur_idx] = max_cur_w
+                other_idx = [j for j in range(k) if j != cur_idx]
+                os = float(w[other_idx].sum())
+                if os > 1e-12:
+                    w[other_idx] += excess * (w[other_idx] / os)
+                else:
+                    w[other_idx] = excess / max(1, len(other_idx))
+            elif eff_min_cur > 0.0 and w[cur_idx] < eff_min_cur:
+                w[cur_idx] = eff_min_cur
+                other_idx = [j for j in range(k) if j != cur_idx]
+                rem_o = max(0.0, 1.0 - eff_min_cur)
+                os = float(w[other_idx].sum())
+                if other_idx:
+                    if os > 1e-12:
+                        w[other_idx] = w[other_idx] * (rem_o / os)
+                    else:
+                        w[other_idx] = rem_o / len(other_idx)
         if anchor_indices and min_anchor_w > 0.0:
             anc_s = float(w[anchor_indices].sum())
             if anc_s < min_anchor_w:
@@ -402,7 +424,7 @@ def _fit_residual_prism_blend(
         return w / max(1e-12, float(w.sum()))
 
     best_w = _project_constraints(np.eye(k, dtype=np.float64)[anchor_indices[0]] if anchor_indices else np.full((k,), 1.0 / k))
-    best_oof = _sel_ai(ym, Zc @ best_w)
+    best_oof = _score_fn(ym, Zc @ best_w)
     best_mode = "anchor_only"
 
     # 1. Convex 5-Fold OOF L2-Simplex
@@ -414,7 +436,7 @@ def _fit_residual_prism_blend(
                 continue
             wf = _project_constraints(_fit_simplex_weights_bce(Zc[tr], ym[tr], l2_reg=lam))
             oof[va] = Zc[va] @ wf
-        sc = _sel_ai(ym, oof)
+        sc = _score_fn(ym, oof)
         if sc > best_oof:
             best_oof = sc
             best_mode = f"oof_simplex_l2_{lam}"
@@ -424,17 +446,31 @@ def _fit_residual_prism_blend(
     if 0 <= cur_idx < k and anchor_indices:
         anc_w = np.zeros((k,), dtype=np.float64)
         anc_w[anchor_indices] = 1.0 / len(anchor_indices)
-        for beta in (0.10, 0.20, 0.30, 0.40, 0.50):
+        for beta in (0.10, 0.15, 0.20, 0.30, 0.40, 0.50):
             if beta > max_cur_w + 1e-9 or (1.0 - beta) < min_anchor_w - 1e-9:
                 continue
             wc = (1.0 - beta) * anc_w
             wc[cur_idx] += beta
             wc = _project_constraints(wc)
-            sc = _sel_ai(ym, Zc @ wc)
+            sc = _score_fn(ym, Zc @ wc)
             if sc > best_oof:
                 best_oof = sc
                 best_mode = f"grid_beta_{beta:.2f}"
                 best_w = wc
+
+    # 3. Guarded TAKD Bridge Smoothing Floor: prevents smaller intermediate bridges from collapsing to beta=0.0
+    #    while strictly guaranteeing OOF score stays within `max_smooth_drop` of the unconstrained optimum!
+    if 0 <= cur_idx < k and min_cur_w > 0.0 and best_w[cur_idx] + 1e-6 < min_cur_w:
+        for try_beta in (min_cur_w, 0.75 * min_cur_w, 0.50 * min_cur_w, 0.35 * min_cur_w):
+            if try_beta <= best_w[cur_idx] + 1e-4:
+                continue
+            w_sm = _project_constraints(best_w, floor_cur=try_beta)
+            sc_sm = _score_fn(ym, Zc @ w_sm)
+            if sc_sm >= best_oof - float(max_smooth_drop):
+                best_w = w_sm
+                best_oof = sc_sm
+                best_mode = f"{best_mode}+takd_floor_{try_beta:.2f}"
+                break
 
     return best_w, float(best_oof), best_mode
 
@@ -549,6 +585,8 @@ def main() -> None:
     ap.add_argument("--w-emb64", type=float, default=0.20, help="64-d Cosine + RKD manifold alignment weight")
     ap.add_argument("--min-anchor-w", type=float, default=0.50, help="Minimum residual anchor weight floor in exported t_ai_ens")
     ap.add_argument("--max-stage-beta", type=float, default=0.45, help="Maximum blend weight on current stage in exported t_ai_ens")
+    ap.add_argument("--min-stage-beta", type=float, default=0.0, help="Guarded TAKD smoothing floor on current bridge stage (subject to <=0.0020 OOF drift guard)")
+    ap.add_argument("--merge-sibling-emb64-npy", type=Path, default=None, help="Optional homologous sibling emb64.npy (e.g. ELECTRA-102M) to fuse regime-aware with current stage (e.g. mmBERT-140M) instead of overwriting!")
     ap.add_argument("--force-blend-beta", type=float, default=-1.0, help="If >=0, override OOF blend weight on current stage for diagnostics")
     ap.add_argument("--seed", type=int, default=20262000)
     ap.add_argument("--compile", action=argparse.BooleanOptionalAction, default=False, help="Enable torch.compile(dynamic=True) on standard transformer backbones")
@@ -577,7 +615,7 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.type == "cuda" else 0.0
     is_b300 = vram_gb >= 180.0
-    if args.grad_ckpt is None and is_b300 and args.backbone not in ("hunyuan_a13b_moe", "gemma4_31b", "seed_oss_36b"):
+    if args.grad_ckpt is None and is_b300 and args.backbone not in ("hunyuan_a13b_moe", "qwen3_next_80b_a3b", "gemma4_31b", "seed_oss_36b"):
         # B300 288GB fits activations without grad_ckpt up to 36B MoE / 12B Full-FT -> instant +33% compute gain!
         use_grad_ckpt = False
     if device.type == "cuda":
@@ -840,10 +878,11 @@ def main() -> None:
                         conf_m = (dis_g < 1.25).float()
                         l_hub = (F.smooth_l1_loss(la.clamp(-8.0, 8.0), t_ai_g.clamp(-8.0, 8.0), reduction="none") * conf_m).sum() / conf_m.sum().clamp_min(1.0)
 
-                        # 3. Dual-Axis Promo Hard + Soft KD
-                        w_pr = has_pr_g * hw_g * torch.where(y_pr_g >= 0.5, torch.full_like(y_pr_g, 1.8), torch.ones_like(y_pr_g))
+                        # 3. Dual-Axis Promo Hard + Soft KD (trust-weighted so v1.8.4 diamond / T2 midband match AI axis!)
+                        w_pr = has_pr_g * hw_g * tw_g * torch.where(y_pr_g >= 0.5, torch.full_like(y_pr_g, 1.8), torch.ones_like(y_pr_g))
                         l_pr_h = (F.binary_cross_entropy_with_logits(lp, y_pr_g, reduction="none") * w_pr).sum() / w_pr.sum().clamp_min(1.0)
-                        l_pr_kd = F.binary_cross_entropy_with_logits(lp / 1.5, torch.sigmoid(t_pr_g / 1.5)).mean()
+                        l_pr_kd_per = F.binary_cross_entropy_with_logits(lp / 1.5, torch.sigmoid(t_pr_g / 1.5), reduction="none")
+                        l_pr_kd = (l_pr_kd_per * tw_g).sum() / tw_g.sum().clamp_min(1.0)
 
                         loss = (
                             float(args.w_hard) * l_hard
@@ -1041,11 +1080,13 @@ def main() -> None:
     ev_cert_pr_standalone = _eval_vec(y_cert_pr[pr_cert_m], cert_pr_cal[pr_cert_m]) if pr_cert_m.any() else {"n": 0}
     print(f"[{args.stage_name} Standalone cal_cert] AI={ev_cert_standalone} | Promo={ev_cert_pr_standalone} | T_ai={t_ai:.3f} T_pr={t_pr:.3f}", flush=True)
 
-    # 6. Anti-Drift Residual Anchor Skip-Connection Blend (5-Fold OOF on cal_fit + cal_cert monotonicity guard!)
+    # 6. Anti-Drift Residual Anchor Skip-Connection Blend (INDEPENDENT 5-Fold OOF on AI & Promo!)
     cand_names: list[str] = []
     fit_cols_ai: list[np.ndarray] = []
     cert_cols_ai: list[np.ndarray] = []
     pool_cols_ai: list[np.ndarray] = []
+    fit_cols_pr: list[np.ndarray] = []
+    cert_cols_pr: list[np.ndarray] = []
     pool_cols_pr: list[np.ndarray] = []
     anchor_indices: list[int] = []
 
@@ -1054,6 +1095,8 @@ def main() -> None:
         fit_cols_ai.append(stage0_fit_ai)
         cert_cols_ai.append(stage0_cert_ai)
         pool_cols_ai.append(np.array([float(r.get("t_ai_stage0", r.get("t_ai_ens", 0.0))) for r in pool_rows], dtype=np.float32))
+        fit_cols_pr.append(stage0_fit_pr if stage0_fit_pr is not None else np.zeros((len(cal_fit),), dtype=np.float32))
+        cert_cols_pr.append(stage0_cert_pr if stage0_cert_pr is not None else np.zeros((len(cal_cert),), dtype=np.float32))
         pool_cols_pr.append(np.array([float(r.get("t_pr_stage0", r.get("t_pr_ens", 0.0))) for r in pool_rows], dtype=np.float32))
         anchor_indices.append(len(cand_names) - 1)
 
@@ -1066,6 +1109,8 @@ def main() -> None:
             cand_names.append(nm)
             fit_cols_ai.append(np.asarray(anp["fit_ai_cal"], dtype=np.float32))
             cert_cols_ai.append(np.asarray(anp["cert_ai_cal"], dtype=np.float32))
+            fit_cols_pr.append(np.asarray(anp["fit_pr_cal"], dtype=np.float32) if "fit_pr_cal" in anp else np.zeros((len(cal_fit),), dtype=np.float32))
+            cert_cols_pr.append(np.asarray(anp["cert_pr_cal"], dtype=np.float32) if "cert_pr_cal" in anp else np.zeros((len(cal_cert),), dtype=np.float32))
             p_arr = np.asarray(anp["pool_ai_cal"], dtype=np.float32)
             pr_arr = np.asarray(anp["pool_pr_cal"], dtype=np.float32)
             # Align length safely if pool grew via unlabeled mining
@@ -1086,18 +1131,24 @@ def main() -> None:
     fit_cols_ai.append(fit_ai_cal)
     cert_cols_ai.append(cert_ai_cal)
     pool_cols_ai.append(pool_ai_cal)
+    fit_cols_pr.append(fit_pr_cal)
+    cert_cols_pr.append(cert_pr_cal)
     pool_cols_pr.append(pool_pr_cal)
     cur_idx = len(cand_names) - 1
 
     Z_fit_b = np.column_stack(fit_cols_ai)
     Z_cert_b = np.column_stack(cert_cols_ai)
     Z_pool_b = np.column_stack(pool_cols_ai)
+    Z_fit_pr_b = np.column_stack(fit_cols_pr)
+    Z_cert_pr_b = np.column_stack(cert_cols_pr)
     Z_pool_pr_b = np.column_stack(pool_cols_pr)
 
     if len(cand_names) == 1:
         blend_w = np.array([1.0], dtype=np.float64)
         blend_oof = _sel_ai(y_fit_ai, fit_ai_cal)
         blend_mode = "standalone_only"
+        blend_w_pr = np.array([1.0], dtype=np.float64)
+        blend_pr_mode = "standalone_only"
     elif args.force_blend_beta >= 0.0 and anchor_indices:
         beta_f = min(float(args.max_stage_beta), float(args.force_blend_beta))
         blend_w = np.zeros((len(cand_names),), dtype=np.float64)
@@ -1105,22 +1156,43 @@ def main() -> None:
         blend_w[cur_idx] = beta_f
         blend_oof = _sel_ai(y_fit_ai, Z_fit_b @ blend_w)
         blend_mode = f"forced_beta_{beta_f:.2f}"
+        blend_w_pr = blend_w.copy()
+        blend_pr_mode = blend_mode
     else:
         blend_w, blend_oof, blend_mode = _fit_residual_prism_blend(
             cand_names, Z_fit_b, y_fit_ai, cal_fit,
             anchor_indices=anchor_indices or [0],
             min_anchor_w=float(args.min_anchor_w),
             max_cur_w=float(args.max_stage_beta),
+            min_cur_w=float(args.min_stage_beta),
             cur_idx=cur_idx,
+            metric_mode="ai",
         )
+        if pr_fit_m.any() and int(y_fit_pr[pr_fit_m].sum()) >= 6:
+            blend_w_pr, _, blend_pr_mode = _fit_residual_prism_blend(
+                cand_names, Z_fit_pr_b[pr_fit_m], y_fit_pr[pr_fit_m],
+                [cal_fit[i] for i in range(len(cal_fit)) if pr_fit_m[i]],
+                anchor_indices=anchor_indices or [0],
+                min_anchor_w=float(args.min_anchor_w),
+                max_cur_w=float(args.max_stage_beta),
+                min_cur_w=float(args.min_stage_beta),
+                cur_idx=cur_idx,
+                metric_mode="promo",
+            )
+        else:
+            blend_w_pr = blend_w.copy()
+            blend_pr_mode = "inherit_ai_weights"
 
     cert_ai_blended = (np.clip(Z_cert_b, -10.0, 10.0) @ blend_w).astype(np.float32)
     pool_ai_blended = (np.clip(Z_pool_b, -10.0, 10.0) @ blend_w).astype(np.float32)
-    pool_pr_blended = (np.clip(Z_pool_pr_b, -10.0, 10.0) @ blend_w).astype(np.float32)
+    cert_pr_blended = (np.clip(Z_cert_pr_b, -10.0, 10.0) @ blend_w_pr).astype(np.float32)
+    pool_pr_blended = (np.clip(Z_pool_pr_b, -10.0, 10.0) @ blend_w_pr).astype(np.float32)
     ev_cert_blended = _eval_vec(y_cert_ai, cert_ai_blended)
+    ev_cert_pr_blended = _eval_vec(y_cert_pr[pr_cert_m], cert_pr_blended[pr_cert_m]) if pr_cert_m.any() else {"n": 0}
     print(
-        f"[{args.stage_name} ResidualBlend] mode={blend_mode} weights={ {n: round(float(w), 4) for n, w in zip(cand_names, blend_w)} } | "
-        f"cal_cert={ev_cert_blended}",
+        f"[{args.stage_name} ResidualBlend] AI({blend_mode})={ {n: round(float(w), 4) for n, w in zip(cand_names, blend_w)} } "
+        f"cal_cert={ev_cert_blended} | Promo({blend_pr_mode})={ {n: round(float(w), 4) for n, w in zip(cand_names, blend_w_pr)} } "
+        f"cal_cert_pr={ev_cert_pr_blended}",
         flush=True,
     )
 
@@ -1187,9 +1259,22 @@ def main() -> None:
             }
             print(f"[{args.stage_name} ActiveMiner] {mine_stats}", flush=True)
 
-    # 8. Export enriched distill pool + aligned 64-d manifold .npy (including mined rows if any!)
+    # 8. Export enriched distill pool + aligned 64-d manifold .npy (regime-aware sibling merge if requested!)
+    export_emb = pool_emb64.astype(np.float32)
+    if args.merge_sibling_emb64_npy is not None and args.merge_sibling_emb64_npy.is_file():
+        sib_e = np.asarray(np.load(args.merge_sibling_emb64_npy), dtype=np.float32)
+        if sib_e.shape == export_emb.shape:
+            # Keep homologous Chinese ELECTRA-102M geometry dominant (0.70) on ZH, mmBERT-140M dominant (0.70) on Multilingual!
+            is_ml = np.array([str(r.get("regime") or _regime_tag(pool_cleans[i])) == "Multilingual" for i, r in enumerate(pool_rows)], dtype=bool)
+            w_sib = np.where(is_ml, 0.30, 0.70).astype(np.float32)[:, None]
+            fused_e = w_sib * sib_e + (1.0 - w_sib) * export_emb
+            norms = np.linalg.norm(fused_e, axis=-1, keepdims=True)
+            export_emb = fused_e / np.maximum(norms, 1e-6)
+            np.save(emb64_p, export_emb.astype(np.float16))
+            print(f"[{args.stage_name}] Regime-merged emb64 with sibling {args.merge_sibling_emb64_npy.name} (ZH=0.70 sib / ML=0.70 cur)", flush=True)
+
     if mined_embs:
-        full_emb64 = np.concatenate([pool_emb64.astype(np.float16), np.stack(mined_embs, axis=0).astype(np.float16)], axis=0)
+        full_emb64 = np.concatenate([export_emb.astype(np.float16), np.stack(mined_embs, axis=0).astype(np.float16)], axis=0)
         np.save(emb64_p, full_emb64)
         mined_ai_arr = np.array([float(mr[f"t_ai_{args.stage_name}"]) for mr in mined_rows], dtype=np.float32)
         mined_pr_arr = np.array([float(mr[f"t_pr_{args.stage_name}"]) for mr in mined_rows], dtype=np.float32)
@@ -1202,7 +1287,7 @@ def main() -> None:
             temp_ai=np.array(t_ai, dtype=np.float32), temp_pr=np.array(t_pr, dtype=np.float32),
         )
     else:
-        full_emb64 = pool_emb64.astype(np.float16)
+        full_emb64 = export_emb.astype(np.float16)
 
     with gzip.open(out_pool_p, "wt", encoding="utf-8", compresslevel=1) as gf:
         for i, r in enumerate(pool_rows):
@@ -1244,6 +1329,9 @@ def main() -> None:
             "oof_sel": round(blend_oof, 5),
             "weights": {n: round(float(w), 4) for n, w in zip(cand_names, blend_w)},
             "cal_cert_blended_ai": ev_cert_blended,
+            "promo_mode": blend_pr_mode,
+            "promo_weights": {n: round(float(w), 4) for n, w in zip(cand_names, blend_w_pr)},
+            "cal_cert_blended_promo": ev_cert_pr_blended,
         },
         "active_mining": mine_stats,
         "rows_exported": n_pool + len(mined_rows),
