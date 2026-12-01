@@ -67,9 +67,10 @@ assert v >= (5, 22), f'Need transformers >= 5.22, got {transformers.__version__}
   pip install -q -U "transformers>=5.22.0" hf_transfer accelerate safetensors onnx onnxruntime onnxscript tokenizers scipy scikit-learn
 fi
 
-# Best-effort Triton Gated-DeltaNet acceleration (`fla` + `causal-conv1d` -> 3x-5x faster Qwen3.5-35B & 2B!)
-if ! "${PY}" -c "import fla" >/dev/null 2>&1; then
-  echo "[v2.0-B300-Boot] Installing flash-linear-attention (Triton DeltaNet kernels for Qwen3.5)..."
+# Optional Triton Gated-DeltaNet (`INSTALL_FLA=1` only on Hopper/Triton>=3.5; disabled by default on B300 sm_103a where fla 0.4.2 NaNs and fla 0.6.0 requires Triton>=3.5!)
+INSTALL_FLA="${INSTALL_FLA:-0}"
+if [[ "${INSTALL_FLA}" == "1" ]] && ! "${PY}" -c "import fla" >/dev/null 2>&1; then
+  echo "[v2.0-B300-Boot] Installing flash-linear-attention..."
   pip install -q --no-build-isolation flash-linear-attention >/dev/null 2>&1 || pip install -q flash-linear-attention >/dev/null 2>&1 || true
 fi
 if ! "${PY}" -c "import causal_conv1d" >/dev/null 2>&1; then
