@@ -378,18 +378,21 @@ mkdir -p "${REL_DIR}"
 import sys, zipfile
 from pathlib import Path
 work, rel = Path(sys.argv[1]), Path(sys.argv[2])
-# Pack Edge Nano + Pro + All Stage Metrics into one compact archive for instant local download!
+# Pack Edge Nano + Pro + FP16 Master Checkpoints (for $0 local 4060 Ti continual post-training!) + All Stage Metrics!
 out_z = rel / "meguvizcac-v2.0.0-ApexPrism-EdgeAndMetrics.zip"
 with zipfile.ZipFile(out_z, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
     for p in sorted(work.rglob("metrics-*.json")):
         zf.write(p, p.relative_to(work).as_posix())
+    r0_p = work / "stage5_edge" / "shared_r0_v2.0.0_turbo.pt"
+    if r0_p.is_file():
+        zf.write(r0_p, r0_p.relative_to(work).as_posix())
     for edge_sub in ("v2.0.0-Nano-RTD6-Pro", "v2.0.0-Pro-RTD12"):
         ed = work / "stage5_edge" / edge_sub
         if ed.is_dir():
             for fp in sorted(ed.iterdir()):
-                if fp.is_file() and (fp.suffix in (".zip", ".json", ".onnx", ".mgvz", ".bin")):
+                if fp.is_file() and (fp.suffix in (".zip", ".json", ".onnx", ".mgvz", ".bin", ".pt")):
                     zf.write(fp, fp.relative_to(work).as_posix())
-print(f"[v2.0-ApexPrism DONE] Downloadable Edge+Metrics Bundle -> {out_z} ({out_z.stat().st_size/1e6:.2f} MB)")
+print(f"[v2.0-ApexPrism DONE] Downloadable Edge+FP16Master+Metrics Bundle -> {out_z} ({out_z.stat().st_size/1e6:.2f} MB)")
 PYEOF
 
 echo "================================================================================"
