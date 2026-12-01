@@ -275,22 +275,22 @@ def _fast_predict_dual_async(
                 q.append(pool.submit(_tok, batches[nxt]))
                 nxt += 1
             def _inf_chunk(i_t: torch.Tensor, m_t: torch.Tensor, pm_t: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
-                with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                    o_c = model(i_t, m_t, pm_t)
-                return o_c["logit_ai"].float().cpu().numpy(), o_c["logit_promo"].float().cpu().numpy()
+                try:
+                    with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+                        o_c = model(i_t, m_t, pm_t)
+                    return o_c["logit_ai"].float().cpu().numpy(), o_c["logit_promo"].float().cpu().numpy()
+                except RuntimeError as e:
+                    msg = str(e)
+                    if int(i_t.shape[0]) > 1 and ("out of memory" in msg.lower() or "canuse32bitindexmath" in msg.lower()):
+                        torch.cuda.empty_cache()
+                        mid = max(1, int(i_t.shape[0]) // 2)
+                        la1, lp1 = _inf_chunk(i_t[:mid], m_t[:mid], pm_t[:mid])
+                        la2, lp2 = _inf_chunk(i_t[mid:], m_t[mid:], pm_t[mid:])
+                        return np.concatenate([la1, la2], axis=0), np.concatenate([lp1, lp2], axis=0)
+                    raise
 
             ids_t, mask_t, pmask_t = ids.to(device, non_blocking=True), mask.to(device, non_blocking=True), pmask.to(device, non_blocking=True)
-            try:
-                la, lp = _inf_chunk(ids_t, mask_t, pmask_t)
-            except torch.cuda.OutOfMemoryError:
-                torch.cuda.empty_cache()
-                mid = max(1, int(ids_t.shape[0]) // 2)
-                la1, lp1 = _inf_chunk(ids_t[:mid], mask_t[:mid], pmask_t[:mid])
-                if mid < int(ids_t.shape[0]):
-                    la2, lp2 = _inf_chunk(ids_t[mid:], mask_t[mid:], pmask_t[mid:])
-                    la, lp = np.concatenate([la1, la2], axis=0), np.concatenate([lp1, lp2], axis=0)
-                else:
-                    la, lp = la1, lp1
+            la, lp = _inf_chunk(ids_t, mask_t, pmask_t)
             for j, oi in enumerate(idxs):
                 out_ai[oi] = la[j]
                 out_pr[oi] = lp[j]
@@ -549,9 +549,9 @@ def _run_teacher_stage(
         # 80.0B / 3B-active Hybrid DeltaNet MoE (~160 GB BF16): 4.3x lighter active compute than Hunyuan-13B -> huge B300 batches!
         tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (24576, 160, 65536, 512, 128) if is_b300_tier else (3072, 24, 8192, 64, 128)
     elif key in ("qwen35_35b_a3b", "qwen36_35b_a3b", "gemma4_26b_a4b"):
-        # 26B-36B / 3-4B-act MoE (~52-72 GB BF16): enormous B300 headroom -> massive Tensor Core batches!
+        # 26B-36B / 3-4B-act MoE (~52-72 GB BF16): cap inf_max_tok<=49152 to stay strictly below F.conv1d INT32_MAX on L=384!
         if is_b300_tier:
-            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 32768, 192, 98304, 768, 128
+            tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = 32768, 192, 49152, 384, 128
         else:
             tr_max_tok, tr_max_bs, inf_max_tok, inf_max_bs, target_eff_bs = (3072, 32, 12288, 96, 128) if is_80g_tier else (10240, 80, 28672, 224, 128)
     elif key == "sensenova_loop_9b":

@@ -259,7 +259,7 @@ def _auto_token_budgets(backbone_key: str, ft_mode: str, device: torch.device, s
     is_g4 = 85.0 <= vram_gb < 180.0
     if backbone_key in ("qwen35_35b_a3b", "gemma4_26b_a4b", "qwen36_35b_a3b"):
         if is_b300:
-            return 32768, 192, 98304, 768, 128
+            return 32768, 192, 49152, 384, 128
         return (8192, 64, 24576, 192, 128) if is_g4 else (2048, 16, 8192, 64, 128)
     if backbone_key in ("qwen3_embedding_8b", "qwen35_9b", "gemma4_12b", "hunyuan_7b", "glm4_9b"):
         if is_b300:
@@ -267,7 +267,8 @@ def _auto_token_budgets(backbone_key: str, ft_mode: str, device: torch.device, s
         return (8192, 64, 32768, 256, 128) if is_g4 else (2048, 16, 8192, 64, 128)
     if backbone_key in ("qwen3_embedding_4b", "qwen35_2b"):
         if is_b300:
-            return 49152, 256, 131072, 1024, 128
+            inf_tok = 49152 if backbone_key == "qwen35_2b" else 131072
+            return 49152, 256, inf_tok, 512, 128
         return (16384, 128, 49152, 384, 128) if is_g4 else (4096, 32, 16384, 128, 128)
     # Bidirectional bridges (`bge_m3` 568M, `electra_base` 102M, `mmbert_small` 140M, `embeddinggemma_2`)
     if is_b300:
@@ -331,15 +332,37 @@ def _predict_prism_async(
             if nxt < len(batches):
                 futs.append(ex.submit(_tok_b, batches[nxt]))
                 nxt += 1
+            def _inf_prism_safe(i_t: torch.Tensor, m_t: torch.Tensor, pm_t: torch.Tensor) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+                try:
+                    with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+                        res = model(i_t, m_t, pm_t)
+                    return (
+                        res["logit_ai"].float().cpu().numpy(),
+                        res["logit_promo"].float().cpu().numpy(),
+                        res["emb64"].float().cpu().numpy().astype(np.float16) if return_emb64 else None,
+                    )
+                except RuntimeError as e:
+                    msg = str(e)
+                    if int(i_t.shape[0]) > 1 and ("out of memory" in msg.lower() or "canuse32bitindexmath" in msg.lower()):
+                        torch.cuda.empty_cache()
+                        mid = max(1, int(i_t.shape[0]) // 2)
+                        a1, p1, e1 = _inf_prism_safe(i_t[:mid], m_t[:mid], pm_t[:mid])
+                        a2, p2, e2 = _inf_prism_safe(i_t[mid:], m_t[mid:], pm_t[mid:])
+                        return (
+                            np.concatenate([a1, a2], axis=0),
+                            np.concatenate([p1, p2], axis=0),
+                            np.concatenate([e1, e2], axis=0) if (e1 is not None and e2 is not None) else None,
+                        )
+                    raise
+
             ids_g = ids.to(device, non_blocking=True)
             msk_g = msk.to(device, non_blocking=True)
             pmsk_g = pmsk.to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                res = model(ids_g, msk_g, pmsk_g)
-            out_ai[idxs] = res["logit_ai"].float().cpu().numpy()
-            out_pr[idxs] = res["logit_promo"].float().cpu().numpy()
-            if out_emb is not None:
-                out_emb[idxs] = res["emb64"].float().cpu().numpy().astype(np.float16)
+            la_c, lp_c, emb_c = _inf_prism_safe(ids_g, msk_g, pmsk_g)
+            out_ai[idxs] = la_c
+            out_pr[idxs] = lp_c
+            if out_emb is not None and emb_c is not None:
+                out_emb[idxs] = emb_c
             done += len(idxs)
             if log_tag and (bi % 120 == 0 or bi == len(batches) - 1):
                 rps = done / max(1e-3, time.time() - t0)

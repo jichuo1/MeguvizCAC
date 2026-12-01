@@ -260,6 +260,9 @@ if [[ "${RUN_STAGE0_NEW_MOES}" == "1" ]]; then
     --teachers "qwen35_35b_a3b" \
     --epochs 1 --epoch-size 96000 --max-len 384 --head-len 256 \
     --resume --skip-export-pool
+  if [[ "${RUN_STAGE1_MOE35B}" != "1" ]]; then
+    _prune_hf_repo "models--Qwen--Qwen3.5-35B-A3B"
+  fi
 
   # Stage 0C: Qwen3-Next-80B-A3B-Instruct (Dual-80B Supreme Super-Teacher Array with Hunyuan-80B!)
   if [[ "${RUN_STAGE0_QWEN3_NEXT_80B}" == "1" ]]; then
