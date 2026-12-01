@@ -227,6 +227,35 @@ ARCH_PRESETS_V180: dict[str, dict[str, Any]] = {
         "r0_b2": 49152,
         "r0_b3": 32768,
     },
+    # Pretrained 6-Layer RTD Flagship `v1.8.3-MesosphereRTD6`:
+    # 6L `hfl/chinese-electra-180g-small-discriminator` RTD Stem (layers 0..5, H=256, E=128, FFN=1024, V=7168 W4)
+    # + 100% preserved Born-Again R0-Turbo v2 (H=160, 32K/16K) + Anytime Looped MesosphereCore (D=1, T1..T4, FFN=384)
+    # + W4 Coda + B2b + M6/M7 + Protected PNBR-R + H7 + DynaSeam-v2 (~4.72 MiB bootable ZIP <= 5.00 MiB)!
+    "rtd6": {
+        "dim": 256,
+        "ffn_dim": 384,
+        "prelude_ffn": 1024,
+        "prelude_layers": 6,
+        "prelude_global_se": False,
+        "rtd_stem": True,
+        "rtd_heads": 4,
+        "coda_w4": True,
+        "num_heads": 4,       # 4 x 64 = 256
+        "d_kv": 128,          # 4 x 32 = 128
+        "kv_heads": 4,
+        "n_slow": 4,
+        "n_pros": 2,
+        "n_def": 2,
+        "n_span": 4,
+        "core_depth": 1,
+        "word_emb_dim": 128,
+        "engram_buckets": 2048,
+        "r0_hid": 160,
+        "r0_d_emb": 24,
+        "r0_stages": 2,
+        "r0_b2": 32768,
+        "r0_b3": 16384,
+    },
 }
 
 
@@ -1029,9 +1058,10 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
         self.ln_zc_ai = nn.LayerNorm(32)
         self.ln_m6 = nn.LayerNorm(32)
 
-        self.coda_shared = QuantLinearV130(D * 2, SHARED_END_V130, bits=core_bits)
-        self.coda_ai_priv = QuantLinearV130(D * 3 + 32 + 32 + 32, AI_END_V130 - SHARED_END_V130, bits=core_bits)
-        self.coda_pr_priv = QuantLinearV130(D * 2 + 32 + 32, EMB_DIM_V130 - AI_END_V130, bits=core_bits)
+        coda_bits = 4 if bool(cfg.get("coda_w4", False)) else core_bits
+        self.coda_shared = QuantLinearV130(D * 2, SHARED_END_V130, bits=coda_bits)
+        self.coda_ai_priv = QuantLinearV130(D * 3 + 32 + 32 + 32, AI_END_V130 - SHARED_END_V130, bits=coda_bits)
+        self.coda_pr_priv = QuantLinearV130(D * 2 + 32 + 32, EMB_DIM_V130 - AI_END_V130, bits=coda_bits)
         self.emb_norm_sh = nn.LayerNorm(SHARED_END_V130)
         self.emb_norm_ai = nn.LayerNorm(AI_END_V130 - SHARED_END_V130)
         self.emb_norm_pr = nn.LayerNorm(EMB_DIM_V130 - AI_END_V130)

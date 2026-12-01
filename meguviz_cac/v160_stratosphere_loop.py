@@ -415,9 +415,17 @@ def fit_crossview_eba_h_fusion(
             b_nat = float(max(-4.0, min(3.0, b_hat + prior_shift)))
             return b_hat, b_nat
 
-        # Always include the fitted monotone pair + monotone ratio guard grid (including pure R0 / pure Deep bounds!)
+        # Always include the fitted monotone pair + monotone ratio guard grid respecting (min_w_a, min_w_b) floors!
         cand_pairs: list[tuple[float, float, float, float]] = [(wa_f, wb_f, bias_cal, bias_nat)]
-        for wa_g, wb_g in ((0.15, 0.85), (0.30, 0.70), (0.50, 0.50), (0.70, 0.30), (0.85, 0.15), (0.0, 1.0), (1.0, 0.0)):
+        raw_grid = (
+            (0.15, 0.85), (0.25, 0.75), (0.35, 0.65), (0.40, 0.60), (0.45, 0.55),
+            (0.50, 0.50), (0.60, 0.40), (0.70, 0.30), (0.85, 0.15), (0.0, 1.0), (1.0, 0.0),
+        )
+        eff_grid = [
+            (wa_g, wb_g) for wa_g, wb_g in raw_grid
+            if wa_g >= float(min_w_a) - 1e-6 and wb_g >= float(min_w_b) - 1e-6
+        ] or list(raw_grid)
+        for wa_g, wb_g in eff_grid:
             bc_g, bn_g = _fit_bias_for_pair(wa_g, wb_g)
             cand_pairs.append((wa_g, wb_g, bc_g, bn_g))
         mp_opts = tuple(dict.fromkeys([*m_pos_grid, 12.0]))

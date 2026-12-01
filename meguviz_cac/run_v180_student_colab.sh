@@ -18,11 +18,12 @@ V161_DATA_DIR="${V161_DATA_DIR:-$DRIVE_ROOT/v161_data}"
 V161_DRIVE_OUT="${V161_DRIVE_OUT:-$DRIVE_ROOT/v161_production}"
 V180_DATA_DIR="${V180_DATA_DIR:-$DRIVE_ROOT/v180_data}"
 V180_ST_DIR="${V180_ST_DIR:-$DRIVE_ROOT/v180_superteacher}"
-VERSION_PREFIX="${VERSION_PREFIX:-v1.8.2}"
-V180_DRIVE_OUT="${V180_DRIVE_OUT:-$DRIVE_ROOT/v182_production}"
+VERSION_PREFIX="${VERSION_PREFIX:-v1.8.3}"
+V180_DRIVE_OUT="${V180_DRIVE_OUT:-$DRIVE_ROOT/v183_production}"
 WHEEL_DIR="${WHEEL_DIR:-$DRIVE_ROOT/wheels}"
 
-WORK_ROOT="${WORK_ROOT:-/content/out_v182}"
+WORK_ROOT="${WORK_ROOT:-/content/out_v183}"
+OUT_RTD6="$WORK_ROOT/${VERSION_PREFIX}-RTD6"
 OUT_RTD="$WORK_ROOT/${VERSION_PREFIX}-RTD"
 OUT_BASE="$WORK_ROOT/${VERSION_PREFIX}-Base"
 OUT_PRIME="$WORK_ROOT/${VERSION_PREFIX}-Prime"
@@ -30,26 +31,32 @@ OUT_R0MAX="$WORK_ROOT/${VERSION_PREFIX}-R0Max"
 SHARED_R0_V180="${SHARED_R0_V180:-$V180_DRIVE_OUT/shared_r0_${VERSION_PREFIX}_turbo.pt}"
 SHARED_CHARLM="${SHARED_CHARLM:-$V161_DRIVE_OUT/shared_oof_charlm_v161.pkl}"
 RTD_TOK_CACHE="${RTD_TOK_CACHE:-$V180_DRIVE_OUT/electra_rtd_wordpiece_8k.json}"
+RTD6_TOK_CACHE="${RTD6_TOK_CACHE:-$V180_DRIVE_OUT/electra_rtd_wordpiece_7k.json}"
 LOG_DRIVER="${LOG_DRIVER:-/content/log_${VERSION_PREFIX}_student_driver.txt}"
 
 BS="${BS:-256}"
 EVAL_BS="${EVAL_BS:-1024}"
 P1_STEPS="${P1_STEPS:-4000}"
-P2_STEPS="${P2_STEPS:-4400}"
+P2_STEPS="${P2_STEPS:-6000}"
 P2_LR="${P2_LR:-8.0e-4}"
-RTD_P2_LR="${RTD_P2_LR:-6.0e-4}"
+RTD_P2_LR="${RTD_P2_LR:-5.0e-4}"
 RTD_FREEZE_STEPS="${RTD_FREEZE_STEPS:-200}"
-RTD_LR_MULT="${RTD_LR_MULT:-0.25}"
+RTD_LR_MULT="${RTD_LR_MULT:-0.30}"
+RTD_LLRD="${RTD_LLRD:-0.85}"
 RTD_VOCAB_SIZE="${RTD_VOCAB_SIZE:-8192}"
-REAL_AI_UPSAMPLE="${REAL_AI_UPSAMPLE:-2}"
-SHORT_REAL_AI_UPSAMPLE="${SHORT_REAL_AI_UPSAMPLE:-3}"
+RTD6_VOCAB_SIZE="${RTD6_VOCAB_SIZE:-7168}"
+REAL_AI_UPSAMPLE="${REAL_AI_UPSAMPLE:-1}"
+SHORT_REAL_AI_UPSAMPLE="${SHORT_REAL_AI_UPSAMPLE:-2}"
 EN_SYNTH_RESERVE="${EN_SYNTH_RESERVE:-1500}"
 DEEP_NATURAL_FRAC="${DEEP_NATURAL_FRAC:-0.65}"
-EBA_MIN_W_R0="${EBA_MIN_W_R0:-0.30}"
-P3_QAT_STEPS="${P3_QAT_STEPS:-360}"
+EBA_MIN_W_R0="${EBA_MIN_W_R0:-0.35}"
+EBA_MIN_W_DEEP="${EBA_MIN_W_DEEP:-0.40}"
+P3_QAT_STEPS="${P3_QAT_STEPS:-450}"
+QAT_LR="${QAT_LR:-2.0e-5}"
 SEED="${SEED:-20261231}"
+RUN_TRACK_RTD6="${RUN_TRACK_RTD6:-1}"
 RUN_TRACK_RTD="${RUN_TRACK_RTD:-1}"
-RUN_TRACK_BASE="${RUN_TRACK_BASE:-1}"
+RUN_TRACK_BASE="${RUN_TRACK_BASE:-0}"
 RUN_TRACK_PRIME="${RUN_TRACK_PRIME:-0}"
 RUN_TRACK_R0MAX="${RUN_TRACK_R0MAX:-0}"
 MPS_PARALLEL="${MPS_PARALLEL:-0}"
@@ -59,9 +66,10 @@ COMPILE_DYNAMIC="${COMPILE_DYNAMIC:-1}"
 AMP_BF16="${AMP_BF16:-1}"
 PREFETCH_WORKERS="${PREFETCH_WORKERS:-4}"
 
-mkdir -p "$WORK_ROOT" "$OUT_RTD" "$OUT_BASE" "$OUT_PRIME" "$OUT_R0MAX" \
-  "$V180_DRIVE_OUT/${VERSION_PREFIX}-RTD" "$V180_DRIVE_OUT/${VERSION_PREFIX}-Base" \
-  "$V180_DRIVE_OUT/${VERSION_PREFIX}-Prime" "$V180_DRIVE_OUT/${VERSION_PREFIX}-R0Max" "$WHEEL_DIR"
+mkdir -p "$WORK_ROOT" "$OUT_RTD6" "$OUT_RTD" "$OUT_BASE" "$OUT_PRIME" "$OUT_R0MAX" \
+  "$V180_DRIVE_OUT/${VERSION_PREFIX}-RTD6" "$V180_DRIVE_OUT/${VERSION_PREFIX}-RTD" \
+  "$V180_DRIVE_OUT/${VERSION_PREFIX}-Base" "$V180_DRIVE_OUT/${VERSION_PREFIX}-Prime" \
+  "$V180_DRIVE_OUT/${VERSION_PREFIX}-R0Max" "$WHEEL_DIR"
 cd "$REPO_DIR"
 export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=true
@@ -119,7 +127,11 @@ done
 
 LOCAL_ST_POOL="/content/v180_superteacher_distill_pool.jsonl.gz"
 LOCAL_CAL_40K="/content/v180_cal_vidguard_40k.jsonl.gz"
-if [ -f "$V180_ST_DIR/v182_superteacher_14t_mined_pool.jsonl.gz" ]; then
+if [ -f "$V180_ST_DIR/v183_superteacher_14t_takd_pool.jsonl.gz" ]; then
+  echo "[$(date +%H:%M:%S)] Staging v1.8.3 14T+TAKD-102M pool -> $LOCAL_ST_POOL" | tee -a "$LOG_DRIVER"
+  ls -lh "$V180_ST_DIR/v183_superteacher_14t_takd_pool.jsonl.gz" | tee -a "$LOG_DRIVER"
+  cp -f "$V180_ST_DIR/v183_superteacher_14t_takd_pool.jsonl.gz" "$LOCAL_ST_POOL"
+elif [ -f "$V180_ST_DIR/v182_superteacher_14t_mined_pool.jsonl.gz" ]; then
   echo "[$(date +%H:%M:%S)] Staging v1.8.2 14T+Aux15 mined pool -> $LOCAL_ST_POOL" | tee -a "$LOG_DRIVER"
   ls -lh "$V180_ST_DIR/v182_superteacher_14t_mined_pool.jsonl.gz" | tee -a "$LOG_DRIVER"
   cp -f "$V180_ST_DIR/v182_superteacher_14t_mined_pool.jsonl.gz" "$LOCAL_ST_POOL"
@@ -151,11 +163,13 @@ COMMON_ARGS=(
   --p2-steps "$P2_STEPS"
   --p2-lr "$P2_LR"
   --p3-qat-steps "$P3_QAT_STEPS"
+  --qat-lr "$QAT_LR"
   --real-ai-upsample "$REAL_AI_UPSAMPLE"
   --short-real-ai-upsample "$SHORT_REAL_AI_UPSAMPLE"
   --en-synth-reserve "$EN_SYNTH_RESERVE"
   --deep-natural-frac "$DEEP_NATURAL_FRAC"
   --eba-min-w-r0 "$EBA_MIN_W_R0"
+  --eba-min-w-deep "$EBA_MIN_W_DEEP"
   --freeze-r0
   --auto-ship-gate
   --use-b2b-hopfield
@@ -235,8 +249,17 @@ RTD_EXTRA_ARGS=(
   --p2-lr "$RTD_P2_LR"
   --rtd-freeze-steps "$RTD_FREEZE_STEPS"
   --rtd-lr-mult "$RTD_LR_MULT"
+  --rtd-llrd "$RTD_LLRD"
   --rtd-vocab-size "$RTD_VOCAB_SIZE"
   --rtd-tokenizer-cache "$RTD_TOK_CACHE"
+)
+RTD6_EXTRA_ARGS=(
+  --p2-lr "$RTD_P2_LR"
+  --rtd-freeze-steps "$RTD_FREEZE_STEPS"
+  --rtd-lr-mult "$RTD_LR_MULT"
+  --rtd-llrd "$RTD_LLRD"
+  --rtd-vocab-size "$RTD6_VOCAB_SIZE"
+  --rtd-tokenizer-cache "$RTD6_TOK_CACHE"
 )
 
 # Launch ALL enabled student tracks
@@ -244,6 +267,7 @@ if [ "$MPS_PARALLEL" = "1" ]; then
   echo "[$(date +%H:%M:%S)] Starting CUDA MPS & launching enabled ${VERSION_PREFIX} student tracks in PARALLEL..." | tee -a "$LOG_DRIVER"
   nvidia-cuda-mps-control -d 2>/dev/null || true
   PIDS=()
+  [ "$RUN_TRACK_RTD6" = "1" ] && { run_track "${VERSION_PREFIX}-RTD6" "rtd6" "$OUT_RTD6" "${RTD6_EXTRA_ARGS[@]}" & PIDS+=($!); }
   [ "$RUN_TRACK_RTD" = "1" ] && { run_track "${VERSION_PREFIX}-RTD" "rtd" "$OUT_RTD" "${RTD_EXTRA_ARGS[@]}" & PIDS+=($!); }
   [ "$RUN_TRACK_PRIME" = "1" ] && { run_track "${VERSION_PREFIX}-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180" & PIDS+=($!); }
   [ "$RUN_TRACK_BASE" = "1" ] && { run_track "${VERSION_PREFIX}-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180" & PIDS+=($!); }
@@ -254,6 +278,7 @@ if [ "$MPS_PARALLEL" = "1" ]; then
   done
   [ "$FAIL" = "0" ] || { echo "[ERROR] One or more parallel ${VERSION_PREFIX} tracks failed!"; exit 1; }
 else
+  [ "$RUN_TRACK_RTD6" = "1" ] && run_track "${VERSION_PREFIX}-RTD6" "rtd6" "$OUT_RTD6" "${RTD6_EXTRA_ARGS[@]}"
   [ "$RUN_TRACK_RTD" = "1" ] && run_track "${VERSION_PREFIX}-RTD" "rtd" "$OUT_RTD" "${RTD_EXTRA_ARGS[@]}"
   [ "$RUN_TRACK_BASE" = "1" ] && run_track "${VERSION_PREFIX}-Base" "base" "$OUT_BASE" --init-r0-ckpt "$SHARED_R0_V180"
   [ "$RUN_TRACK_PRIME" = "1" ] && run_track "${VERSION_PREFIX}-Prime" "prime" "$OUT_PRIME" --init-r0-ckpt "$SHARED_R0_V180"
@@ -266,7 +291,7 @@ import json, sys
 from pathlib import Path
 root, pfx = Path(sys.argv[1]), sys.argv[2]
 board = {}
-for ver in (f"{pfx}-RTD", f"{pfx}-Base", f"{pfx}-Prime", f"{pfx}-R0Max"):
+for ver in (f"{pfx}-RTD6", f"{pfx}-RTD", f"{pfx}-Base", f"{pfx}-Prime", f"{pfx}-R0Max"):
     mp = root / ver / f"metrics-{ver}.json"
     if mp.is_file():
         d = json.loads(mp.read_text(encoding="utf-8"))

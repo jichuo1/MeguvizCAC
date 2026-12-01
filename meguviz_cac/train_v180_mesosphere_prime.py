@@ -592,8 +592,10 @@ def main() -> None:
     ap.add_argument("--rtd-vocab-size", type=int, default=8192, help="Pruned WordPiece vocab size for arch=rtd (<= 5.00 MiB)")
     ap.add_argument("--rtd-tokenizer-cache", type=Path, default=None, help="Optional cached pruned WordPiece tokenizer JSON path for arch=rtd")
     ap.add_argument("--rtd-freeze-steps", type=int, default=200, help="Phase 2a warm-freeze steps for pretrained RTD stem while core/heads align")
-    ap.add_argument("--rtd-lr-mult", type=float, default=0.25, help="Differential LR multiplier on pretrained RTD stem in Phase 2a")
-    ap.add_argument("--eba-min-w-r0", type=float, default=0.30, help="Minimum R0 weight floor in EBA-H fitted monotone pair")
+    ap.add_argument("--rtd-lr-mult", type=float, default=0.30, help="Differential LR multiplier on top pretrained RTD layer in Phase 2a")
+    ap.add_argument("--rtd-llrd", type=float, default=0.85, help="Layer-wise LR decay factor across pretrained RTD layers (top->bottom)")
+    ap.add_argument("--eba-min-w-r0", type=float, default=0.35, help="Minimum R0 weight floor in EBA-H fusion")
+    ap.add_argument("--eba-min-w-deep", type=float, default=0.40, help="Minimum Deep weight floor in EBA-H fusion")
     ap.add_argument("--r0-kd-weight", type=float, default=0.75, help="Phase 1 R0 soft-KD weight from Super-Teacher array")
     ap.add_argument("--deep-kd-weight", type=float, default=0.80, help="Phase 2a Deep soft-KD weight from Super-Teacher array")
     ap.add_argument("--logit-huber-weight", type=float, default=0.06, help="Smooth Huber logit distillation weight on low-disagreement teacher consensus")
@@ -1330,6 +1332,8 @@ def main() -> None:
     b2b_warmup_end = max(1, int(round(stage2_start * 0.25)))
     r0_ids = {id(p) for p in model.rung0.parameters()} | {id(p) for p in model.apd_exit_head.parameters()}
     rtd_stem_prefixes = ("word_emb_a.", "word_emb_p.", "rtd_pos_emb", "rtd_emb_ln.", "prelude_blocks.")
+    n_rtd_layers = len(model.prelude_blocks) if model.use_rtd_stem else 0
+    rtd_layer_buckets: dict[int, list[torch.nn.Parameter]] = {}
     rtd_stem_params: list[torch.nn.Parameter] = []
     core_head_params: list[torch.nn.Parameter] = []
     for pname, p in model.named_parameters():
@@ -1337,21 +1341,37 @@ def main() -> None:
             continue
         if model.use_rtd_stem and pname.startswith(rtd_stem_prefixes):
             rtd_stem_params.append(p)
+            if pname.startswith("prelude_blocks."):
+                try:
+                    li = int(pname.split(".")[1])
+                    depth_from_top = max(0, (n_rtd_layers - 1) - li)
+                except Exception:
+                    depth_from_top = 0
+            else:
+                depth_from_top = n_rtd_layers
+            rtd_layer_buckets.setdefault(depth_from_top, []).append(p)
         else:
             core_head_params.append(p)
     rtd_freeze_end = 0
     if model.use_rtd_stem and rtd_stem_params:
         rtd_freeze_end = min(max(1, stage2_start // 3), 2 if args.smoke_test else int(args.rtd_freeze_steps))
-        opt2a = _make_adamw([
-            {"params": core_head_params + list(era_grl.parameters()), "lr": float(args.p2_lr), "lr_mult": 1.0, "weight_decay": 0.01},
-            {"params": rtd_stem_params, "lr": float(args.p2_lr) * float(args.rtd_lr_mult), "lr_mult": float(args.rtd_lr_mult), "weight_decay": 0.01},
-        ], device)
+        llrd = max(0.50, min(1.0, float(args.rtd_llrd)))
+        opt_groups: list[dict[str, Any]] = [
+            {"params": core_head_params + list(era_grl.parameters()), "lr": float(args.p2_lr), "lr_mult": 1.0, "is_rtd": False, "weight_decay": 0.01}
+        ]
+        for d_top in sorted(rtd_layer_buckets.keys()):
+            mult_d = float(args.rtd_lr_mult) * (llrd ** d_top)
+            opt_groups.append({
+                "params": rtd_layer_buckets[d_top], "lr": float(args.p2_lr) * mult_d,
+                "lr_mult": mult_d, "is_rtd": True, "weight_decay": 0.01,
+            })
+        opt2a = _make_adamw(opt_groups, device)
         if rtd_freeze_end > 0:
             for p in rtd_stem_params:
                 p.requires_grad_(False)
-            print(f"  [v1.8.2-RTD WarmFreeze] Freezing {len(rtd_stem_params)} RTD stem tensors for first {rtd_freeze_end} steps (lr_mult={args.rtd_lr_mult})", flush=True)
+            print(f"  [v1.8.3-RTD WarmFreeze] Freezing {len(rtd_stem_params)} RTD stem tensors ({len(rtd_layer_buckets)} LLRD groups, llrd={llrd}) for first {rtd_freeze_end} steps (top_mult={args.rtd_lr_mult})", flush=True)
     else:
-        opt2a = _make_adamw([{"params": core_head_params + list(era_grl.parameters()), "lr": float(args.p2_lr), "lr_mult": 1.0, "weight_decay": 0.01}], device)
+        opt2a = _make_adamw([{"params": core_head_params + list(era_grl.parameters()), "lr": float(args.p2_lr), "lr_mult": 1.0, "is_rtd": False, "weight_decay": 0.01}], device)
 
     _D02_TEMPLATES = (
         "楼上那套分析纯属胡扯：{ai}",
@@ -1436,11 +1456,10 @@ def main() -> None:
             lr_now = _cosine_lr(step, max(1, stage2_start - 1), float(args.p2_lr), warmup_s=min(120, max(2, stage2_start // 10)))
             _set_opt_lr(opt2a, lr_now)
             if rtd_freeze_end > 0 and len(opt2a.param_groups) > 1:
-                if step <= rtd_freeze_end:
-                    opt2a.param_groups[1]["lr"] = 0.0
-                else:
-                    rtd_ramp = min(1.0, float(step - rtd_freeze_end) / float(max(1, min(100, (stage2_start - rtd_freeze_end) // 5))))
-                    opt2a.param_groups[1]["lr"] = lr_now * float(args.rtd_lr_mult) * rtd_ramp
+                rtd_ramp = 0.0 if step <= rtd_freeze_end else min(1.0, float(step - rtd_freeze_end) / float(max(1, min(120, (stage2_start - rtd_freeze_end) // 5))))
+                for pg in opt2a.param_groups:
+                    if pg.get("is_rtd", False):
+                        pg["lr"] = lr_now * float(pg.get("lr_mult", 1.0)) * rtd_ramp
         cur_opt.zero_grad(set_to_none=True)
 
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
@@ -1599,7 +1618,7 @@ def main() -> None:
         if q_rtd_p:
             opt3 = _make_adamw([
                 {"params": q_core_p, "lr": float(args.qat_lr), "lr_mult": 1.0, "weight_decay": 0.005},
-                {"params": q_rtd_p, "lr": float(args.qat_lr) * 0.50, "lr_mult": 0.50, "weight_decay": 0.005},
+                {"params": q_rtd_p, "lr": float(args.qat_lr) * 0.35, "lr_mult": 0.35, "weight_decay": 0.005},
             ], device)
         else:
             opt3 = _make_adamw([{"params": q_core_p, "lr": float(args.qat_lr), "lr_mult": 1.0, "weight_decay": 0.005}], device)
@@ -1683,7 +1702,7 @@ def main() -> None:
     mn_grid = tuple(float(x) for x in args.eba_m_neg_grid.split(",") if x.strip())
     cv_fusion = fit_crossview_eba_h_fusion(
         p_fit["logit_ai_r0"], p_fit["logit_ai_t4"], y_fit_ai, pi_nat=float(args.eba_pi_nat),
-        m_pos_grid=mp_grid, m_neg_grid=mn_grid, min_w_a=float(args.eba_min_w_r0), min_w_b=0.20,
+        m_pos_grid=mp_grid, m_neg_grid=mn_grid, min_w_a=float(args.eba_min_w_r0), min_w_b=float(args.eba_min_w_deep),
         cert_r0=p_cert["logit_ai_r0"], cert_deep=p_cert["logit_ai_t4"], cert_y=y_cert_ai,
     ) if args.use_eba_h else {"enabled": False, "formula": "none"}
     if len(y_cert_ai) >= 16 and y_cert_ai.sum() >= 2:
