@@ -267,8 +267,9 @@ def _auto_token_budgets(backbone_key: str, ft_mode: str, device: torch.device, s
         return (8192, 64, 32768, 256, 128) if is_g4 else (2048, 16, 8192, 64, 128)
     if backbone_key in ("qwen3_embedding_4b", "qwen35_2b"):
         if is_b300:
+            tr_tok = 32768 if backbone_key == "qwen35_2b" else 49152
             inf_tok = 49152 if backbone_key == "qwen35_2b" else 131072
-            return 49152, 256, inf_tok, 512, 128
+            return tr_tok, 256, inf_tok, 512, 128
         return (16384, 128, 49152, 384, 128) if is_g4 else (4096, 32, 16384, 128, 128)
     # Bidirectional bridges (`bge_m3` 568M, `electra_base` 102M, `mmbert_small` 140M, `embeddinggemma_2`)
     if is_b300:
@@ -746,7 +747,7 @@ def main() -> None:
         model.enable_gradient_checkpointing()
 
     compiled_ok = False
-    if bool(args.compile) and (not args.smoke_test) and device.type == "cuda" and ("moe" not in args.backbone) and ("qwen35" not in args.backbone):
+    if bool(args.compile) and (not use_grad_ckpt) and (not args.smoke_test) and device.type == "cuda" and ("moe" not in args.backbone) and ("qwen35" not in args.backbone):
         try:
             model.base.encoder = torch.compile(model.base.encoder, dynamic=True)  # type: ignore[assignment]
             compiled_ok = True

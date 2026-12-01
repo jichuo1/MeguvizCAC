@@ -325,11 +325,11 @@ S1B_IN_POOL="${S0_POOL}"
 S1B_IN_EMB_ARGS=()
 
 if [[ "${RUN_STAGE1_MOE35B}" == "1" ]]; then
-  # B300 288GB runs 35B-A3B hybrid_moe with --no-grad-ckpt (~135 GB VRAM -> +35% faster!)
+  # Use gradient checkpointing for pure-PyTorch DeltaNet on B300 (keeps VRAM ~100GB instead of >280GB!)
   "${PY}" -m meguviz_cac.train_v200_prism_stage \
     --stage-name "stage1a_ultra_35b_a3b" \
     --backbone "qwen35_35b_a3b" \
-    --ft-mode "hybrid_moe" --lora-r 128 --no-grad-ckpt --prefetch-workers 4 \
+    --ft-mode "hybrid_moe" --lora-r 128 --prefetch-workers 4 \
     --in-pool "${S0_POOL}" \
     --cal-vidguard "${CAL_VIDGUARD}" \
     --stage0-z-matrix "${S0_ZMAT}" \
@@ -355,11 +355,12 @@ if [[ ${#S1_ANCHORS[@]} -gt 0 ]]; then
   S1B_ANC_ARGS=(--anchor-scores-npz "${S1_ANCHORS[@]}")
 fi
 
+# 7.59B Full-FT needs gradient checkpointing on single B300 268 GiB (without it, 36L x 24k tok activations hit 266 GiB OOM!)
 "${PY}" -m meguviz_cac.train_v200_prism_stage \
   --stage-name "stage1b_ultra_qwen3_emb_8b" \
   --backbone "qwen3_embedding_8b" \
-  --ft-mode "full" --backbone-lr 1.6e-5 --head-lr 2.0e-4 --llrd 0.92 --no-grad-ckpt \
-  --prefetch-workers 4 "${COMPILE_ARGS[@]}" \
+  --ft-mode "full" --backbone-lr 1.6e-5 --head-lr 2.0e-4 --llrd 0.92 \
+  --prefetch-workers 4 \
   --in-pool "${S1B_IN_POOL}" \
   --cal-vidguard "${CAL_VIDGUARD}" \
   --stage0-z-matrix "${S0_ZMAT}" \
@@ -385,7 +386,7 @@ S2_DIR="${WORK_DIR}/stage2_bridge_2b"
 "${PY}" -m meguviz_cac.train_v200_prism_stage \
   --stage-name "stage2_bridge_qwen35_2b" \
   --backbone "qwen35_2b" \
-  --ft-mode "full" --backbone-lr 2.2e-5 --head-lr 2.5e-4 --llrd 0.92 --no-grad-ckpt --prefetch-workers 4 \
+  --ft-mode "full" --backbone-lr 2.2e-5 --head-lr 2.5e-4 --llrd 0.92 --prefetch-workers 4 \
   --in-pool "${S1_POOL}" \
   --cal-vidguard "${CAL_VIDGUARD}" \
   --stage0-z-matrix "${S0_ZMAT}" \
