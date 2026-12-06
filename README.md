@@ -80,6 +80,7 @@ Model archives are published on [GitHub Releases](https://github.com/jichuo1/Meg
 
 - `bil_models.json` — BIL classifier catalog & benchmark metadata (`schemaVersion: 1`)
 - `meguviz_cac/` — Core `v2.5.0` ApexPrism architecture (`v230_prism_hybrid.py`), FP32 ONNX engine & MGVZ12 unpacker (`v230_onnx_engine.py`), training/calibration/QAT pipeline (`train_v230_prism_hybrid.py`), teacher bridges (`train_v230_bridge.py`), and `Meta-V2.3` cohort fusion (`train_v212_meta_v22_head.py`)
+- `docs/rubric-v3.0-master.md` — Authoritative MeguvizCAC Rubric v3.0 Master Standard (three-track AI / Promo-Spam / Uncertain adjudication rules & teacher System Prompt)
 - `docs/training-preflight-manual.md` — Authoritative 15-point Pre-Flight Audit Manual, `v2.4.0–v2.5.0` empirical lessons (`L1–L10`), and `v3.0.0` anti-regression guardrails & `94.0+` architecture/data blueprint
 - `PROGRESS.md` — Release history and milestone summary
 - `AGENTS.md` — Project-wide engineering guardrails (zero-leakage, zero-local-compute, and immutable release gates)
