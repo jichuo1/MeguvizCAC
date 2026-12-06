@@ -18,6 +18,7 @@ bili-ai-comment-queue.json
 bili-live-20261122-*
 
 # Runtime scratch, tools, and intermediate generation dirs
+/scratch/paradiseloop-native/
 round01/zcode-runtime/
 round01/synthetic-scale/
 round01/bili-round01-deepseek-*.jsonl
@@ -56,3 +57,14 @@ Thumbs.db
 
 v08-datafactory-*/
 v11-omniguard-datafactory/
+v12*-*/
+v13-*/
+v14-*/
+v16-*/
+v184-*/
+cac-bench-v1/
+master-db/
+scratch/
+external-gemini-flat-packs/
+god-tier-500-standard/
+

@@ -1,75 +1,85 @@
 # MeguvizCAC
 
-**MeguvizCAC** (Meguviz Comment AI Classifier) is a topic-debiased, extensible Chinese Bilibili comment AI-generation detector (`INT8 ONNX`, `10.4–23.9 MB`) trained via a multi-stage multi-teacher distillation pipeline:
-
-1. **Stage-1: Gemini 4 Hydrogen (XHigh) Blind Rubric v2 + Colab L4 Dual-Backbone Relabeling (350,387 rows)**
-   - Eliminates nickname-rule artifacts (~73% of legacy AI labels) and 24-scene synthetic topic leakage.
-   - Directly blind-scored **1,450** stratified Gold rows with `Gemini 4 Hydrogen (XHigh)` across two rounds (800 Round-1 + 650 Round-2 active learning).
-   - Distilled over all **350,387** frozen comments (`200,370` Bilibili + `150,000` confirmed synthetic AI + `17` blind screenshot probes `U001–U017`) using topic-free 150k style GBDT + 5-fold GroupKFold `hfl/chinese-macbert-base` & `hfl/chinese-roberta-wwm-ext` + Isotonic calibration (`OOF AUROC = 0.9703`, `Spearman = 0.8527` on real Bilibili Gold).
-2. **Stage-2: `MeguvizCAC v0.1` -> `Qwen3.8-27B` Comment Understanding + Gemini 4 Literary Quality Gate -> `MeguvizCAC v0.2`**
-   - **`MeguvizCAC v0.1`**: `BAAI/bge-small-zh-v1.5` (`max_len=192`, `head_len=140`) trained on Stage-1 relabeled `train` split with uncertainty-weighted soft targets, temperature-calibrated & exported to dynamic `INT8 ONNX`.
-   - **`Qwen/Qwen3.8-27B` Teacher**: Broad comment-understanding pass (`enable_thinking=False`) extracting 8 pragmatic tags (`recap`, `contrast_thesis`, `assistant_leak`, `contextual_ellipsis`, `external_personal_exp`, `irony_parody`, `lyrical_emotion`, `community_slang`), semantic intent, and topic-matched counterfactual twins.
-   - **Gemini 4 (`Hydrogen XHigh`) Literary Gate & Minimal-Pair Teacher**: Audits high-disagreement / lyrical / ironic Qwen outputs, blocks space-disguised persona leaks (`本鱼` + spaces/kaomoji), curates literary minimal pairs, and trains **`MeguvizCAC v0.2`** with multi-task auxiliary heads (pruned at ONNX export for zero runtime overhead).
+**MeguvizCAC** (Meguviz Comment AI Classifier) is a compact, zero-PII, edge-deployable Chinese Bilibili comment **AI-generation & Sponsored-Promo dual-task detector** designed for on-device ONNX Runtime execution (`<= 9.50 MiB` complete bootable package) and seamless integration with [Bilibili Innocent Lab (BIL)](https://github.com/jichuo1/Bilibili_Innocent_Lab).
 
 ---
 
-## Stage-1 Relabeling Summary (`350,387` Frozen Rows)
+## Latest Official Release: `v2.5.0-ApexPrism-Zenith`
 
-| Cohort | Total | `human_like` (0–30) | `uncertain` (31–69) | `ai_like` (70–100) | Provenance |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| `bili` (DSH + non-DSH) | 200,370 | 140,943 | 55,332 | 4,095 | `unverified` |
-| `deepseek` (confirmed synth) | 100,000 | 6,786 | 79,594 | 13,620 | `confirmed_ai` |
-| `other_models` (confirmed synth) | 50,000 | 2,960 | 39,215 | 7,825 | `confirmed_ai` |
-| `user_confirmed` (`U001–U017`) | 17 | 2 | 3 | 12 | `confirmed_ai` |
+> **Release Node**: [`v2.5.0`](https://github.com/jichuo1/MeguvizCAC/releases/tag/v2.5.0) — the first and flagship certified release of the `MeguvizCAC 2.x` generation.
+>
+> **Bootable Package**: `meguvizcac-v2.5.0-ApexPrism-Zenith-bootable-v12.zip` (`9,613,550 bytes` = **`9.17 / 9.50 MiB`** `DEFLATE -9`, explicit 8-file allowlist, pure FP32 Opset-17 ONNX, `SHA-256: 05e235fd1caf8bfa8f2c86e46fca75badb6c34f4c11a730be030374839a4007d`).
 
-- Independent 60-sample flip audit ([hydrogen-final-audit.md](relabel-hydrogen/hydrogen-final-audit.md)): **52/60 (86.7%)** strict pass rate (**93.3%** direct blind, **95.0%** directional accuracy).
+### Architecture Highlights (`prism_electra_hybrid_tok12_engram_r0seam_12l_256_v240`)
+- **Hybrid Pretrained Backbone**: 12-layer `H=256` ELECTRA-initialized hybrid encoder (`max_len=512`), 4-layer depthwise short-conv adapters (`k=7`), `TokSide12` subword-boundary cues, `Engram` lexical memory, and `R0StarRepASP` character n-gram fastpath with Zero-FN dual-task SCRC/IUT early-exit routing.
+- **SpanMIL & Strict F6 Orthogonal Isolation**: Multi-scale span convolution (`k=7, 15`), gated-attention MIL, damped Noisy-OR, and bit-exact orthogonal AI vs. Promo subspaces (`F6_u32_xor === 0`).
+- **LARDO Multi-Codec Packing (`MGVZ12`)**: `eh_attnW8_u4` protects **100% of 12-layer Attention `Q/K/V/O`**, `word_emb_a`, `L0`, `L11`, and heads in `W8` while packing mid-layer FFNs in `U4` (`9.17 MiB` real `DEFLATE -9` complete bootable ZIP).
+- **Plateau 3-Zone Calibration & `Meta-V2.3` Cohort Fusion**: Strictly monotonic human-tail-safe calibration (`p(-3) < 0.015`) that unlocks full-page `Meta-V2.3` cohort-raid fusion (`10.9 KiB` ONNX, zero PII, exact `0.0` masked zero-drift).
+- **Zero-Leakage & Multi-Family Distillation**: Distilled from a strict `0/0/0` video-disjoint 28B multi-family OOF super-teacher array (`Gemma2-9B + Qwen3-8B + GLM4-9B` + encoder bridges) and certified on read-only `CACBench v1.0`.
 
 ---
 
-## Student Benchmarks (`MeguvizCAC v0.1` vs `v0.2` vs `v0.3-Loop` on Held-Out `test` & Blind `U001–U017`)
+## Certified Benchmarks (`CACBench v1.0`, Dual-Backend)
 
-| Version | Backbone & Format | `test_bili_gold` AUROC / AP | `test_bili_gold` Spearman | `probe_u001_u017` AUROC / Recall@70 | ONNX / Zip | Local Real-500 Win CPU (1-thr) | Status |
-| :--- | :--- | :---: | ---: | :---: | :---: | :---: | :--- |
-| **`v0.1`** | `BAAI/bge-small-zh-v1.5` INT8 ONNX (`4L`) | `0.9552` / `0.9349` | `0.8537` | `0.8667` / `75.0%` (`P=1.00`) | `23.9 MB` | — (`9.73 ms` Colab) | Released (`v0.1.0`) |
-| **`v0.2`** | Dual-Teacher (`Qwen3.8-27B` + Gemini 4) INT8 (`4L`) | `0.9530` / `0.9111` | **`0.8598`** | `0.9167` / `83.3%` (`AP=0.9705`) | `23.9 / 14.6 MB` | `15.12 ms` (`15.25 ms` b32) | Released (`v0.2.0`) |
-| **`v0.3 (2x4-e192)` [Primary]** | `Prelude(1)+RRT(2×4) E=192 + ByteFallback` INT8 QAT | **`0.9565` / `0.9406`** | `0.8487` | `0.9000` / `83.3%` (`11/17 >= 0.70`) | `15.4 / 9.9 MB` | `20.25 ms` (`1.50` steps / `4.0L` avg) | Released (`v0.3.0`) |
-| **`v0.3 (2x4-e128)` [High-Probe]** | `Prelude(1)+RRT(2×4) E=128 + ByteFallback` INT8 QAT | `0.9546` / `0.9338` | `0.8407` | **`0.9333`** / **`91.7%`** (`13/17 >= 0.70`) | `14.0 / 8.9 MB` | `21.06 ms` (`1.48` steps / `3.96L` avg) | Released (`v0.3.0`) |
-| **`v0.3 (1x5-e128)` [Ultralight]** | `Prelude(1)+RRT(1×5) E=128 + ByteFallback` INT8 QAT | `0.9524` / `0.9166` | `0.8412` | **`0.9333`** / **`91.7%`** (`13/17 >= 0.70`) | **`10.4 / 6.8 MB`** | **`14.48 ms`** (`1.69` steps / `2.69L` avg) | Released (`v0.3.0`) |
+| Metric | CUDA Backend | ONNX Backend (FP32 Opset-17) | Release Gate |
+|---|---:|---:|---|
+| **`CACScore_v1`** | **`92.62`** | **`92.66`** (`ONNX >= CUDA`) | `>= 92.60` |
+| **Release Veto Gates** | **PASS (`3/3`)** | **PASS (`3/3`)** | `3/3` PASS |
+| `B1` Pre-LLM 500 FPR (`@0.50`) | `0 / 500` (`0.00%`) | **`0 / 500` (`0.00%`)** | `<= 0.20%` |
+| `B3` OOD 10,000 FPR (`@0.50`) | `1 / 10,000` (`0.01%`) | **`0 / 10,000` (`0.00%`)** | `<= 0.05%` |
+| `C-Q3` Human Promo AI FPR (`@0.50`) | `0 / 81` (`0.00%`) | **`0 / 81` (`0.00%`)** | `<= 1.00%` |
+| `C-Q4` Brand Hard-Neg FPR (`@0.50`) | `0 / 107` (`0.00%`) | **`0 / 107` (`0.00%`)** | `0` FP |
+| `D2` Clean Video Guard FPR (`@0.50`) | `0 / 4,495` (`0.00%`) | **`0 / 4,495` (`0.00%`)** | `0` FP |
+| Core `ROC-AUC` / `PR-AUC` | `0.98048` / `0.98475` | `0.98044` / `0.98469` | — |
+| Core `R@1% FPR` / `ECE` / `Brier` | `89.17%` / `0.1185` / `0.0833` | `89.32%` / `0.1189` / `0.0836` | — |
+| `A1` Stealth AI / `A2` Persona Leak `R@1%` | `90.56%` / `99.30%` | `90.56%` / `99.30%` | — |
+| `A3` Long Hybrid `R@1%` / `ROC-AUC` | `76.88%` / `0.9793` | `77.50%` / `0.9789` | — |
+| `PromoBench v2` Promo `PR-AUC` | `0.9838` | `0.9835` | — |
+| `Dim D` Full-Page Text `ROC` / `R@1%` | `0.9685` / `85.79%` | `0.9685` / `85.79%` | — |
+| `E1` Perturbation Stability / Flip Rate | `0.9910` / `0.95%` | **`0.9911` / `0.95%`** | — |
+| Compute (64-token, 2×MACs) / Latency | `1370.6 MFLOPs` / `0.31 ms` | `1370.6 MFLOPs` / `4.24 ms` | — |
 
-- **`v0.2` Additional Splits**: `val_bili_gold` (`n=208`) AUROC `0.9536 -> 0.9550`, Spearman `0.8701 -> 0.8760`, MAE `10.744 -> 10.311`; `test_dsh_gold` (`n=218`) Spearman `0.8377 -> 0.8452`; `test_bili_gold @val_f05 (0.7908)` Precision `92.39%`, Recall `78.70%`, FPR `4.52%`, F0.5 `0.8929`.
-- **`v0.3-Loop` Additional Highlights (Trained on A100-SXM4-80GB)**:
-  - **`v0.3 (2x4-e192)` [Primary]**: `-35.6%` smaller ONNX, sets new high on `test_bili_gold` AUROC (`0.9565`), AP (`0.9406`), and `@val_f05 (0.8129)` Precision **`97.47%`** / FPR **`1.29%`** / F0.5 **`0.9080`**, plus `test_dsh_gold` AUROC **`0.9516`** (`@val_f05` P=`96.77%`, FPR=`1.52%`, F0.5=`0.8982`). `74.2%–75.4%` of real comments early-exit at step 1.
-  - **`v0.3 (1x5-e128)` [Ultralight]**: `-56.7%` smaller ONNX (`10.36 MB`, `6.84 MB` zip) and **faster than `v0.2` on Windows 1-thread CPU** (`14.48 ms` compact-batch32 vs `15.25 ms` bucketed / `82.85 ms` naive `v0.2`), while raising blind `probe_u001_u017` AUROC to **`0.9333`** (`13/17 >= 0.70`).
-  - **Zero-`[UNK]` Vocabulary Discovery**: Original `BAAI/bge-small-zh-v1.5` (`do_lower_case=false`) collapsed uppercase ASCII (`AI`, `B站`, `Blender`) and Chinese em-dashes (`——`) directly to `[UNK]`. `v0.3`'s `+256` UTF-8 Byte-Fallback slots rescued **`5,793`** unknown spans in 5,000 sampled comments with **`0` `[UNK]`** everywhere.
+### `Meta-V2.3` Whole-Page Cohort Fusion (Unseen OOD Videos, `n = 12,125`)
+- **Status**: Unlocked (`fallback_zero_used = False`, `Forb = 0`, `ORT vs PyTorch max diff = 4.77e-7`, `drift0 = (0.0, 0.0, 0.0)`).
+- **OOD Gains**: `ROC-AUC 0.9450 -> 0.9907 (+0.0457)`, `PR-AUC 0.7552 -> 0.8424 (+0.0872)`, `Recall@95%P 53.21% -> 69.87%`, `Recall@98%P 44.87% -> 66.67% (+21.80%)`, `sh24_pr 0.6981 -> 0.8282`.
+- **Clean-Section Guard (`11,461` pure human rows)**: `fp50 = 1 -> 1`, `fp15 = 55 -> 19` (`-65%` low-score false alerts).
 
-### Adversarial & Literary Stress Comparison (Local CPU INT8 ONNX)
+---
 
-| Stress Case (`verify_onnx.py` / `v03_runtime.py`) | Expected | `v0.1` | `v0.2` | `v0.3 (2x4-e192)` | `v0.3 (2x4-e128)` |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| `A01_persona_space` (`本鱼+空格` disguise) | High AI (`>=0.70`) | `0.2103` | **`0.7935`** | `0.7452` | `0.6839` |
-| `A02_param_kaomoji` (`参数+颜文字` AI reply) | High AI (`>=0.70`) | `0.2774` | `0.7389` | **`0.7690`** | `0.7004` |
-| `A03_concise_emdash` (concise sharp metaphor) | High AI (`>=0.70`) | `0.6529` | `0.8382` | `0.8262` | **`0.8680`** |
-| `A04_aphorism` (antithesis aphorism) | High AI (`>=0.70`) | `0.7681` | **`0.8218`** | `0.7238` | `0.8026` |
-| `A05_recap` (structured subtitle summary) | High AI (`>=0.70`) | **`0.8545`** | `0.8054` | `0.8207` | `0.8099` |
-| `H02_space` (human gaming comment w/ spaces) | Low Human (`<0.30`) | `0.2721` | **`0.1920`** | `0.2439` | `0.2437` |
-| `H03_tech_human` (human tech opinion w/ `Blender`) | Low/Mid (`<0.70`) | `0.6023` | `0.6078` | `0.6608` | **`0.5710`** |
-| `probe_u001_u017` (`ge_070` / median, local INT8) | `12` / high | `8/17` / `0.6774` | `11/17` / `0.7763` | `11/17` (`13>=0.6`) / `0.8089` | **`13/17` / `0.8154`** |
-| Cross-platform zero-`[UNK]` (`kaomoji`/`rare CJK`/`code`/`math`) | `0` `[UNK]` | `[UNK]` leaks | `[UNK]` leaks | **`0 [UNK]`** | **`0 [UNK]`** |
+## Bootable Package Structure (`8/8` Explicit Allowlist)
+
+Every official `v2.5.0` release ZIP is verified via temp-dir unpack, full tensor finiteness audit (`315/315`), and pure FP32 Opset-17 operator audit (`Tile = Loop = If = NonZero = TopK = Range = 0`):
+
+```text
+meguvizcac-v2.5.0-ApexPrism-Zenith-bootable-v12.zip (9.17 MiB)
+├── bundle_v12_prism_hybrid.mgvz      # MGVZ12 W8/U4/FP16 packed model weights
+├── v230_r0_fp32.skel.onnx            # R0 fastpath FP32 Opset-17 skeleton graph
+├── v230_deep_fp32.skel.onnx          # 12L ApexPrism deep FP32 Opset-17 skeleton graph
+├── bili_zero_unk_wp_v210.json        # Zero-[UNK] WordPiece + byte-fallback tokenizer
+├── charlm_v180.bin                   # Compact character language model sidecar
+├── manifest.json                     # Calibration LUTs, Zero-FN R0 routing & metadata
+├── v212_meta_v22_fusion.onnx         # Meta-V2.3 cohort-raid fusion ONNX (10.9 KiB)
+└── meta_v22_fusion_head_v212.json    # Meta-V2.3 zero-PII fusion weights & audit receipt
+```
+
+---
+
+## Bilibili Innocent Lab (`BIL`) Classifier Metadata
+
+This repository provides a root [`bil_models.json`](bil_models.json) following the BIL `comment-model-profile-spec.md` (`schemaVersion: 1`) so the BIL model manager automatically fetches model titles, descriptions, paired `CACBench v1.0` detection/FPR metrics, and hardware-independent 64-token `mflops` directly from:
+
+```text
+https://raw.githubusercontent.com/jichuo1/MeguvizCAC/HEAD/bil_models.json
+```
+
+Model archives are published on [GitHub Releases](https://github.com/jichuo1/MeguvizCAC/releases) with `meguvizcac-*.zip` naming and verified SHA-256 digests.
 
 ---
 
 ## Repository Layout
 
-- `bili_hydrogen_relabel.py` — Hydrogen (XHigh) rubric pack, blind batch scorer, audit, and export SHA256 verifier
-- `bili_hydrogen_distill.py` — Stage-1 Colab GPU topic-debiased distillation (`Model A` + `MacBERT` + `RoBERTa` + `Isotonic`)
-- `relabel-hydrogen/` — Frozen Rubric v2 (`hydrogen-xhigh-rubric-v2.txt`), boundary notes, Stage-1 metrics, final audit, and Stage-2 roadmap
-- `meguviz_cac/` — Student trainers (`train_student.py`, `train_v03_loop.py`), zero-`[UNK]` tokenizer (`v03_tokenizer.py`), dual-ONNX compact-batch runtime (`v03_runtime.py`), Qwen3.8-27B distillation (`qwen_distill.py`), literary gate (`literary_gate.py`), ONNX verifier (`verify_onnx.py`), and `v0.4` corpus collectors (`v04_synth_250k.py`, `v04_bili_ingest.py`, `v04_bili_wave1.js`)
-- `notebooks/` — A100/L4 training & ablation notebook (`MeguvizCAC_08_v03_Loop.ipynb`)
-- `docs/roadmap-v0.3-v0.4.md` — Locked `MeguvizCAC v0.3-Loop` extensible Looped Transformer architecture & `v0.4-DualLoop` 1.25M corpus expansion roadmap
-- Large datasets & quantized ONNX release packages are hosted on [GitHub Releases](https://github.com/jichuo1/MeguvizCAC/releases) (`v0.1-data`, `v0.1.0`, `v0.2-qwen-raw`, `v0.2-data`, `v0.2.0`, `v0.3.0`).
-
-## Colab Notebooks
-
-- **Stage-1 Relabeling (`MeguvizModel 06`)**: [Colab Link](https://colab.research.google.com/drive/1_YT29gFwdCKwFaF7gV_QnzdkFYAAVQWO)
-- **Stage-2 Student & Qwen3.8-27B (`MeguvizCAC 07`)**: [Colab Link](https://colab.research.google.com/drive/1lshjncyEzJ1yWw98kxoasEnvDFHwj-ru)
-- **Stage-3 `v0.3-Loop` A100/L4 Ablations (`MeguvizCAC 08`)**: [Colab Link](https://colab.research.google.com/github/jichuo1/MeguvizCAC/blob/main/notebooks/MeguvizCAC_08_v03_Loop.ipynb)
+- `bil_models.json` — BIL classifier catalog & benchmark metadata (`schemaVersion: 1`)
+- `meguviz_cac/` — Core `v2.5.0` ApexPrism architecture (`v230_prism_hybrid.py`), FP32 ONNX engine & MGVZ12 unpacker (`v230_onnx_engine.py`), training/calibration/QAT pipeline (`train_v230_prism_hybrid.py`), teacher bridges (`train_v230_bridge.py`), and `Meta-V2.3` cohort fusion (`train_v212_meta_v22_head.py`)
+- `docs/training-preflight-manual.md` — Authoritative 15-point Pre-Flight Audit Manual, `v2.4.0–v2.5.0` empirical lessons (`L1–L10`), and `v3.0.0` anti-regression guardrails & `94.0+` architecture/data blueprint
+- `PROGRESS.md` — Release history and milestone summary
+- `AGENTS.md` — Project-wide engineering guardrails (zero-leakage, zero-local-compute, and immutable release gates)

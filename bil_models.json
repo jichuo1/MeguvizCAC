@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "benchmarkNote": "CACBench v1.0（ONNX 端到端，Core @1% FPR）",
+  "updatedAt": "2026-12-07",
+  "models": {
+    "meguvizcac_v2_5_0_apexprism_zenith_bootable_v12": {
+      "title": "MeguvizCAC v2.5.0 ApexPrism-Zenith",
+      "shortDescription": "2.x 世代终极封版（9.17 MB）：CACBench v1.0 ONNX 92.66 分，默认严格档 15,183 条干净人类集 0 误报，全面解锁 Meta-V2.3 整页水军协同与商单识别。",
+      "catchRatePct": 89.3,
+      "falsePositivePct": 0.98,
+      "mflops": 1370.6,
+      "latencyMs": 4.24,
+      "benchmarkNote": "CACBench v1.0（ONNX 端到端，Core @1% FPR）",
+      "extraNote": "0.50 严格档下 B1/B3/Q3/Q4/D2 五大干净人类集 15,183 条 0 误报（Core FPR 0.10%）；抗扰动稳定性 E1 0.9911；商单 Promo PR 0.9835；Meta-V2.3 整页协同 OOD ROC 0.9907（R@98%P +21.8%）。",
+      "updatedAt": "2026-12-07"
+    }
+  }
+}
