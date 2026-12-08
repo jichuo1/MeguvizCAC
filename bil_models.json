@@ -1,8 +1,19 @@
 {
   "schemaVersion": 1,
-  "benchmarkNote": "CACBench v1.0（ONNX 端到端，Core @1% FPR）",
-  "updatedAt": "2026-12-07",
+  "benchmarkNote": "CACBench v2.0（Rubric v3.0，ONNX 端到端，Core @1% FPR）",
+  "updatedAt": "2026-12-08",
   "models": {
+    "meguvizcac_v3_0_0_aegisprism_sovereign_bootable_v12": {
+      "title": "MeguvizCAC v3.0.0 AegisPrism-Sovereign",
+      "shortDescription": "3.0 主权首发版（9.17 MB）：7 教师 Rubric v3.0 蒸馏，CACBench v2.0 ONNX 94.08 分（4/4 否决门全过），B1/Q3/D2 全零误报，校准 ECE 降 31% 至 0.0384。",
+      "catchRatePct": 96.0,
+      "falsePositivePct": 0.93,
+      "mflops": 1370.6,
+      "latencyMs": 15.28,
+      "benchmarkNote": "CACBench v2.0（Rubric v3.0，ONNX 端到端，Core @1% FPR）",
+      "extraNote": "0.50 线上严格档实测：Core 召回 85.71%（仅 2/1,399 误报，FPR 0.14%，相对 v2.5.0 召回 +9.34%），B1(500)/Q3-H5+H6(92)/D2(4,474) 全零误报，B3 10K 仅 2 误报（0.02%）；隐蔽 AI A1 R@0.5% 97.84%；E1 9 变换稳定性 0.9833（翻转率 1.78%）；B3 R0 级联平均 6.0 ms/条；Meta-V2.3 整页协同 OOD ROC 0.9884（纯人类 fp15 45→3）。",
+      "updatedAt": "2026-12-08"
+    },
     "meguvizcac_v2_5_0_apexprism_zenith_bootable_v12": {
       "title": "MeguvizCAC v2.5.0 ApexPrism-Zenith",
       "shortDescription": "2.x 世代终极封版（9.17 MB）：CACBench v1.0 ONNX 92.66 分，默认严格档 15,183 条干净人类集 0 误报，全面解锁 Meta-V2.3 整页水军协同与商单识别。",

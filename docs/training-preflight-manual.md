@@ -102,7 +102,7 @@
 
 ---
 
-## 第九章：筹备新计划前的强制 SOP（“15 问过关清单”）
+## 第九章：筹备新计划前的强制 SOP（“18 问过关清单”）
 
 此后每次筹备新一轮迭代，必须严格按以下 **4 步 SOP** 执行，全部打钩后方可输出正式计划并开机：
 
@@ -128,6 +128,9 @@
 
 ### Step 4：自动化门控与开机 10 秒烟雾测试（开机首跑强制执行）
 - [ ] **Q15**：上述所有不变量是否已写入 `preflight_audit_*.py`（`<5s` 自动化门控），且正式开机后先跑通 **10 秒全流程 `--smoke-test`**（`Stage 0→3b→MGVZ12→ONNX→8 文件启动包→16 样本 CUDA/ONNX 双后端一致性`）全绿，才允许投入正式 GPU 时长？
+- [ ] **Q16**：Same-Basin 派生与 Soup 是否承接了 **Stage 3b 之后、量化之前的纯净 FP16 `*_fp16_master.pt`**（而非丢弃 PostDeep-R0 的 `*_fp16_preqat.pt`）？QAT 采纳门禁是否读取真实的 `post_qat_fit_sel` + `qat_adopted`？Focal 路由平票是否严格保留最大安全 margin？
+- [ ] **Q17**：Bootable ZIP 预估余量是否按**实测非 `.mgvz` 全部文件压缩体积 + 安全缓冲**设定（8 文件含 Meta 至少 `+0.325 MiB`）？并行评测共享只读目录（`/tmp/cacbench_ro`）是否全部使用原子临时文件 `mv` + 存在性守卫？最终汇总 JSON 键名是否逐项对照真实 `cacbench_*.json` 核验且支持双 Basin 独立容错落盘？
+- [ ] **Q18**：多卡 / 超大 MoE / 云主机运行前，是否核验离线锁（禁用 `transformers 5.x` `hub_kernels` 在线拉取）、单卡 LoRA 非分片设备判断、超大 CPU-PLE 显式分层 `device_map` + 去 hook、DDP 采样器步数/分片 OOF/`ddp_anchor` 对齐、严禁覆写运行中 `.sh`、以及**交付拉回本地校验后第一时间停机止费**？
 
 ---
 
@@ -185,3 +188,36 @@
    - **全空格断句伪装 + 双面金句 / 人类指令代写型普通 AI 长文（如抽奖彩虹屁）/ 物理无实体隐性泄漏**（废除句内空格一票护航）；
    - **坚持“正文 AI 主体即拦截”**（大段 AI 辅助生成正文一律 `y_ai=1`），同时**放行正规新闻/研究报告原文引用、自然连贯真人抒情、代码段子、UP 主感言与真人玩梗/吐槽 AI**，缺语境边界句严格隔离至 `31–69` 灰区。
 3. **主干扩容 + 顶部极值正则**：`v3.0.0` 采用更宽中文预训练主干（或轻量 `<=10 MiB` + 旗舰 `20–35 MiB` 双规格）弥补 `256H vs 768H` 跨分布语义鸿沟，并加极值人类 Logit-Norm 正则清零顶部 `p=1.00` 误杀钉子户。
+
+---
+
+## 第十一章：`v3.0.0` 四卡 4090-48G 全链路实战踩坑沉淀（`L11–L27`，永久门槛）
+
+以下 17 条全部来自 `v3.0.0` 7 教师（含 55B `Qwen4-35B-A3B` CPU-PLE + `Qwen3-8B` + `Gemma2-9B` + `GLM-4-9B` 2→4卡 DDP）+ 4 卡学生 + 双路并发交付实战中的真实排雷与修复，**今后每轮训练/打包前必查，严禁重犯**。
+
+### 11.1 下游学生、量化、校准与并发交付陷阱（`L11–L17`）
+
+| 编号 | 真实踩坑现象 / 风险 | 深层根因 | 强制规范与门控 |
+|---|---|---|---|
+| **L11** | `launch_fresh` 跑了 600 步 `Stage 3b PostDeep-R0`，但后续 Same-Basin 派生与 Soup 却把它**100% 丢弃** | `run_v300_4gpu_master.sh` 读取了 Stage 3b 之前落盘的 `*_fp16_preqat.pt`，而非 Stage 3b（含 `DeepGuard` 与 `RepConv17` 融合）之后、MGVZ12 量化之前落盘的纯净 FP16 `*_fp16_master.pt` | `qat_steps=0` 时 `*_fp16_master.pt` 为零量化误差且含 PostDeep-R0 + 融合态 `RepConv17` 的唯一权威底座；Same-Basin 派生、跳过判断与 Soup 输入**一律统一指向 `*_fp16_master.pt`** |
+| **L12** | 8 文件 Bootable ZIP 预算按旧版 `+0.305 MiB` 估算，临界模型可能直接撞爆 `assert mib <= 9.50`；同时 `9.17 MiB` 冠军浪费了 `0.33 MiB` 免费容量 | 新增 Meta-V2.3 两个资产后，7 个非 `.mgvz` 文件真实 `DEFLATE-9` 压缩体积为 `0.3125 MiB > 0.305`；同时原有 LARDO 档位止步 `Top4W8` | ① `train_v230_prism_hybrid.py` 与 `soup_and_lardo_v230.py` 预算预估**同步锁定 `est_boot = mgvz_zip_mib + 0.325`**（1:1 同步）；② 同步纳入 `eh_embNF4_attnTop5W8_U4` / `Top6W8_U4` 吃满 `9.50 MiB` 预算，升级 L6–L7 FFN 至 W8 |
+| **L13** | Guarded STE-QAT 采纳门禁读错了指标，把实际更优的 QAT 权重静默丢弃 | `run_v300_ship_linux.sh` 读取的 `lardo_codec_shootout[...]["fit_sel"]` 是 **QAT 之前**记录的 pre-QAT 分数，真实 QAT 后 `best_q_sel` 从未写入 `metrics-*.json` | 训练脚本必须显式写入 **`post_qat_fit_sel`** 与 **`qat_adopted`**；交付脚本严格基于真实 QAT 增量 + `cal_cert` 校准增益联合决策 |
+| **L14** | R0-Peak Focal 路由器在多个 margin 平票时，无条件滑落到最激进的 `+0.05` 阈值 | `recal_v240_phase1_check.py` 从 `0.60 → 0.05` 遍历时，只要 `new_hu_fp <= base_hu_fp` 且有任意正增益就覆盖 `best_m`，同等 TP 下放弃了更安全的 `+0.40/+0.60` 边际 | 必须维护 `best_tp = base_ai_tp`，**仅在 `new_ai_tp > best_tp` 严格提升时才下探更小 margin**，平票一律保留最大安全 margin，护住 `B3/D2` 零误报余量 |
+| **L15** | 双卡并行 Shipping 时，两个进程同时对 `/tmp/cacbench_ro/.../eval_v230_cacbench.py` 执行 `cp -f`，存在文件截断崩盘竞态 | 主控脚本虽提前解压了只读目录，但子脚本 `run_v300_ship_linux.sh` 内部仍保留了无条件 `cp -f` | 凡多卡/多进程共享只读评测目录中的文件复制，**一律采用存在性守卫 + 同目录临时文件原子 `mv`**（`cp ... .tmp.$$ && mv -f ...`） |
+| **L16** | `V300_ALL_DONE.json` 关键字段全变 `null`，且单路 Basin 失败会连坐中断导致另一路已过关冠军无法打包 | 汇总脚本凭记忆写了不存在的 `dim_A` 与 `release_veto_gates.all_pass`（真实键为 `core_all_ai` 与顶层 `passed_all_veto_gates`）；`wait_wave` 一损俱损 | ① 汇总提取脚本必须直接对照真实 `cacbench_*.json` 核验每一个键名；② 多路冠军并行交付采用**独立 `wait` 记状态**，仅全军覆没才 `exit 1`，并完整打包 `soup/qat/meta` 审计日志 |
+| **L17** | QAT-only 模式（`s2a=s2b=s2c=0`）仍白跑 6 次全量 `cal` 评测；Stage 1 均值池化缺少显式掩码乘积防线 | 阶段尾部的评测与候选比较未判断对应步数是否 `> 0`；`h_last.sum(dim=1)` 隐式依赖主干已清零 pad 位 | ① `s2a / s2b / s2c` 评测块全部加步数 `> 0` 守卫；② Stage 1 显式写 `(h_last * m_tok).sum(dim=1)` 形成双重 pad 零漂移防护；3-ckpt 同盆地 Soup 补全非对称 `[base, mine1, pol2]` 权重单形 |
+
+### 11.2 多卡 4090 / 超大 MoE / DDP / 云端工程基建陷阱（`L18–L27`）
+
+| 编号 | 真实踩坑现象 / 风险 | 深层根因 | 强制规范与门控 |
+|---|---|---|---|
+| **L18** | `transformers 5.26+` 在 `model.train()` 时报 `401 Unauthorized` 崩溃 | `hub_kernels` 在进入训练态时试图在线联网下载自定义融合算子 | **三重离线锁**：代码显式 `use_kernels=False` + 环境变量 `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` + 远端镜像直接 `pip uninstall -y kernels` 验证 `is_kernels_available=False` |
+| **L19** | `modelscope` 下载器把不需要的权重也拉满磁盘 | `ignore_file_pattern` 使用的是 **glob 通配符**（如 `"*.onnx"`），而非正则表达式 | 所有 ModelScope 预拉取白名单/黑名单一律使用标准 glob，且大权重缓存在高速内存盘 `/dev/shm`，单教师 Merge 完成后立即 `rm -rf` 清理 |
+| **L20** | 单卡 LoRA 微调 `Qwen3-8B` 报 `leaves=[]` AssertionError | 未传 `--device-map` 时主干初始化先停留在 CPU，后续 `.to(device)` 之前按 `all(p.device.type == "cuda")` 筛 LoRA 挂点直接把全部模块滤空 | 仅当 `getattr(backbone, "hf_device_map", None)` 真实启用了多设备分片时才过滤 CPU/disk offload 模块；单卡完整加载路径严禁按设备过滤 LoRA 目标层 |
+| **L21** | 55B `Qwen4-35B-A3B`（35B MoE + 38.2 GiB CPU-PLE）用默认 `device_map="balanced"` 仅占 2 GiB 显存（95% 层被甩回 CPU）；手动分片后 `AlignDevicesHook` 又强拉 38.2 GiB PLE 上卡 OOM，并触发 `PrefixedDataset` 双前缀 `KeyError` | 默认负载均衡把 38.2 GiB N-gram PLE 算作单层重量导致全部 Transformer 层外溢；`accelerate` offload hook 前向时自动搬运 CPU 权重到 GPU | 针对 CPU-PLE 超大 MoE：**显式构造分层 `dmap`**（40 层均匀分配在双卡 96 GB VRAM，仅将 `ple_embedding.ngram_embedding` 留在 `"cpu"`）+ 剥离 `wmap.prefix` 实体化 PLE 到主机内存 + 调用 `remove_hook_from_module` 拆除搬运钩子 + 预装 `xgrammar` |
+| **L22** | `bge-multilingual-gemma2` 开 `sdpa` 出现注意力数值异常 / 精度退化 | Gemma2 独有 logit softcapping 与部分版本 PyTorch SDPA 核不兼容 | **`Gemma2` 家族永久强制 `--attn-impl eager`**（写入预检脚本与启动模板）；`mDeBERTa-v3` 永久强制 **FP32 + `eager` + slow tokenizer** |
+| **L23** | 多卡 `torchrun` DDP 训练桥接教师时易发生步数不等、未使用头死锁或跨卡验证慢 | 长度分桶采样器未按 `world_size * grad_accum` 整除对齐；条件分支头未入图触发 NCCL 挂死；全量 OOF 单卡推理浪费 `3/4` 算力 | 桥接 DDP 必须满足四不变量：① 采样器对齐 `world_size * grad_accum` 并按 `[rank:n_keep:world_size]` 切片；② 所有 7 个输出头绑定 `0.0 * sum(...)` `ddp_anchor`；③ Phase 1→2 解冻 LoRA 后重新包裹 `DDP`；④ `score_rows` 长度排序后 `[rank::world_size]` 跨卡分片推理并用 `all_gather_object` 还原 `inv_order`；且正式切轨前必跑 20s 6-step DDP Smoke + 1-GPU 自动兜底 |
+| **L24** | Windows 下用 `open(p,'wb').write(open(p,'rb').read())` 转换 `LF` 把 4 个 `.sh` 瞬间截断成 0 字节；以及误覆写远端运行中 `.sh` 导致脚本错行崩盘 | 同路径同时以 `'wb'` 打开会在 `'rb'` 读取前立即清空文件；Bash 按文件偏移流式读取执行中的脚本，原地修改会直接错位 | ① 换行转换**必须先完整读入内存变量再写回**（`b = p.read_bytes(); p.write_bytes(...)`）并打印非零字节数校验；② **绝对禁止覆盖正在运行中的 `.sh` 脚本**（新逻辑写成独立新脚本或等进程退出再替换）；③ 云主机按小时计费（如 CompShare 4×4090），**产物拉回本地并验包通过后第一时间执行 `instance stop` 止费** |
+| **L25** | 校准后 `z_thr` 被异常抬升至 `7.1–7.9`（`cert_r50` 从 `~75%` 暴跌至 `9%–32%`，`cert_bal_ece` 恶化至 `0.21`） | `clean_cal` 中 `q3_safe_thr` 用 `z_q3_c[0]`（单条最大值）而非精确的 `k_q3_fp` 顺序统计量，导致 `Q3` 切片里哪怕仅有一条重复的双语置顶极值离群样本（`z≈6.9`），也会直接劫持整个校准曲线的 `0.50` 概率锚点 | `q3_safe_thr` **必须使用精确的 `k_q3_fp = int(math.floor(len(z_q3_c) * max_q3_fp_rate))` 顺序统计量**（`k=0` 取 `z_q3_c[0]`，`k>0` 取 `z_q3_c[k-1]` 或中点），使 `0.8%` 容错预算真正抗单条离群噪点劫持（`v3.0.0 freshB-Soup` 修复后立即可见 `z_thr: 7.143→2.714`、`cert_r50: 32.8%→75.3%`、`ECE: 0.210→0.076`） |
+| **L26** | 4 卡 GPU 上执行 `run_v300_ship_linux.sh` 在 0 秒内静默退出，双路日志均 0 字节且返回码 `141`（`SIGPIPE`） | `set -euo pipefail` 下执行 `nvidia-smi --query-gpu=name --format=csv,noheader \| head -n 1`：4 张 GPU 输出 4 行，`head -n 1` 读完首行即关闭管道导致 `nvidia-smi` 收到 `SIGPIPE (141)`，在 `pipefail` 下直接终止整个脚本 | 在 `set -euo pipefail` 脚本中禁止将多行命令直接管道给会提前退出关闭管道的 `head -n 1`；改用会读完全部输入流再截断的 **`awk 'NR==1{gsub(/ /,""); print $1}'`** 或带 `\|\| true` 的子壳捕获 |
+| **L27** | `freshD-Soup` 虽坐拥 `CACBench v2.0` 全系第一排序底座（`Core R@0.5%=95.14%`），但初版校准被推到 `z_thr=5.721` 导致 `R@0.50` 跌至 `48.2%`、`ECE` 恶化至 `0.128` | `v300_cal_vidguard_clean` 中同一条 UP 主置顶文案仅因 `b23.tv/BV...` 链接不同被在 `fit` 与 `cert` 重复计入 2–3 次，占满 `Q3` 小样本（`n=131`）顺序统计量配额，再叠加 1 条 7 教师一致判为 LLM 软广的历史错标 `Q2→Q3` 噪点，直接形成 `+2.6` logit 悬崖 | `clean_cal` 极尾 `Q3` 顺序统计量与 `q3_fpr <= 0.8%` 门禁**必须先按去 URL/BV 号的规范模板前缀去重**，并在合并后的 `fit+cert` 独立唯一 `Q3` 池（`n≈254`）上做统一小样本 EVT 评估；修复后零重训且零泄漏下 `freshD-CalV2` 立刻跃升至 **`CACScore_v2=94.09`（`R@0.50=86.10%`、`ECE=0.0381`、`4/4` 门控全过）** |
