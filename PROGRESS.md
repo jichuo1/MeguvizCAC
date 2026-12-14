@@ -1,5 +1,17 @@
 # MeguvizCAC Progress Log
 
+## Release `v3.2.0-AegisPrism-Zenith-Crown` — All-Time Dual-Benchmark Single-King Flagship [RELEASED]
+- **Release Tag**: `v3.2.0` (`meguvizcac-v3.2.0-AegisPrism-Zenith-Crown-bootable-v12.zip`, `9,711,168 bytes = 9.2613 / 9.5000 MiB`, `SHA-256: 7435368179994f8b39bbcded4e0b8c3c9a74a2d98329c0f5d4fca6d6d76ae48c`).
+- **Architecture, Data & Compression (`prism_electra_hybrid_v320_12l_256`)**:
+  - Trained on strictly `0/0/0` video-disjoint `v3.2.0` clean data (`512,616` train / `30,752` cal / `21,328` CF pairs) with `TokSide20`, `DepthRouter`, `HoloCadence1DStream`, `Block-JEPA`, `RichPromo`, and **8-Teacher Super-Consensus** (7 external LLM/Encoder teachers + cross-specialist `v320_zenith_teacher`, `cal_cert ROC = 0.99722 / R@1% = 97.17%`; external-only Promo `cal_cert PR = 96.55%`).
+  - Integrates **Wave 0B** (activation-RMS group clipping + sequential exact DC bias compensation), **Pure-FP16 STE-QAT + SAM** (`qat_adopted=True`, `post_qat_fit_sel = 0.90867`, `eh_embU4_attnTop3W8_U4`), and `L37` outlier-safe 3-Zone EVT calibration (`383/383` finite tensors, `Forb = ({}, {})`, `P1 = 0.0`, `F6_u32_xor = 0`, `256-row GPU-vs-ONNX parity = 0.000000`).
+- **Certified Dual-Benchmark × Dual-Backend Results**:
+  - **`CACBench v2.0` (`Rubric v3.0`, 22,131 rows)**: **CUDA `94.39` / ONNX `94.38`** (**#1 All-Time**, `+0.30` vs `v3.0.0`), **`4/4` Release Veto Gates PASS** (`B1 = 0/500`, `C-Q3 H5+H6 = 0/92`, `B3 = 1/10,000`, `D2 = 0/4,474`), Core `ROC = 0.9958 / 0.9957`, `R@1% = 96.00% / 96.19%`, `R@0.50 = 83.52%`, `ECE = 0.0435 / 0.0455`, `A3 R@1% = 85.71% / ROC = 98.62%`, `len > 300 R@0.5% = 88.1% (+9.5%)`, `Promo v3 PR = 0.8785 / 0.8786 (+0.0644)`, `Dim D ROC = 0.9798 / 0.9794`, `E1 = 0.9863 / 0.9866`, ONNX `9.34 ms/item` (`B3: 3.43 ms/item`).
+  - **`CACBench v1.0` (Regression Audit)**: **CUDA `92.41` / ONNX `92.43`** (**#1 All-Time on both backends**, **`3/3` Release Veto Gates PASS**), ONNX `0/15,076` across all 4 clean suites (`B1 = 0/500`, `B3 = 0/10,000`, `Q3 = 0.0%`, `D2 = 0/4,495`), record `Core R@1% = 87.91%`, `R@0.5% = 81.01%`, `Promo PR = 0.9805`, `E1 = 0.9939`.
+  - **`Meta-V2.5 (meta40)` Cohort Fusion**: `pass = True`, `11.0 KiB`, `Forb = 0`, `drift0 = (0.0, 0.0, 0.0)`, unseen OOD (`78,008` rows, 179 AI) `ROC 0.9209 -> 0.9743`, `PR 0.5474 -> 0.6219`, `R@99%P 0.00% -> 24.58%`, clean-section (`61,678` rows) `fp50 = 8 -> 5`, `fp15 = 564 -> 45 (-92.0%)`.
+
+---
+
 ## Release `v3.0.0-AegisPrism-Sovereign` — Rubric v3.0 Sovereign Flagship [RELEASED]
 - **Release Tag**: `v3.0.0` (`meguvizcac-v3.0.0-AegisPrism-Sovereign-bootable-v12.zip`, `9,614,984 bytes = 9.1696 / 9.5000 MiB`, `SHA-256: 7ca9afa00d6d789147b753a27d427897488e8bf2904a87d92f09466e4fd8e618`).
 - **Rubric v3.0 & 7-Teacher Super-Distillation**:
@@ -20,8 +32,3 @@
   - **ONNX Zero-FP Clean Suites (`0 / 15,183`)**: `B1 = 0/500`, `B3 = 0/10,000`, `Q3 = 0/81`, `Q4 = 0/107`, `D2 = 0/4,495`.
   - **Core / Task Metrics (ONNX)**: `ROC = 0.9804`, `PR = 0.9847`, `R@1% = 89.32%`, `ECE = 0.1189`, `A1 = 90.56%`, `A2 = 99.30%`, `A3 R@1% = 77.50%`, `Promo PR = 0.9835`, `Dim D ROC = 0.9685`, `E1 = 0.9911 (flip 0.95%)`, `1370.6 MFLOPs` (64-token).
   - **`Meta-V2.3` Cohort Fusion**: Unseen OOD `ROC 0.9450 -> 0.9907`, `PR 0.7552 -> 0.8424`, `R@98%P 44.87% -> 66.67%`, pure human `fp15 55 -> 19`, `drift0 = (0.0, 0.0, 0.0)`.
-
----
-
-## Next Milestone: `v3.1.0-AegisPrism-Cadence` [PREPARED — READY TO LAUNCH]
-- Codebase, 17-item Pre-Flight Audit Gate, `10s --smoke-test`, and `Meta-V2.4 (meta36)` 38× GPU scorer verified locally (`HoloCadence1DStreamV310` + `HoloBlockChangepointV310` $K=8$ soft-block Haar changepoint + upgraded `E1` + `Regime B-XLong` + GPU open-class `Lexicon-Dropout`), reusing all 7 Rubric v3.0 teacher bridges with zero teacher retraining.

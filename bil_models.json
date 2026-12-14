@@ -1,8 +1,19 @@
 {
   "schemaVersion": 1,
   "benchmarkNote": "CACBench v2.0（Rubric v3.0，ONNX 端到端，Core @1% FPR）",
-  "updatedAt": "2026-12-08",
+  "updatedAt": "2026-12-14",
   "models": {
+    "meguvizcac_v3_2_0_aegisprism_zenith_crown_bootable_v12": {
+      "title": "MeguvizCAC v3.2.0 AegisPrism-Zenith-Crown",
+      "shortDescription": "3.2 双榜封王版（9.26 MiB）：512K 全洁净数据 + 8 教师超共识 + Wave 0B RMSClip/SeqDC + Pure-FP16 QAT+SAM，CACBench v2.0 ONNX 94.38 / v1.0 ONNX 92.43 双刷新历史第一，Promo v3 PR 飙升至 87.86%（+6.4%），7/7 否决门双端全绿。",
+      "catchRatePct": 96.19,
+      "falsePositivePct": 0.93,
+      "mflops": 1372.3,
+      "latencyMs": 9.34,
+      "benchmarkNote": "CACBench v2.0（Rubric v3.0，ONNX 端到端，Core @1% FPR）",
+      "extraNote": "0.50 线上严格档实测：Core 召回 83.52%（3/1,399 误报，FPR 0.21%），B1(500)/Q3-H5+H6(92)/D2(4,474) 全零误报，B3 10K 仅 1 误报（0.01%）；CACBench v1.0 ONNX 92.43 且 B1/B3/Q3/D2 四大干净集全零误报；A3 长文 R@1% 85.71% / ROC 98.62%（300+ 字 R@0.5% 88.1%，较 v3.0.0 +9.5%）；PromoBench v3 PR 0.8786（+0.0644）；Dim D ROC 97.94%；E1 稳定性 0.9866（v1.0 E1 0.9939）；B3 平均 3.43 ms/条；Meta-V2.5（meta40）未见 OOD 78K 视频 ROC 0.9209→0.9743，61,678 条纯人类评论区 fp15 564→45（压降 92.0%）。",
+      "updatedAt": "2026-12-14"
+    },
     "meguvizcac_v3_0_0_aegisprism_sovereign_bootable_v12": {
       "title": "MeguvizCAC v3.0.0 AegisPrism-Sovereign",
       "shortDescription": "3.0 主权首发版（9.17 MB）：7 教师 Rubric v3.0 蒸馏，CACBench v2.0 ONNX 94.08 分（4/4 否决门全过），B1/Q3/D2 全零误报，校准 ECE 降 31% 至 0.0384。",
