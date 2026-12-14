@@ -52,6 +52,7 @@ venv/
 *.jpg
 *.jpeg
 *.png
+!docs/images/*.png
 .DS_Store
 Thumbs.db
 
