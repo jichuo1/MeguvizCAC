@@ -2,7 +2,7 @@
 
 # MeguvizCAC
 
-**面向 B 站中文评论区场景的轻量级端侧 AI 评论与商业引流双轨检测模型**
+**面向中文互联网评论与社区短长文本的轻量级端侧 AI 内容与商业引流双轨检测模型**
 
 [![Release](https://img.shields.io/github/v/release/jichuo1/MeguvizCAC?label=Latest%20Release&color=00A878)](https://github.com/jichuo1/MeguvizCAC/releases/latest)
 [![Hugging Face](https://img.shields.io/badge/Hugging%20Face-jichuo1%2FMeguvizCAC-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/jichuo1/MeguvizCAC)
@@ -19,9 +19,11 @@
 
 ## 一、项目简介
 
-**MeguvizCAC**（Meguviz Comment AI Classifier）是一款专为 B 站中文评论区生态设计的轻量级端侧推理模型，用于在同一推理流程内同步识别**大语言模型生成的评论内容**（含隐蔽水军、AI 改写润色及半人半机混写长评）与**商业引流推广信息**（含软广带货、卖课、灰产导流及引导私信加群）。
+**MeguvizCAC**（Meguviz Comment AI Classifier）是一款面向中文互联网社区与互动内容场景的轻量级端侧推理模型，可在同一前向流程内同步识别**大语言模型生成的文本与评论**（含隐蔽水军、AI 改写润色及半人半机混写长评）以及**商业引流推广信息**（含软广带货、卖课、灰产导流及引导私信加群）。
 
-当前最新版本为 **[`v3.2.0`（AegisPrism-Zenith-Crown）](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0)**。完整可引导的纯 FP32 Opset-17 ONNX 模型包体积控制在 **9.26 MiB**，无需调用云端 API，也不依赖独立显卡，可直接在手机与桌面端 CPU 上经由 ONNX Runtime 本地运行，全流程不上传任何用户隐私或评论数据。模型已默认适配 [Bilibili Innocent Lab (BIL)](https://github.com/jichuo1/Bilibili_Innocent_Lab)，同时提供标准化的模型目录描述与开源推理代码供开发者参考与集成。
+模型在文本预处理阶段即执行平台无关的规范化与隐私脱敏（自动剥离回复前缀、`@` 提及与联系方式标识，不依赖账号等级、点赞数或平台私有字段），核心判别基于通用的中文字符级困惑度韵律、句法节奏、结构化模板特征及零 `[UNK]` 字节回退分词。虽然项目起源于 B 站社区实践并默认适配 [Bilibili Innocent Lab (BIL)](https://github.com/jichuo1/Bilibili_Innocent_Lab)，但其能力并不局限于单一平台，**可直接应用于短视频评论区、社交媒体、论坛贴吧、图文问答与资讯留言区等各类中文 UGC 短评及中长文审核/净化场景**。
+
+当前最新版本为 **[`v3.2.0`（AegisPrism-Zenith-Crown）](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0)**。完整可引导的纯 FP32 Opset-17 ONNX 模型包体积控制在 **9.26 MiB**，无需调用云端 API，也不依赖独立显卡，可直接在移动端、桌面端及轻量服务端 CPU 上经由 ONNX Runtime 本地运行，全流程不上传任何用户隐私或原始文本，并提供标准化模型目录与开源推理代码供各类客户端、浏览器插件或审核管线集成。
 
 ---
 
@@ -197,7 +199,7 @@ meguvizcac-v3.2.0-AegisPrism-Zenith-Crown-bootable-v12.zip (9.26 MiB)
 
 ## 六、适用范围与局限说明
 
-- **场景定位**：MeguvizCAC 是一款聚焦中文 B 站评论区端侧净化的 9.26 MiB 轻量级专用模型，不具备通用大语言模型在开放域语义理解、跨语种长文分析及复杂推理方面的完备能力，亦不宜与大参数通用模型进行全维度对等比较。
+- **场景定位与跨平台泛化**：MeguvizCAC 是一款面向中文互联网 UGC 评论与社区短长文本的 9.26 MiB 轻量级专用检测模型。模型本身不依赖平台私有字段或账号画像，可直接迁移至短视频评论区、社交媒体、论坛贴吧、问答社区及资讯站点留言区等中文互动文本场景（对于非评论区或书面长文体裁，建议结合自身业务分布微调判定阈值）；但作为小参数专用判别模型，其不具备通用大语言模型在开放域语义理解、跨语种长文分析及复杂推理方面的完备能力，亦不宜与大参数通用模型进行全维度对等比较。
 - **使用建议**：端侧概率输出适合作为评论折叠、视觉标注、风险分级与人工复核辅助信号，建议结合业务场景合理设定阈值，避免仅凭单一模型分数执行不可逆的账号处罚。
 - **持续演进**：随着新一代大语言模型生成风格与新型暗广伪装手法的变化，模型在极端边缘长文混写及新兴引流话术上仍存在持续改进空间，欢迎通过 Issue 反馈漏检或误判类型以便后续版本迭代。
 
