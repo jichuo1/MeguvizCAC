@@ -5,6 +5,7 @@
 **面向 B 站中文评论区场景的轻量级端侧 AI 评论与商业引流双轨检测模型**
 
 [![Release](https://img.shields.io/github/v/release/jichuo1/MeguvizCAC?label=Latest%20Release&color=00A878)](https://github.com/jichuo1/MeguvizCAC/releases/latest)
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-jichuo1%2FMeguvizCAC-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/jichuo1/MeguvizCAC)
 [![Package Size](https://img.shields.io/badge/Package%20Size-9.26%20MiB-0284C7)](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0)
 [![ONNX Opset](https://img.shields.io/badge/ONNX-FP32%20Opset--17-475569)](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0)
 [![CACBench v2.0](https://img.shields.io/badge/CACBench%20v2.0-94.38-059669)](#四基准测试与横向对比)
@@ -50,11 +51,22 @@ https://raw.githubusercontent.com/jichuo1/MeguvizCAC/HEAD/bil_models.json
 
 1. 在 BIL 插件的「评论分类模型管理」中选择最新版本 **`MeguvizCAC v3.2.0 (AegisPrism-Zenith-Crown)`**。
 2. 等待模型包（`9.26 MiB`）自动下载并完成本地校验后启用即可。
-3. 如需手动离线导入，可前往 [Releases (`v3.2.0`)](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0) 下载 `meguvizcac-v3.2.0-AegisPrism-Zenith-Crown-bootable-v12.zip`。
+3. 如需手动离线导入，可前往 [GitHub Releases (`v3.2.0`)](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0) 或 [Hugging Face (`jichuo1/MeguvizCAC`)](https://huggingface.co/jichuo1/MeguvizCAC) 下载 `meguvizcac-v3.2.0-AegisPrism-Zenith-Crown-bootable-v12.zip`。
 
 ### 方式二：获取发布包与完整性校验（开发者与研究者）
 
-在 [GitHub Releases](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0) 下载官方启动包后，建议核对 SHA-256 摘要：
+可通过 [GitHub Releases (`v3.2.0`)](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0) 或 [Hugging Face (`jichuo1/MeguvizCAC`)](https://huggingface.co/jichuo1/MeguvizCAC) 获取官方发布包（Hugging Face 同步提供解包后的 `runtime/` 目录及 `pytorch/` 全精度 FP16 权重）：
+
+```python
+from huggingface_hub import hf_hub_download
+
+zip_path = hf_hub_download(
+    repo_id="jichuo1/MeguvizCAC",
+    filename="meguvizcac-v3.2.0-AegisPrism-Zenith-Crown-bootable-v12.zip",
+)
+```
+
+下载官方启动包后，建议核对 SHA-256 摘要：
 
 | 发布文件 | 体积 | SHA-256 |
 | :--- | :---: | :--- |
