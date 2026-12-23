@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v1.5.0-HeavenLoop (`HeavenBlock-2L` Dual-Layer Shared Recurrent Core, <=5.00 MiB Bootable!)
 # Stage 1: Extract SenseNova-Loop-9B Layer-27 Dual-Visit Process Deltas (H7, cached to Google Drive!)
 # Stage 2: Train v1.5.0-r1-heaven-loop (`core_depth=2`, 7 v1.4.0-bench fixes, 17/17 CI gates, <=5.00 MiB bootable)

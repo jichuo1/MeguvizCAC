@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v1.3.1-NestedBoost Full Nested-Loop Student KD + Clean W4/W8 QAT Driver (Colab G4 RTX PRO 6000)
 # Automatically consumes `v130_superteacher_soft_distill_pool.jsonl.gz` (200K 3x24L Super-Teacher logits!)
 # + EN/JA multilingual anchors from `/content/data/v04-merged-1m4-r3.jsonl.gz`!

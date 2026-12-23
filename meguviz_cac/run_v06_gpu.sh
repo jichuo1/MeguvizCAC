@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v0.6.0-HyperLoop GPU Driver (G4-96G / H100 / A100 / L4 / T4 auto-adaptive)
 # Clean BAAI/bge-small-zh-v1.5 2:2 Interleaved Split-Head Hybrid + GroupDRO + Modern-Human Two-Way pAUC
 # + 0 KB Surgery + Frozen 22 KB LB-DSM Critic + 0.155 MB Nano-Draft L2D-FP + Clean-Gold Smooth PAVA + Mandap-B.

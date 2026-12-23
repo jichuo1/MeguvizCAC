@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.4.0-ParadiseApex-Loop Student Trainer (Multi-Paradigm Progressive Loop-to-Loop KD).
 
 Consumes the 251K 3-Paradigm Super-Teacher Ultra soft distillation pool (`v140_superteacher_soft_distill_pool.jsonl.gz`)

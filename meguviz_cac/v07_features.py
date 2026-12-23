@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v0.7.0-OmniVeritas Frontend:
   1. Formal Zero-PII Scrubber (`#8A`: strips `回复 @username :` & inline `@username` -> diff == 0.000000!)
   2. Astral-Plane PCP-16 & Anti-Spoof Forensic Normalizer (`#1`: defeats SilverSpeak homoglyphs,

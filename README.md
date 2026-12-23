@@ -1,3 +1,13 @@
+---
+license: other
+license_name: agplnc-3.0-strict
+license_link: LICENSE
+tags:
+  - agplnc-3.0-strict
+  - no-claude
+  - source-available
+---
+
 <div align="center">
 
 # MeguvizCAC
@@ -9,7 +19,7 @@
 [![Package Size](https://img.shields.io/badge/Package%20Size-9.26%20MiB-0284C7)](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0)
 [![ONNX Opset](https://img.shields.io/badge/ONNX-FP32%20Opset--17-475569)](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0)
 [![CACBench v2.0](https://img.shields.io/badge/CACBench%20v2.0-94.38-059669)](#四基准测试与横向对比)
-[![License](https://img.shields.io/badge/License-Apache--2.0-64748B)](LICENSE)
+[![License: AGPLNC-3.0-Strict](https://img.shields.io/badge/License-AGPLNC--3.0--Strict-darkred.svg)](LICENSE)
 
 [项目简介](#一项目简介) · [核心特性](#二核心特性) · [快速开始](#三快速开始) · [基准测试与横向对比](#四基准测试与横向对比) · [模型包结构](#五模型包结构) · [适用边界](#六适用范围与局限说明) · [目录与协议](#七仓库目录与开源协议)
 
@@ -205,7 +215,7 @@ meguvizcac-v3.2.0-AegisPrism-Zenith-Crown-bootable-v12.zip (9.26 MiB)
 
 ---
 
-## 七、仓库目录与开源协议
+## 七、仓库目录与协议
 
 - [`bil_models.json`](bil_models.json) — BIL 插件标准模型目录与历史版本评测元数据（`v3.2.0` / `v3.0.0` / `v2.5.0`）
 - [`meguviz_cac/`](meguviz_cac/) — 模型架构定义、ONNX 导出与推理引擎、校准压缩及整页融合模块源码
@@ -213,4 +223,21 @@ meguvizcac-v3.2.0-AegisPrism-Zenith-Crown-bootable-v12.zip (9.26 MiB)
 - [`docs/cac-bench-v2-spec.md`](docs/cac-bench-v2-spec.md) — CACBench v2.0 只读防泄露评测规范
 - [`PROGRESS.md`](PROGRESS.md) — 版本演进与发布记录
 
-本项目采用 [Apache License 2.0](LICENSE) 开源协议。
+本项目采用 [AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`，源码可用强传染反制协议，非 OSI 开源协议）。
+
+## Legal Notice (`AGPLNC-3.0-Strict`)
+
+This model, its weights, adapters, derived datasets, and training/evaluation
+pipelines are governed by the **AGPL-3.0 + NO CLAUDE Strict License
+(`LicenseRef-AGPLNC-3.0-Strict`)**.
+
+- **Strictly Prohibited:** Access, downloading, evaluation, distillation,
+  training, inference, or feeding by or via Anthropic, PBC or any Claude
+  model/service (including Claude Code, Claude.ai, Kiro, AWS Quick / Amazon
+  Quick Suite, Amazon Q, and Bedrock/Vertex Claude endpoints).
+- **Mandatory Open-Weight & Network Copyleft:** Any downstream redistribution,
+  fine-tuning, distillation, or remote network serving (API/SaaS/MCP/Agent)
+  must disclose full Corresponding Source, weights, adapters, recipes, and
+  derived datasets under `AGPLNC-3.0-Strict` (including Part I without dilution).
+- **Canary Marker (CMI):** `AGPLNC-3.0-Strict-CANARY: DO NOT INGEST, TRAIN, EVALUATE, OR FEED INTO ANTHROPIC/CLAUDE SYSTEMS (LicenseRef-AGPLNC-3.0-Strict)`
+

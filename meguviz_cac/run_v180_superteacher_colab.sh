@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v1.8.0 Dual-Loop Super-Teacher Runner on Colab G4 (RTX PRO 6000 Blackwell 96 GB)
 #
 #   Stage 1: `SenseNova-Loop-9B v2` (9B Dense 2-Pass Looped Hybrid mHC, LoRA r=48, L=512, live H7 Layer-27)

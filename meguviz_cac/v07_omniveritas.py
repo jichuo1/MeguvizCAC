@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v0.7.0-OmniVeritas (`Bundle v4`, <= 2.20 MB True Sub-2-Bit Packed + ONNX INT8/Edge-W4):
   - 12,288 Factorized W2 Picky-CJK-BPE (d_e=48 -> 384) + 16 KB Tensorized Engram (2048x16)
   - Sliding-Window Max-Risk Nano-Draft v2 (<= 160 KB INT8, W=32/S=16 MaxPool1d + shift std, L<=48 & spoof==0)

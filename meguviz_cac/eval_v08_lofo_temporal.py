@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v0.8.0-Zenith Standalone LOFO, Temporal Holdout, Extreme-Low-FPR & Mondrian 9-Cell Audit Harness.
 
 Runs strictly zero-leakage evaluation on ANY exported `v0.7.0-OmniVeritas` or `v0.8.0-Zenith` Bundle v4 directory:

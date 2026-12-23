@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """Build MeguvizCAC v1.8.0 Zero-Leakage Master Train Pool (~500K) + Video-Guarded Cal/Cert Pack (~40K).
 
 Enforces 4-Layer Dual-Key Zero-Leakage Firewall (`sha16` + `make_dedup_group_key_v150` + non-null `video_id`)

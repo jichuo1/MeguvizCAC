@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v1.8.0-MesospherePrime 3-Track Runner on Colab G4 (NVIDIA RTX PRO 6000 Blackwell 96 GB)
 #
 #   Track 1 (`v1.8.0-Base`):  Born-Again R0-Turbo v2 (H=160) + H=256/FFN=640/d_kv=128 + B2b + H7 + DynaSeam-v2

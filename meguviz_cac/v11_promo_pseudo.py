@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.1.0-OmniGuard Full-Corpus Heterogeneous 2-Model `PromoTeacher` Confident Pseudo-Label Harvester.
 
 Multiplies Wave-1 dual-axis supervision (`5,880` gold + `1,600` counterfactual pairs) across the ENTIRE `1.37M`

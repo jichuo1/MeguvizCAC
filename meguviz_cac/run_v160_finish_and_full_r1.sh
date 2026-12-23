@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v1.6.0-StratosphereLoop Zero-Idle-GPU Finish A5 + Launch Full-Budget v1.6.0-r1 Production!
 #   1. Finishes Arm A5 (2L/640) on the exact same shared_r0_frozen.pt & builds complete A0-A5 scoreboard.
 #   2. Auto-selects winning geometry between A4 (1L/640) & A5 (2L/640), verifying <= 5.00 MiB with --expand-tables!
