@@ -35,18 +35,78 @@ def _hkey(seed: int, salt: str, val: Any) -> str:
     return hashlib.md5(f"{seed}:{salt}:{val}".encode("utf-8")).hexdigest()
 
 
-def _parse_bsb_meta(bsb_raw: str) -> Dict[str, Any]:
+def _midroll_rank(dur: int) -> int:
+    return 0 if 180 <= int(dur) <= 1500 else 1
+
+
+def _parse_and_sanitize_bsb(bsb_raw: str) -> Dict[str, Any]:
     try:
         segs = json.loads(bsb_raw or "[]")
         if not isinstance(segs, list):
-            return {"sp_durs": [], "max_agree": 0, "cats": []}
+            return {
+                "sp_durs": [],
+                "max_agree": 0,
+                "min_agree": 0,
+                "cats": [],
+                "has_overlap": False,
+                "ag1_overlap_conflict": False,
+                "sanitized_json": bsb_raw or "",
+                "s_jit_floored": 0,
+            }
         sp_segs = [s for s in segs if str(s.get("cat") or "").strip().lower() == "sponsor"]
-        sp_durs = [max(0.0, float(s.get("end", 0)) - float(s.get("start", 0))) for s in sp_segs]
-        max_ag = max((int(s.get("n_agree") or 1) for s in segs), default=0)
+        sp_segs_sorted = sorted(sp_segs, key=lambda s: (float(s.get("start", 0.0)), float(s.get("end", 0.0))))
+        sp_durs = [max(0.0, float(s.get("end", 0.0)) - float(s.get("start", 0.0))) for s in sp_segs_sorted]
+        sp_agrees = [int(s.get("n_agree") or 1) for s in sp_segs_sorted]
+        max_ag = max(sp_agrees, default=0)
+        min_ag = min(sp_agrees, default=0)
+        has_overlap = any(
+            float(sp_segs_sorted[i + 1].get("start", 0.0)) <= float(sp_segs_sorted[i].get("end", 0.0)) + 2.0
+            for i in range(len(sp_segs_sorted) - 1)
+        )
+        ag1_overlap_conflict = bool(has_overlap and min_ag < 2)
         cats = sorted({str(s.get("cat") or "").strip().lower() for s in segs if s.get("cat")})
-        return {"sp_durs": sp_durs, "max_agree": max_ag, "cats": cats}
+
+        # P0-1 fix: single-annotator (n_agree < 2) segments have raw s_jit=0.0, e_jit=0.0 which downstream
+        # clamps to 0.5s and treats as ultra-sharp Hard-Cut Gold (va_hc 1.5x, onset_w 1.25, dt_end_w 1.0).
+        # Enforce soft-uncertainty floor s_jit >= 3.0, e_jit >= 1.5 on every n_agree < 2 sponsor segment!
+        floored = 0
+        modified = False
+        for s in segs:
+            if str(s.get("cat") or "").strip().lower() == "sponsor" and int(s.get("n_agree") or 1) < 2:
+                raw_sj = float(s.get("s_jit") or 0.0)
+                raw_ej = float(s.get("e_jit") or 0.0)
+                new_sj = max(raw_sj, 3.0)
+                new_ej = max(raw_ej, 1.5)
+                if new_sj != raw_sj or new_ej != raw_ej:
+                    s.setdefault("s_jit_raw", raw_sj)
+                    s.setdefault("e_jit_raw", raw_ej)
+                    s["s_jit"] = new_sj
+                    s["e_jit"] = new_ej
+                    floored += 1
+                    modified = True
+
+        sanitized_json = json.dumps(segs, ensure_ascii=False) if modified else (bsb_raw or "")
+        return {
+            "sp_durs": sp_durs,
+            "max_agree": max_ag,
+            "min_agree": min_ag,
+            "cats": cats,
+            "has_overlap": has_overlap,
+            "ag1_overlap_conflict": ag1_overlap_conflict,
+            "sanitized_json": sanitized_json,
+            "s_jit_floored": floored,
+        }
     except Exception:
-        return {"sp_durs": [], "max_agree": 0, "cats": []}
+        return {
+            "sp_durs": [],
+            "max_agree": 0,
+            "min_agree": 0,
+            "cats": [],
+            "has_overlap": False,
+            "ag1_overlap_conflict": False,
+            "sanitized_json": bsb_raw or "",
+            "s_jit_floored": 0,
+        }
 
 
 def _round_robin_by_up(items: List[Dict[str, Any]], max_per_up: int) -> List[Dict[str, Any]]:
@@ -75,12 +135,13 @@ def main() -> None:
     ap.add_argument("--v403-full-splits", type=Path, default=Path("/srv/meguviz-video-collector/curated_splits_v403_full/curated_splits_v403_full.json"))
     ap.add_argument("--out-dir", type=Path, default=Path("/srv/meguviz-video-collector/curated_splits_v405"))
     ap.add_argument("--vps-caps-gb", type=str, default="sv-cn2:22.0,sv:26.0,la:9.0,gc:5.5")
-    ap.add_argument("--est-ratio", type=float, default=2.35)
+    ap.add_argument("--est-ratio", type=float, default=1.55)
     ap.add_argument("--seed", type=int, default=20261224)
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(args.out_dir, 0o755)
     ready_flag = args.out_dir / "READY.flag"
     if ready_flag.is_file() and not args.force:
         print(f"[build_v405] READY.flag already present at {ready_flag}; skipping rebuild.", flush=True)
@@ -171,19 +232,31 @@ def main() -> None:
             drop_stats["held_out_brand_quarantine"] += 1
             continue
 
-        bm = _parse_bsb_meta(str(r.get("bsb_segments_json") or ""))
+        bm = _parse_and_sanitize_bsb(str(r.get("bsb_segments_json") or ""))
+        if sup_tier == 1 and bm["ag1_overlap_conflict"]:
+            drop_stats["ag1_overlap_conflict"] += 1
+            continue
         sp_durs = bm["sp_durs"]
         max_ag = int(bm["max_agree"])
-        has_short = any(5.0 <= d <= 15.0 for d in sp_durs)
-        is_multi = len(sp_durs) >= 2
+        min_ag = int(bm["min_agree"])
+        has_short_8_15 = any(8.0 <= d <= 15.0 for d in sp_durs)
+        has_short_5_8 = any(5.0 <= d < 8.0 for d in sp_durs)
+        has_short = has_short_8_15 or has_short_5_8
+        is_multi = (len(sp_durs) >= 2) and (not bm["has_overlap"])
+        has_mid_15_60 = any(15.0 < d < 60.0 for d in sp_durs)
         has_long = any(d >= 60.0 for d in sp_durs)
-        cross_ver = (label == "BSB_GOLD_CROSS_VERIFIED") or (int(r.get("desc_has_promo_cue") or 0) == 1)
-        # Drop uncorroborated single-annotator low-view sponsors (<10k views and zero cross-verification)
-        if sup_tier == 1 and max_ag < 2 and (not cross_ver):
-            if int(r.get("view_cnt") or 0) < 10000:
-                drop_stats["single_annotator_unverified_low_view"] += 1
-                continue
-            label = "BSB_SINGLE_HIGHVIEW"
+        # P0-3 fix: require real danmaku/pinned corroboration (NOT bare DESC_PROMO_PAT words)
+        # and ALWAYS label single-annotator (min_agree < 2) Tier-1 rows distinctly!
+        cross_ver = (label == "BSB_GOLD_CROSS_VERIFIED")
+        views = int(r.get("view_cnt") or 0)
+        if sup_tier == 1 and min_ag < 2:
+            if cross_ver:
+                label = "BSB_SINGLE_CROSSVER"
+            else:
+                if views < 20000:
+                    drop_stats["single_annotator_unverified_low_view"] += 1
+                    continue
+                label = "BSB_SINGLE_HIGHVIEW"
 
         dur = int(r.get("duration") or 0)
         vshot_cnt = int(r.get("vshot_img_cnt") or 0)
@@ -201,18 +274,29 @@ def main() -> None:
             "sup_tier": sup_tier,
             "brand_cluster": brands[0] if brands else "brand:__unknown__",
             "brand_clusters": brands,
-            "bsb_segments_json": str(r.get("bsb_segments_json") or ""),
+            "bsb_segments_json": bm["sanitized_json"],
             "dm_est_start_s": r.get("dm_est_start_s"),
             "dm_est_end_s": r.get("dm_est_end_s"),
             "dm_confidence": r.get("dm_confidence"),
+            "max_agree": max_ag,
+            "min_agree": min_ag,
+            "view_cnt": views,
+            "dm_signal_grade": str(r.get("dm_signal_grade") or "NONE"),
+            "desc_has_promo_cue": int(r.get("desc_has_promo_cue") or 0),
+            "seed_track": str(r.get("seed_track") or ""),
             "_est_mb": bcs._estimate_video_mb(dur, vshot_cnt),
             "_max_agree": max_ag,
+            "_min_agree": min_ag,
             "_has_short": has_short,
+            "_has_short_8_15": has_short_8_15,
+            "_has_short_5_8": has_short_5_8,
             "_is_multi": is_multi,
+            "_has_mid_15_60": has_mid_15_60,
             "_has_long": has_long,
             "_cross_ver": cross_ver,
             "_cats": bm["cats"],
-            "_views": int(r.get("view_cnt") or 0),
+            "_views": views,
+            "_s_jit_floored": int(bm["s_jit_floored"]),
         })
 
     total_est_target_mb = sum(vps_caps.values()) * float(args.est_ratio) * 1024.0
@@ -221,12 +305,25 @@ def main() -> None:
     added_per_up: Counter = Counter()
     cur_est_mb = 0.0
 
-    def _try_add(rec: Dict[str, Any], bucket: str, up_cap: int = 4) -> bool:
+    def _try_add(
+        rec: Dict[str, Any],
+        bucket: str,
+        up_cap: int = 4,
+        ignore_prior_up: bool = False,
+        max_added_per_up: int | None = None,
+    ) -> bool:
         nonlocal cur_est_mb
         vid = rec["video_id"]
         u = int(rec["up_mid"])
-        if vid in seen_vids or (prior_up_tot.get(u, 0) + added_per_up[u] >= up_cap):
+        if vid in seen_vids:
             return False
+        if ignore_prior_up:
+            lim = max_added_per_up if max_added_per_up is not None else up_cap
+            if added_per_up[u] >= lim:
+                return False
+        else:
+            if prior_up_tot.get(u, 0) + added_per_up[u] >= up_cap:
+                return False
         if cur_est_mb + float(rec["_est_mb"]) > total_est_target_mb:
             return False
         seen_vids.add(vid)
@@ -238,65 +335,107 @@ def main() -> None:
         selected.append(item)
         return True
 
-    # P1: Consensus (agree>=2) <=15s short sponsors
-    p1 = [x for x in pool if x["sup_tier"] == 1 and x["_has_short"] and x["_max_agree"] >= 2 and x["duration"] <= 1800]
-    p1.sort(key=lambda x: (-x["is_modern_2025_2026"], x["duration"], _hkey(args.seed, "p1", x["video_id"])))
+    # P1: Consensus (min_agree>=2) <=15s short sponsors (8-15s strictly ahead of 5-8s!)
+    p1 = [x for x in pool if x["sup_tier"] == 1 and x["_has_short"] and x["_min_agree"] >= 2 and x["duration"] <= 1800]
+    p1.sort(key=lambda x: (0 if x["_has_short_8_15"] else 1, -x["is_modern_2025_2026"], _midroll_rank(x["duration"]), _hkey(args.seed, "p1", x["video_id"])))
     for x in _round_robin_by_up(p1, 4):
         _try_add(x, "V405_P1_SHORT_GOLD", up_cap=6)
 
-    # P2: Cross-verified <=15s short sponsors (danmaku / pinned / desc promo cue corroborated!)
-    p2 = [x for x in pool if x["sup_tier"] == 1 and x["_has_short"] and x["_max_agree"] < 2 and x["_cross_ver"] and x["duration"] <= 1800]
-    p2.sort(key=lambda x: (-x["is_modern_2025_2026"], -x["_views"], x["duration"], _hkey(args.seed, "p2", x["video_id"])))
+    # P2: Strictly cross-verified (danmaku/pinned) <=15s short sponsors (8-15s ahead of 5-8s)
+    p2 = [x for x in pool if x["sup_tier"] == 1 and x["_has_short"] and x["_min_agree"] < 2 and x["_cross_ver"] and x["duration"] <= 1800]
+    p2.sort(key=lambda x: (0 if x["_has_short_8_15"] else 1, -x["is_modern_2025_2026"], -x["_views"], _midroll_rank(x["duration"]), _hkey(args.seed, "p2", x["video_id"])))
     for x in _round_robin_by_up(p2, 3):
         _try_add(x, "V405_P2_SHORT_CROSSVER", up_cap=4)
 
-    # P3: Consensus (agree>=2) multi_seg sponsors + Cross-verified multi_seg sponsors
-    p3 = [x for x in pool if x["sup_tier"] == 1 and x["_is_multi"] and (x["_max_agree"] >= 2 or x["_cross_ver"]) and x["duration"] <= 2400]
-    p3.sort(key=lambda x: (0 if x["_max_agree"] >= 2 else 1, -x["is_modern_2025_2026"], -x["_views"], _hkey(args.seed, "p3", x["video_id"])))
+    # P3: Disjoint multi_seg sponsors (consensus >=2 first, then strictly cross-verified)
+    p3 = [x for x in pool if x["sup_tier"] == 1 and x["_is_multi"] and (x["_min_agree"] >= 2 or x["_cross_ver"]) and x["duration"] <= 2400]
+    p3.sort(key=lambda x: (0 if x["_min_agree"] >= 2 else 1, -x["is_modern_2025_2026"], -x["_views"], _midroll_rank(x["duration"]), _hkey(args.seed, "p3", x["video_id"])))
     for x in _round_robin_by_up(p3, 3):
         _try_add(x, "V405_P3_MULTI_SEG", up_cap=5)
 
-    # P4: QUAD-LOCKED pure selfpromo HN4 hard negatives (prioritize pos_only_ups first!)
+    # P4: QUAD-LOCKED pure selfpromo HN4 hard negatives (P1-2 fix: ignore_prior_up for pos_only_ups pairing + mid-roll rank!)
     p4 = [x for x in pool if x["label"] == "HN4_BSB_INTERACTION" and "selfpromo" in x["_cats"] and x["duration"] <= 1800]
-    p4.sort(key=lambda x: (0 if x["up_mid"] in pos_only_ups else 1, -x["is_modern_2025_2026"], x["duration"], _hkey(args.seed, "p4", x["video_id"])))
+    p4.sort(key=lambda x: (0 if x["up_mid"] in pos_only_ups else 1, _midroll_rank(x["duration"]), -x["is_modern_2025_2026"], _hkey(args.seed, "p4", x["video_id"])))
     for x in _round_robin_by_up(p4, 2):
-        _try_add(x, "V405_P4_HN4_SELFPROMO", up_cap=4)
+        _try_add(x, "V405_P4_HN4_SELFPROMO", up_cap=4, ignore_prior_up=True, max_added_per_up=2)
 
-    # P5: High-view (>=10k) single-annotator <=15s short & multi_seg sponsors (up to 1500 short + 800 multi)
+    # P5: High-view (>=20k) single-annotator short & disjoint multi_seg sponsors
+    # (P0-3/P0-4 caps: short <= 1000 with 5-8s <= 200; multi <= 500; s_jit >= 3.0 already floored!)
     p5_s = [x for x in pool if x["sup_tier"] == 1 and x["_has_short"] and x["video_id"] not in seen_vids and x["duration"] <= 1500]
-    p5_s.sort(key=lambda x: (-x["is_modern_2025_2026"], -x["_views"], _hkey(args.seed, "p5s", x["video_id"])))
+    p5_s.sort(key=lambda x: (0 if x["_has_short_8_15"] else 1, -x["is_modern_2025_2026"], -x["_views"], _midroll_rank(x["duration"]), _hkey(args.seed, "p5s", x["video_id"])))
     n_p5s = 0
+    n_p5s_5_8 = 0
     for x in _round_robin_by_up(p5_s, 2):
-        if n_p5s >= 1500:
+        if n_p5s >= 1000:
             break
+        is_5_8_only = (not x["_has_short_8_15"]) and x["_has_short_5_8"]
+        if is_5_8_only and n_p5s_5_8 >= 200:
+            continue
         if _try_add(x, "V405_P5_SHORT_HIGHVIEW", up_cap=3):
             n_p5s += 1
+            if is_5_8_only:
+                n_p5s_5_8 += 1
 
     p5_m = [x for x in pool if x["sup_tier"] == 1 and x["_is_multi"] and x["video_id"] not in seen_vids and x["duration"] <= 1800]
-    p5_m.sort(key=lambda x: (-x["is_modern_2025_2026"], -x["_views"], _hkey(args.seed, "p5m", x["video_id"])))
+    p5_m.sort(key=lambda x: (-x["is_modern_2025_2026"], -x["_views"], _midroll_rank(x["duration"]), _hkey(args.seed, "p5m", x["video_id"])))
     n_p5m = 0
     for x in _round_robin_by_up(p5_m, 2):
-        if n_p5m >= 800:
+        if n_p5m >= 500:
             break
         if _try_add(x, "V405_P5_MULTI_HIGHVIEW", up_cap=3):
             n_p5m += 1
 
-    # P6: Balanced fill with unused consensus >=60s long sponsors & clean/HN controls to saturate disk-safe budget
-    p6_long = [x for x in pool if x["sup_tier"] == 1 and x["_has_long"] and x["_max_agree"] >= 2 and x["video_id"] not in seen_vids and x["duration"] <= 1800]
-    p6_long.sort(key=lambda x: (-x["is_modern_2025_2026"], x["duration"], _hkey(args.seed, "p6l", x["video_id"])))
+    # P6: Balanced fill with consensus >=60s / 15-60s / Tier-2 DM positives & Pangram-style Reserve-Pool Hard Negatives!
+    def _p6_pos_pri(x: Dict[str, Any]) -> int:
+        if x["sup_tier"] == 1 and x["_min_agree"] >= 2 and x["_has_long"]:
+            return 0
+        if x["sup_tier"] == 1 and x["_min_agree"] >= 2 and x["label"] == "BSB_GOLD_CROSS_VERIFIED":
+            return 1
+        if x["sup_tier"] == 1 and x["_min_agree"] >= 2:
+            return 2
+        return 3  # sup_tier == 2 (TIER2_DM_DOUBLE)
+
+    p6_pos = [
+        x for x in pool
+        if (
+            (x["sup_tier"] == 1 and x["_min_agree"] >= 2 and (x["_has_long"] or x["_has_mid_15_60"]))
+            or x["sup_tier"] == 2
+        )
+        and x["video_id"] not in seen_vids
+        and x["duration"] <= 1800
+    ]
+    p6_pos.sort(key=lambda x: (_p6_pos_pri(x), _midroll_rank(x["duration"]), -x["is_modern_2025_2026"], _hkey(args.seed, "p6p", x["video_id"])))
+
+    def _p6_neg_pri(x: Dict[str, Any]) -> int:
+        lbl = x["label"]
+        if lbl == "HN4_BSB_INTERACTION" and "selfpromo" in x["_cats"]:
+            return 0
+        if lbl == "HN4_BSB_INTERACTION":
+            return 1
+        if lbl in ("HN_CANDIDATE_HN1_REVIEW", "HN_CANDIDATE_HN2_DEBUNK", "HN_CANDIDATE_HN3_EXPLAINER"):
+            return 2
+        if x["up_mid"] in pos_only_ups:
+            return 3
+        return 4
+
     p6_neg = [x for x in pool if x["sup_tier"] == 0 and x["video_id"] not in seen_vids and x["duration"] <= 1500]
-    p6_neg.sort(key=lambda x: (0 if x["up_mid"] in pos_only_ups else 1, -x["is_modern_2025_2026"], x["duration"], _hkey(args.seed, "p6n", x["video_id"])))
-    rr_l = _round_robin_by_up(p6_long, 3)
+    p6_neg.sort(key=lambda x: (_p6_neg_pri(x), 0 if x["up_mid"] in pos_only_ups else 1, _midroll_rank(x["duration"]), -x["is_modern_2025_2026"], _hkey(args.seed, "p6n", x["video_id"])))
+
+    rr_p = _round_robin_by_up(p6_pos, 3)
     rr_n = _round_robin_by_up(p6_neg, 2)
-    il = in_ = 0
-    while il < len(rr_l) or in_ < len(rr_n):
+    ip = in_ = 0
+    while ip < len(rr_p) or in_ < len(rr_n):
         progressed = False
-        if il < len(rr_l):
-            if _try_add(rr_l[il], "V405_P6_LONG_GOLD", up_cap=4):
+        if ip < len(rr_p):
+            cand_p = rr_p[ip]
+            bkt_p = "V405_P6_LONG_GOLD" if cand_p["_has_long"] else ("V405_P6_MID_GOLD" if cand_p["sup_tier"] == 1 else "V405_P6_TIER2_DM")
+            if _try_add(cand_p, bkt_p, up_cap=4):
                 progressed = True
-            il += 1
+            ip += 1
         if in_ < len(rr_n):
-            if _try_add(rr_n[in_], "V405_P6_NEG_BALANCE", up_cap=4):
+            cand_n = rr_n[in_]
+            is_paired = cand_n["up_mid"] in pos_only_ups
+            if _try_add(cand_n, "V405_P6_NEG_RESERVE", up_cap=4, ignore_prior_up=is_paired, max_added_per_up=2):
                 progressed = True
             in_ += 1
         if not progressed and cur_est_mb >= total_est_target_mb * 0.99:
@@ -355,6 +494,7 @@ def main() -> None:
     _write_pub(args.out_dir / "v405_all.json", json.dumps(selected, ensure_ascii=False))
     for v, lst in vps_assign.items():
         _write_pub(args.out_dir / f"v405_manifest_{v}.json", json.dumps(lst, ensure_ascii=False))
+    os.chmod(args.out_dir, 0o755)
     _write_pub(ready_flag, json.dumps({"ready": True, "total_queued_videos": len(selected)}))
     print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
 

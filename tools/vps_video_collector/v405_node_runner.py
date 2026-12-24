@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import signal
 import subprocess
 import sys
@@ -56,6 +57,9 @@ def main() -> None:
     ap.add_argument("--stage1-delay-sec", type=float, default=1.3)
     ap.add_argument("--is-hub", action="store_true")
     args = ap.parse_args()
+
+    if "isp3t" in platform.node().lower():
+        raise SystemExit("FORBIDDEN HOST: sv-isp3t is permanently excluded from data collection!")
 
     out_dir = Path("/opt/meguviz_collector/v405_shards")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -141,22 +145,35 @@ def main() -> None:
             if r.returncode != 0:
                 raise SystemExit(f"build_v405_wave1_manifests.py failed with rc={r.returncode}")
             src_m = Path(f"/srv/meguviz-video-collector/curated_splits_v405/v405_manifest_{args.vps_name}.json")
-            manifest_local.write_bytes(src_m.read_bytes())
+            raw_m = src_m.read_bytes()
+            arr_m = json.loads(raw_m.decode("utf-8"))
+            if not isinstance(arr_m, list) or not arr_m:
+                raise SystemExit(f"Hub manifest {src_m} is empty or invalid!")
+            tmp_m = manifest_local.with_suffix(".json.tmp")
+            tmp_m.write_bytes(raw_m)
+            tmp_m.replace(manifest_local)
+            _log(args.vps_name, f"Copied hub manifest atomically ({len(arr_m)} videos, {len(raw_m)//1024} KB)")
         else:
             _log(args.vps_name, "Phase 2 (worker): polling /v405-manifest/ until sv-cn2 READY.flag...")
             mpath = f"/v405-manifest/v405_manifest_{args.vps_name}.json"
+            fetch_i = 0
             while not stop_requested:
                 try:
                     code, body = _hub_get(args.hub_url, token, mpath, timeout=30)
                     if code == 200 and body:
                         arr = json.loads(body.decode("utf-8"))
-                        tmp = manifest_local.with_suffix(".json.tmp")
-                        tmp.write_bytes(body)
-                        tmp.replace(manifest_local)
-                        _log(args.vps_name, f"Fetched {mpath} ({len(arr)} videos, {len(body)//1024} KB)")
-                        break
+                        if isinstance(arr, list) and arr:
+                            tmp = manifest_local.with_suffix(".json.tmp")
+                            tmp.write_bytes(body)
+                            tmp.replace(manifest_local)
+                            _log(args.vps_name, f"Fetched {mpath} ({len(arr)} videos, {len(body)//1024} KB)")
+                            break
+                        _log(args.vps_name, f"Fetched empty manifest from {mpath}; waiting 25s...")
+                    elif fetch_i % 6 == 0:
+                        _log(args.vps_name, f"Waiting for {mpath} (HTTP {code})...")
                 except Exception as exc:
                     _log(args.vps_name, f"Manifest fetch error: {exc}; waiting 25s...")
+                fetch_i += 1
                 time.sleep(25)
             if stop_requested:
                 return
