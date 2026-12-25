@@ -397,7 +397,9 @@ except Exception:
 def crc32c(data: Union[bytes, bytearray, memoryview], init: int = 0) -> int:
     """Compute IEEE Castagnoli CRC32C (RFC 3720: crc32c(b'123456789') == 0xE3069283)."""
     if _GOOGLE_CRC32C is not None:
-        return int(_GOOGLE_CRC32C.value(data, init & 0xFFFFFFFF)) & 0xFFFFFFFF
+        if init:
+            return int(_GOOGLE_CRC32C.extend(init & 0xFFFFFFFF, data)) & 0xFFFFFFFF
+        return int(_GOOGLE_CRC32C.value(data)) & 0xFFFFFFFF
     if _HW_CRC32C is not None:
         return int(_HW_CRC32C.crc32c(data, init & 0xFFFFFFFF)) & 0xFFFFFFFF
     c = (init ^ 0xFFFFFFFF) & 0xFFFFFFFF
