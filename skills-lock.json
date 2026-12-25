@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "compshare-cli": {
+      "commit": "1e3481be4eb7ed733f3962068d7d6e1696d4f2ff",
+      "computedHash": "beaf92c6f58c240e89c9786933c940a8f4d5a1b9ecf476a946134dc802dd81c7",
+      "skillPath": "skills/compshare-cli/SKILL.md",
+      "source": "compshare-cn/compshare-cli",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

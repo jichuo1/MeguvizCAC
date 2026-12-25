@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Meguviz 评论标注台</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="workbench">
+  <header class="bar">
+    <div><h1>评论标注台</h1><p id="totals" aria-live="polite"></p></div>
+    <div class="toolbar">
+      <button id="import" type="button">导入截图</button>
+      <input id="files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+      <button id="refresh" type="button">刷新</button>
+      <button id="undo" type="button"><kbd>Z</kbd> 撤销</button>
+      <button id="export" class="primary" type="button">导出 JSONL</button>
+    </div>
+  </header>
+  <details class="batch-panel" id="batch-panel">
+    <summary>批量采集视频</summary>
+    <p id="batch-status" aria-live="polite">尚未设置队列。</p>
+    <label for="batch-videos">BV 号或视频链接</label>
+    <textarea id="batch-videos" rows="4" placeholder="每行一个 BV 号或视频链接"></textarea>
+    <div class="toolbar">
+      <button id="batch-import" type="button">导入 TXT 队列</button>
+      <input type="file" id="batch-file" accept=".txt,text/plain" hidden>
+      <button id="batch-save" type="button">保存队列</button>
+      <button id="batch-start" class="primary" type="button">启动或继续采集</button>
+      <button id="batch-stop" type="button" hidden>暂停</button>
+    </div>
+  </details>
+  <main class="layout">
+    <aside class="queue" aria-label="评论队列">
+      <div class="filters">
+        <button data-filter="pending" aria-pressed="true">待标</button>
+        <button data-filter="done" aria-pressed="false">已标</button>
+        <button data-filter="skip" aria-pressed="false">待核验</button>
+        <button data-filter="all" aria-pressed="false">全部</button>
+      </div>
+      <label class="hint-filter"><input id="hints-only" type="checkbox"> 只看命中采集线索</label>
+      <ol id="queue"></ol>
+    </aside>
+    <section class="review" aria-label="评论标注">
+      <div id="empty" class="empty">
+        <h2>等你加入待标评论</h2>
+        <p>从扩展菜单批量采集 B 站评论，或将多张截图拖进来。</p>
+      </div>
+      <div id="active" hidden>
+        <div class="review-top">
+          <div><h2 id="position"></h2><p id="origin"></p></div>
+          <a id="source" href="https://www.bilibili.com/" target="_blank" rel="noreferrer" hidden>原视频 ↗</a>
+        </div>
+        <button id="image-button" class="image-panel" type="button" aria-label="放大评论切片">
+          <img id="picture" alt="评论切片">
+        </button>
+        <p id="view-note" class="view-note" hidden></p>
+        <div id="context" class="context" hidden><span>上文</span><p id="parent-text"></p></div>
+        <details id="text-panel">
+          <summary>正文</summary>
+          <p id="text-value"></p>
+          <div id="text-edit" hidden>
+            <label for="edit-text">可选正文</label>
+            <textarea id="edit-text" rows="3" placeholder="导入图片可标注，补正文后可用于文本训练。"></textarea>
+            <button id="save-text" type="button">保存正文</button>
+          </div>
+        </details>
+        <div class="actions" aria-label="人工判决">
+          <button id="yes" class="primary" type="button"><kbd>1</kbd> 是 AI</button>
+          <button id="no" class="human" type="button"><kbd>2</kbd> 不是 AI</button>
+          <button id="skip" type="button"><kbd>3</kbd> 待核验</button>
+        </div>
+        <div class="navigation">
+          <button id="prev" type="button">← 上一条</button>
+          <button id="next" type="button">下一条 →</button>
+          <span id="current-label"></span>
+        </div>
+      </div>
+      <p id="feedback" role="status" class="feedback"></p>
+    </section>
+  </main>
+  <dialog id="zoom" aria-label="切片预览">
+    <button id="zoom-close" type="button">关闭</button>
+    <img id="zoom-image" alt="放大的评论切片">
+  </dialog>
+  <script type="module" src="label.js"></script>
+</body>
+</html>

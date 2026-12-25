@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Meguviz 评论标注台",
+  "version": "0.2.3",
+  "description": "批量裁切 B 站评论并在本地快速做二分类标注。",
+  "permissions": ["activeTab", "scripting", "storage", "unlimitedStorage"],
+  "background": {"service_worker": "background.js", "type": "module"},
+  "action": {"default_title": "Meguviz 评论标注台", "default_popup": "popup.html"},
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self' data:; img-src 'self' blob: data:"
+  }
+}

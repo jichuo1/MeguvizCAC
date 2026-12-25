@@ -998,6 +998,7 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
         lardo_w8_core: bool = True,
         use_local_charlm_inject: bool = True,
         pnbr_protect_tau: float = 3.0,
+        rtd_w8_top_layers: int = 0,
     ) -> None:
         super().__init__()
         if arch not in ARCH_PRESETS_V180:
@@ -1022,6 +1023,7 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
         self.lardo_w8_core = bool(lardo_w8_core)
         self.use_local_charlm_inject = bool(use_local_charlm_inject)
         self.pnbr_protect_tau = float(pnbr_protect_tau)
+        self.rtd_w8_top_layers = max(0, int(rtd_w8_top_layers))
         self.engram_buckets = int(cfg["engram_buckets"])
         self.r0_b2 = int(cfg["r0_b2"])
         self.r0_b3 = int(cfg["r0_b3"])
@@ -1078,12 +1080,14 @@ class MeguvizV180MesospherePrimeModel(nn.Module):
 
         if self.use_rtd_stem:
             ffn_gs = int(cfg.get("rtd_ffn_gs", 64))
+            n_pre = int(cfg["prelude_layers"])
             self.prelude_blocks = nn.ModuleList([
                 PadExactRTDTransformerBlockV182(
                     dim=D, num_heads=self.rtd_heads, ffn_dim=int(cfg["prelude_ffn"]),
-                    bits=4, group_size=64, ffn_group_size=ffn_gs, eps=1e-12,
+                    bits=(8 if (self.rtd_w8_top_layers > 0 and li >= n_pre - self.rtd_w8_top_layers) else 4),
+                    group_size=64, ffn_group_size=ffn_gs, eps=1e-12,
                 )
-                for _ in range(int(cfg["prelude_layers"]))
+                for li in range(n_pre)
             ])
         else:
             self.prelude_blocks = nn.ModuleList([
@@ -1979,7 +1983,7 @@ def export_v180_bootable_and_onnx(
         use_delta_rule=model.use_delta_rule, use_b2b_hopfield=model.use_b2b_hopfield,
         use_m6_ph=model.use_m6_ph, use_m7_cnma_uisr=model.use_m7_cnma_uisr,
         lardo_w8_core=model.lardo_w8_core, use_local_charlm_inject=model.use_local_charlm_inject,
-        pnbr_protect_tau=model.pnbr_protect_tau,
+        pnbr_protect_tau=model.pnbr_protect_tau, rtd_w8_top_layers=model.rtd_w8_top_layers,
     ).cpu().eval()
     m_cpu.load_state_dict({k: v.detach().float().cpu() for k, v in model.state_dict().items()})
     set_v130_qat_mode(m_cpu, False)
@@ -2174,6 +2178,7 @@ def export_v180_bootable_and_onnx(
         "lardo_w8_core": model.lardo_w8_core,
         "use_local_charlm_inject": model.use_local_charlm_inject,
         "pnbr_protect_tau": model.pnbr_protect_tau,
+        "rtd_w8_top_layers": model.rtd_w8_top_layers,
         "mgvz10_info": mgvz_info,
         "charlm_info": charlm_info,
     })

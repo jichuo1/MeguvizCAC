@@ -110,23 +110,36 @@ def _build_t2s_table() -> Dict[int, str]:
 
 
 _T2S_TABLE = _build_t2s_table()
-_REPLY_WRAP_RE = re.compile(r"^(?:\s*(?:<REPLY_HDR>|回[复覆]\s*[:：]?\s*(?:@[^\s:：]{1,32}|<MENTION>|<@USER>|\[@USER\])\s*[:：]?)\s*)+")
+_REPLY_WRAP_RE = re.compile(
+    r"^(?:\s*(?:<REPLY_HDR>|回[复覆]\s*[:：]?\s*(?:@[^\n:：]{1,32}|<MENTION>|<@USER>|\[@USER\])\s*[:：]?|回[复覆]\s+[^\s:：]{1,24}\s*[:：])\s*)+"
+)
+_LEADING_MENTION_WRAP_RE = re.compile(
+    r"^\s*(?:(?:@[^\s:：,，]{1,32}|<MENTION>|<@USER>|\[@USER\])(?:\s*[:：,，]\s*|\s+))+"
+)
 _ZWC_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 
 
 def canonicalize_v230(text: str) -> str:
     """Deterministic E1-invariant + Zero-PII canonicalizer:
     1. Strip invisible ZWC + NFKC fold + strip reply-mention wrapper BEFORE & AFTER Zero-PII
-    2. Verified Traditional -> Simplified CJK fold (zero corruption on Simplified!)
-    3. Zero-PII canonicalize (C1 === 0.0)
+    2. Strip pure UI leading `@user ` / `<MENTION> ` reply tags ONLY when >=4 content chars remain
+       (eliminates 6.3x wrap_reply_mention E1 drift while preserving inline @mentions & short texts!)
+    3. Verified Traditional -> Simplified CJK fold (zero corruption on Simplified!)
+    4. Zero-PII canonicalize (C1 === 0.0)
     """
     t = str(text or "").strip()
     t = _ZWC_RE.sub("", t)
     t = unicodedata.normalize("NFKC", t)
     t = _REPLY_WRAP_RE.sub("", t)
+    m_lead = _LEADING_MENTION_WRAP_RE.match(t)
+    if m_lead is not None and len(t[m_lead.end():].strip()) >= 4:
+        t = t[m_lead.end():]
     t = t.translate(_T2S_TABLE)
     t = canonicalize_zero_pii_v150(t)[0]
     t = _REPLY_WRAP_RE.sub("", t)
+    m_lead2 = _LEADING_MENTION_WRAP_RE.match(t)
+    if m_lead2 is not None and len(t[m_lead2.end():].strip()) >= 4:
+        t = t[m_lead2.end():]
     return t.strip()
 
 
@@ -152,6 +165,20 @@ class _R0SeamExportWrapper(nn.Module):
     def forward(self, c1, c2, c3, cm, cf17, m6_ph16, m7_surf8, m7_uisr64):
         o = self.r0(c1, c2, c3, cm, cf17, m6_ph16, m7_surf8, m7_uisr64)
         return o["logit_ai_r0"], o["logit_pr_r0"], o["z_char"], o["p_apd_safe"], o["r0_local4"], o["r0_peak_rel"]
+
+
+class _R0DualFoveaExportWrapper(nn.Module):
+    """v3.2.0 Arch-5 Dual-Channel R0 Export Wrapper (AI + Promo char span peak maps, F6_u32_xor === 0!)."""
+    def __init__(self, m: MeguvizV230PrismHybridModel):
+        super().__init__()
+        self.r0 = m.rung0
+
+    def forward(self, c1, c2, c3, cm, cf17, m6_ph16, m7_surf8, m7_uisr64):
+        o = self.r0(c1, c2, c3, cm, cf17, m6_ph16, m7_surf8, m7_uisr64)
+        return (
+            o["logit_ai_r0"], o["logit_pr_r0"], o["z_char"], o["p_apd_safe"],
+            o["r0_local4"], o["r0_peak_rel"], o["r0_pr_peak_rel"],
+        )
 
 
 class _FullDeepExportWrapper(nn.Module):
@@ -223,13 +250,21 @@ class _FullDeepTok12EngramR0SeamExportWrapper(nn.Module):
         h_last, skip_toks, h_t1 = self.m.forward_backbone(input_ids, attn_mask, tok_side12=tok_side12, eg_ids=eg_ids)
         m_tok = attn_mask.unsqueeze(-1).to(h_last.dtype)
         denom = m_tok.sum(dim=1).clamp(min=1.0)
+        if getattr(self.m, "use_depth_router", False) and getattr(self.m, "depth_router", None) is not None:
+            skip_toks = self.m.depth_router(skip_toks, m_tok, m7_surf8, style56)
         t1_mean = h_t1.sum(dim=1) / denom
         t1_max = (h_t1 + (1.0 - m_tok) * (-1e4)).amax(dim=1)
         la_t1 = self.m.t1_ai_head(torch.cat([t1_mean, t1_max, logit_ai_r0.unsqueeze(-1)], dim=-1)).squeeze(-1)
         lp_t1 = self.m.t1_pr_head(torch.cat([t1_mean, t1_max], dim=-1)).squeeze(-1)
         r0_seam5 = torch.cat([r0_local4, logit_ai_r0.clamp(-10.0, 10.0).unsqueeze(-1)], dim=-1)
-        ai_o = self.m.ai_head(skip_toks, m_tok, style56, m6_ph16, m7_surf8, m7_uisr64, z_char, r0_seam5=r0_seam5)
-        pr_o = self.m.pr_head(h_last, m_tok)
+        h_cad = None
+        if getattr(self.m, "use_cadence_cp", False) and getattr(self.m, "cadence_stream", None) is not None:
+            h_cad = self.m.cadence_stream(tok_side12, m_tok)
+        ai_o = self.m.ai_head(skip_toks, m_tok, style56, m6_ph16, m7_surf8, m7_uisr64, z_char, r0_seam5=r0_seam5, h_cad=h_cad)
+        if getattr(self.m, "use_rich_promo", False):
+            pr_o = self.m.pr_head(h_last, m_tok, skip_toks=skip_toks, style56=style56, m7_surf8=m7_surf8, z_char=z_char)
+        else:
+            pr_o = self.m.pr_head(h_last, m_tok)
         la_f = self.m.eba_ai(logit_ai_r0, ai_o["logit_ai"])
         lp_f = self.m.eba_pr(logit_pr_r0, pr_o["logit_pr"])
         return la_f, lp_f, ai_o["logit_ai"], pr_o["logit_pr"], la_t1, lp_t1
@@ -301,6 +336,126 @@ def _strip_onnx_to_skeleton(full_onnx: Path, skel_onnx: Path) -> None:
     onnx.save(m, str(skel_onnx))
 
 
+def _strip_onnx_to_skeleton_v400(
+    full_onnx: Path,
+    skel_onnx: Path,
+    mgvz_sd: Dict[str, torch.Tensor],
+    min_strip_elems: int = 64,
+) -> Dict[str, Dict[str, Any]]:
+    """Strip ONLY initializers uniquely matched to `mgvz_sd` and return exact `skel_bind_map`.
+
+    Handles PyTorch Opset-17 `do_constant_folding=True` renaming/transposing `Linear.weight [O, I]`
+    into `onnx::MatMul_XXX [I, O]` via exact shape + byte/value fingerprinting (`"id"` or `"T"`).
+    Never strips non-persistent buffers or ambiguous zero-init duplicates unless uniquely bound!
+    """
+    m = onnx.load(str(full_onnx))
+    # Pre-index MGVZ12 tensors by (shape, float32 bytes digest) for O(1) exact lookup
+    import hashlib
+
+    def _canon_f32(a: np.ndarray) -> np.ndarray:
+        a_f = np.asarray(a, dtype=np.float32)
+        if a_f.ndim == 0:
+            v = float(a_f.item())
+            return np.array(0.0 if v == 0.0 else v, dtype=np.float32)
+        a_c = np.ascontiguousarray(a_f)
+        return np.ascontiguousarray(np.where(a_c == 0.0, 0.0, a_c).astype(np.float32))
+
+    id_index: Dict[Tuple[Tuple[int, ...], bytes], List[str]] = {}
+    t_index: Dict[Tuple[Tuple[int, ...], bytes], List[str]] = {}
+    np_cache: Dict[str, np.ndarray] = {}
+    for k, v in mgvz_sd.items():
+        arr = _canon_f32(v.detach().cpu().numpy())
+        np_cache[k] = arr
+        h_id = hashlib.blake2b(arr.tobytes(), digest_size=16).digest()
+        id_index.setdefault((tuple(arr.shape), h_id), []).append(k)
+        if arr.ndim == 2:
+            arr_t = np.ascontiguousarray(arr.T)
+            h_t = hashlib.blake2b(arr_t.tobytes(), digest_size=16).digest()
+            t_index.setdefault((tuple(arr_t.shape), h_t), []).append(k)
+
+    bind_map: Dict[str, Dict[str, Any]] = {}
+    kept = []
+    for init in m.graph.initializer:
+        arr_raw = numpy_helper.to_array(init)
+        if arr_raw.dtype != np.float32 or arr_raw.size < 1:
+            kept.append(init)
+            continue
+        arr_c = _canon_f32(arr_raw)
+        shp = tuple(arr_c.shape)
+
+        # 1. Exact name match FIRST (binds ALL MGVZ12 tensors down to 0-D scalars / small biases — 100% bound!)
+        if init.name in np_cache:
+            cand = np_cache[init.name]
+            if tuple(cand.shape) == shp and np.array_equal(cand, arr_c):
+                bind_map[init.name] = {"key": init.name, "transform": "id", "shape": list(shp)}
+                kept.append(numpy_helper.from_array(np.zeros((1,), dtype=np.float32), name=init.name))
+                continue
+            if cand.ndim == 2 and tuple(cand.T.shape) == shp and np.array_equal(cand.T, arr_c):
+                bind_map[init.name] = {"key": init.name, "transform": "T", "shape": list(shp)}
+                kept.append(numpy_helper.from_array(np.zeros((1,), dtype=np.float32), name=init.name))
+                continue
+
+        # 2. Content-hash match for constant-folded renamed initializers (guard small constants with `min_strip_elems`)
+        if arr_c.size < min_strip_elems:
+            kept.append(init)
+            continue
+        h = hashlib.blake2b(arr_c.tobytes(), digest_size=16).digest()
+        id_hits = id_index.get((shp, h), [])
+        t_hits = t_index.get((shp, h), [])
+        if len(id_hits) == 1 and (not t_hits or t_hits == id_hits):
+            # Handles both unique non-symmetric tensors AND symmetric square matrices (`W == W.T`)!
+            bind_map[init.name] = {"key": id_hits[0], "transform": "id", "shape": list(shp)}
+            kept.append(numpy_helper.from_array(np.zeros((1,), dtype=np.float32), name=init.name))
+        elif len(t_hits) == 1 and not id_hits:
+            bind_map[init.name] = {"key": t_hits[0], "transform": "T", "shape": list(shp)}
+            kept.append(numpy_helper.from_array(np.zeros((1,), dtype=np.float32), name=init.name))
+        else:
+            # Ambiguous (e.g. multiple identical zero-init matrices) or non-MGVZ constant -> keep inline!
+            kept.append(init)
+
+    del m.graph.initializer[:]
+    m.graph.initializer.extend(kept)
+    onnx.save(m, str(skel_onnx))
+    return bind_map
+
+
+def rehydrate_onnx_from_mgvz12(
+    skel_onnx: Path,
+    mgvz_path: Path,
+    bind_map: Dict[str, Dict[str, Any]],
+    out_onnx: Optional[Path] = None,
+) -> bytes:
+    """Rehydrate a stripped `.skel.onnx` from a `MGVZ12` bundle + `skel_bind_map` with 0.0 drift."""
+    _, mgvz_sd = unpack_mgvz12_state_dict(mgvz_path)
+    m = onnx.load(str(skel_onnx))
+    rebuilt = []
+    for init in m.graph.initializer:
+        spec = bind_map.get(init.name)
+        if spec is None:
+            rebuilt.append(init)
+            continue
+        key = str(spec["key"])
+        if key not in mgvz_sd:
+            raise KeyError(f"skel_bind_map key '{key}' missing from {mgvz_path}")
+        arr = mgvz_sd[key].detach().cpu().numpy().astype(np.float32)
+        if spec.get("transform", "id") == "T":
+            arr = np.ascontiguousarray(arr.T)
+        elif arr.ndim == 0:
+            arr = np.array(float(arr.item()), dtype=np.float32)
+        else:
+            arr = np.ascontiguousarray(arr)
+        exp_shape = tuple(int(x) for x in spec["shape"])
+        if tuple(arr.shape) != exp_shape:
+            raise ValueError(f"Rehydrate shape mismatch for {init.name}: got {arr.shape}, expected {exp_shape}")
+        rebuilt.append(numpy_helper.from_array(arr, name=init.name))
+    del m.graph.initializer[:]
+    m.graph.initializer.extend(rebuilt)
+    raw = m.SerializeToString()
+    if out_onnx is not None:
+        out_onnx.write_bytes(raw)
+    return raw
+
+
 def _check_forb(onnx_path: Path) -> Dict[str, int]:
     m = onnx.load(str(onnx_path))
     bad: Dict[str, int] = {}
@@ -342,6 +497,8 @@ def export_v230_release_bundle(
     deep_skel = out_dir / "v230_deep_fp32.skel.onnx"
 
     use_r0_seam = bool(getattr(model_cpu, "use_r0_seam", False))
+    use_r0_dual_fovea = bool(getattr(model_cpu, "use_r0_dual_fovea", False))
+    ts_dim = int(getattr(model_cpu, "tok_side_dim", 12))
     with torch.no_grad():
         c1 = torch.randint(0, 256, (1, 128), dtype=torch.long)
         c2 = torch.randint(0, model_cpu.rung0.b2, (1, 128), dtype=torch.long)
@@ -351,12 +508,15 @@ def export_v230_release_bundle(
         m6 = torch.zeros((1, 16), dtype=torch.float32)
         m7s = torch.zeros((1, 8), dtype=torch.float32)
         m7u = torch.zeros((1, 64), dtype=torch.float32)
-        r0_wrap = _R0SeamExportWrapper(model_cpu) if use_r0_seam else _R0ExportWrapper(model_cpu)
-        r0_out_names = (
-            ["logit_ai_r0", "logit_pr_r0", "z_char", "p_apd_safe", "r0_local4", "r0_peak_rel"]
-            if use_r0_seam
-            else ["logit_ai_r0", "logit_pr_r0", "z_char", "p_apd_safe"]
-        )
+        if use_r0_seam and use_r0_dual_fovea:
+            r0_wrap = _R0DualFoveaExportWrapper(model_cpu)
+            r0_out_names = ["logit_ai_r0", "logit_pr_r0", "z_char", "p_apd_safe", "r0_local4", "r0_peak_rel", "r0_pr_peak_rel"]
+        elif use_r0_seam:
+            r0_wrap = _R0SeamExportWrapper(model_cpu)
+            r0_out_names = ["logit_ai_r0", "logit_pr_r0", "z_char", "p_apd_safe", "r0_local4", "r0_peak_rel"]
+        else:
+            r0_wrap = _R0ExportWrapper(model_cpu)
+            r0_out_names = ["logit_ai_r0", "logit_pr_r0", "z_char", "p_apd_safe"]
         r0_dyn = {
             "c1": {0: "B", 1: "L"}, "c2": {0: "B", 1: "L"}, "c3": {0: "B", 1: "L"}, "cm": {0: "B", 1: "L"},
             "cf17": {0: "B"}, "m6_ph16": {0: "B"}, "m7_surf8": {0: "B"}, "m7_uisr64": {0: "B"},
@@ -365,6 +525,8 @@ def export_v230_release_bundle(
         if use_r0_seam:
             r0_dyn["r0_local4"] = {0: "B"}
             r0_dyn["r0_peak_rel"] = {0: "B"}
+        if use_r0_seam and use_r0_dual_fovea:
+            r0_dyn["r0_pr_peak_rel"] = {0: "B"}
         torch.onnx.export(
             r0_wrap,
             (c1, c2, c3, cm, cf17, m6, m7s, m7u),
@@ -379,7 +541,7 @@ def export_v230_release_bundle(
 
         ids = torch.randint(10, 8000, (1, 128), dtype=torch.long)
         msk = torch.ones((1, 128), dtype=torch.float32)
-        ts12 = torch.randn((1, 128, 12), dtype=torch.float32) * 0.25
+        ts12 = torch.randn((1, 128, ts_dim), dtype=torch.float32) * 0.25
         eg_b = int(getattr(model_cpu, "engram_buckets", 4096))
         eg_t = torch.randint(0, eg_b, (1, 128), dtype=torch.long)
         st56 = torch.zeros((1, 56), dtype=torch.float32)
@@ -475,14 +637,14 @@ def export_v230_release_bundle(
 
     # P1 pad-invariance check (L_valid=47 padded to 64 vs 128, with adversarial noise in padding!)
     ids47 = np.random.randint(10, 8000, size=(1, 47), dtype=np.int64)
-    ts47 = np.random.randn(1, 47, 12).astype(np.float32) * 0.3
+    ts47 = np.random.randn(1, 47, ts_dim).astype(np.float32) * 0.3
     eg47 = np.random.randint(0, eg_b, size=(1, 47), dtype=np.int64)
     def _run_pad(Lp: int):
         ii = np.zeros((1, Lp), dtype=np.int64); ii[:, :47] = ids47
         mm = np.zeros((1, Lp), dtype=np.float32); mm[:, :47] = 1.0
         fd = {"input_ids": ii, "attn_mask": mm, "style56": st56.numpy(), "m6_ph16": m6.numpy(), "m7_surf8": m7s.numpy(), "m7_uisr64": m7u.numpy(), "z_char": zc.numpy(), "logit_ai_r0": lar0.numpy(), "logit_pr_r0": lpr0.numpy()}
         if use_ts12:
-            tt = np.random.randn(1, Lp, 12).astype(np.float32) * 5.0
+            tt = np.random.randn(1, Lp, ts_dim).astype(np.float32) * 5.0
             tt[:, :47, :] = ts47
             fd["tok_side12"] = tt
         if use_eg:
@@ -526,6 +688,19 @@ def export_v230_release_bundle(
         tok_out.write_bytes(tokenizer_json.read_bytes())
     manifest["arch"] = model_cpu.arch
     manifest["version"] = version
+    # Explicit v3.x BIL comment-classifier v1.1.1 forward-compatible architecture metadata
+    manifest.setdefault("max_len", int(model_cpu.max_len))
+    manifest.setdefault("head_len", int(model_cpu.max_len * 0.68))
+    manifest.setdefault("max_pos", int(model_cpu.max_pos))
+    manifest.setdefault("r0_b2", int(model_cpu.rung0.b2))
+    manifest.setdefault("r0_b3", int(model_cpu.rung0.b3))
+    manifest.setdefault("engram_buckets", int(getattr(model_cpu, "engram_buckets", 4096)))
+    manifest.setdefault("use_cadence_cp", bool(getattr(model_cpu, "use_cadence_cp", False)))
+    manifest.setdefault("use_rich_promo", bool(getattr(model_cpu, "use_rich_promo", False)))
+    manifest.setdefault("tok_side_dim", int(getattr(model_cpu, "tok_side_dim", 12)))
+    manifest.setdefault("use_depth_router", bool(getattr(model_cpu, "use_depth_router", False)))
+    manifest.setdefault("use_block_jepa", bool(getattr(model_cpu, "use_block_jepa", False)))
+    manifest.setdefault("use_r0_dual_fovea", bool(getattr(model_cpu, "use_r0_dual_fovea", False)))
     man_p.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     boot_zip = out_dir / f"meguvizcac-{version}-bootable-v12.zip"
@@ -585,8 +760,12 @@ class MeguvizV230CascadeEngine:
         self.r0_b2 = int(cfg["r0_b2"])
         self.r0_b3 = int(cfg["r0_b3"])
         self.use_tok_side12 = bool(cfg.get("use_tok_side12", False))
+        self.tok_side_dim = int(cfg.get("tok_side_dim", 12))
         self.use_engram = bool(cfg.get("use_engram", False))
         self.use_r0_seam = bool(cfg.get("use_r0_seam", False))
+        # Parity guard: only activate 3-zone text re-windowing when explicitly calibrated & opted-in in manifest
+        # (ensures 100% CUDA === ONNX parity with head+tail + 1-DOF R0-Peak Focal Router across all lengths!).
+        self.use_r0_dual_fovea = bool(self.manifest.get("enable_r0_dual_fovea_inference", False))
         self.engram_buckets = int(cfg.get("engram_buckets", 4096))
         self.long_focal_router = dict(self.manifest.get("long_focal_router") or {})
 
@@ -684,6 +863,7 @@ class MeguvizV230CascadeEngine:
             la_r0, lp_r0, z_char, p_apd = r0_outs[0], r0_outs[1], r0_outs[2], r0_outs[3]
             r0_loc4 = r0_outs[4] if len(r0_outs) >= 5 else None
             r0_pk_rel = r0_outs[5] if len(r0_outs) >= 6 else None
+            r0_pr_pk_rel = r0_outs[6] if len(r0_outs) >= 7 else None
             if r0_pk_rel is not None:
                 for i in range(B):
                     r0_peak_rels[sub_idx[i]] = float(r0_pk_rel[i])
@@ -714,12 +894,38 @@ class MeguvizV230CascadeEngine:
             if need_deep:
                 nd = np.array(need_deep, dtype=np.int64)
                 sub_nd = [sub_cl[i] for i in need_deep]
+                bk_use = bk
+                nd_use = nd
+                # Arch-5: R0 Dual-Channel 3-Zone Foveated Windowing ([224 | 160 R0-mid | 128]) for ultra-long texts (>512 chars)
+                if self.use_r0_dual_fovea and any(len(t) > self.max_len for t in sub_nd):
+                    from .v320_spec import assemble_foveated_3zone_text
+                    sub_nd_fov = []
+                    for orig_bi, txt_i in zip(need_deep, sub_nd):
+                        if len(txt_i) > self.max_len:
+                            p_ai_r = float(r0_pk_rel[orig_bi]) if r0_pk_rel is not None else None
+                            p_pr_r = float(r0_pr_pk_rel[orig_bi]) if r0_pr_pk_rel is not None else None
+                            sub_nd_fov.append(
+                                assemble_foveated_3zone_text(
+                                    txt_i, max_chars=self.max_len, head_c=224, mid_c=160, tail_c=128,
+                                    r0_ai_peak_rel=p_ai_r, r0_pr_peak_rel=p_pr_r,
+                                    pr_susp_weight=float(p_pr_r0[orig_bi]),
+                                )
+                            )
+                        else:
+                            sub_nd_fov.append(txt_i)
+                    sub_nd = sub_nd_fov
+                    bk_use = _collate_v180_cpu(
+                        [{"text": t} for t in sub_nd],
+                        self.fcache, need_bpe=True, use_oof_charlm=False,
+                        need_quote_scope=self.use_tok_side12, include_meta=False,
+                    )
+                    nd_use = np.arange(len(sub_nd), dtype=np.int64)
                 if self.use_tok_side12:
-                    rs_ids = bk["ids"].numpy()[nd]
-                    rs_msk = bk["msk"].numpy()[nd]
-                    rs_loc = bk["loc"].numpy()[nd].astype(np.float32)
-                    rs_qsc = bk["qsc"].numpy()[nd].astype(np.float32)
-                    rs_eg = bk["eg"].numpy()[nd].astype(np.int64) if (self.use_engram and "eg" in bk) else None
+                    rs_ids = bk_use["ids"].numpy()[nd_use]
+                    rs_msk = bk_use["msk"].numpy()[nd_use]
+                    rs_loc = bk_use["loc"].numpy()[nd_use].astype(np.float32)
+                    rs_qsc = bk_use["qsc"].numpy()[nd_use].astype(np.float32)
+                    rs_eg = bk_use["eg"].numpy()[nd_use].astype(np.int64) if (self.use_engram and "eg" in bk_use) else None
                     rs_lens = rs_msk.sum(axis=1).astype(np.int64)
                     max_rs = int(rs_lens.max()) if len(nd) > 0 else 2
                     L_nd = min(self.max_pos, max(8, ((max(1, max_rs - 2) + 7) // 8) * 8))
@@ -746,8 +952,12 @@ class MeguvizV230CascadeEngine:
                         else:
                             ln = 1
                         msk[k_i, :ln] = 1.0
+                    ts_feed = ts12
+                    if self.tok_side_dim >= 20:
+                        from .v320_spec import augment_tok_side12_to_20
+                        ts_feed = augment_tok_side12_to_20(ts12, msk, clean_texts=sub_nd)
                     deep_feed = {
-                        "input_ids": ids, "attn_mask": msk, "tok_side12": ts12,
+                        "input_ids": ids, "attn_mask": msk, "tok_side12": ts_feed,
                         "style56": st56[nd], "m6_ph16": m6[nd], "m7_surf8": m7s[nd], "m7_uisr64": m7u[nd],
                         "z_char": z_char[nd], "logit_ai_r0": la_r0[nd], "logit_pr_r0": lp_r0[nd],
                     }

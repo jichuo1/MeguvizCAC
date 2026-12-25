@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>采集评论</title>
+<link rel="stylesheet" href="ui.css">
+<body class="popup">
+  <h1>采集评论</h1>
+  <p id="page-help">打开 B 站视频的评论区后采集。</p>
+  <div class="options">
+    <label><input id="hints" type="checkbox"> 只收集命中昵称或正文线索的评论</label>
+    <label><input id="refresh-pictures" type="checkbox"> 补拍旧版切片，保留标注</label>
+    <label><input id="open-after" type="checkbox" checked> 完成后打开标注台</label>
+    <label class="screen-option">连续采集屏数 <input id="limit" type="number" value="24" min="1" max="120"></label>
+  </div>
+  <div class="popup-pair"><button id="single">采集当前屏</button><button id="run" class="primary">连续采集</button></div>
+  <button id="stop" hidden>停止并保留已采集切片</button>
+  <details id="popup-batch" hidden>
+    <summary>批量采集视频</summary>
+    <textarea id="popup-videos" rows="3" aria-label="BV 号或视频链接" placeholder="粘贴 BV 号或视频链接"></textarea>
+    <div class="popup-pair">
+      <button id="popup-batch-save">保存队列</button>
+      <button id="batch-start-popup">开始或继续</button>
+    </div>
+    <div id="popup-batch-status" aria-live="polite"></div>
+  </details>
+  <div id="capture-message" aria-live="polite"></div>
+  <button id="open" class="secondary">打开标注台</button>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

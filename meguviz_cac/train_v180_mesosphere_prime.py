@@ -626,6 +626,7 @@ def main() -> None:
     ap.add_argument("--rtd-freeze-steps", type=int, default=200, help="Phase 2a warm-freeze steps for pretrained RTD stem while core/heads align")
     ap.add_argument("--rtd-lr-mult", type=float, default=0.30, help="Differential LR multiplier on top pretrained RTD layer in Phase 2a")
     ap.add_argument("--rtd-llrd", type=float, default=0.85, help="Layer-wise LR decay factor across pretrained RTD layers (top->bottom)")
+    ap.add_argument("--rtd-w8-top-layers", type=int, default=0, help="Keep top-K RTD layers in W8 inside MGVZ10 instead of W4 (e.g. 4 for Pro-RTD12)")
     ap.add_argument("--eba-min-w-r0", type=float, default=0.35, help="Minimum R0 weight floor in EBA-H fusion")
     ap.add_argument("--eba-min-w-deep", type=float, default=0.40, help="Minimum Deep weight floor in EBA-H fusion")
     ap.add_argument("--r0-kd-weight", type=float, default=0.75, help="Phase 1 R0 soft-KD weight from Super-Teacher array")
@@ -987,6 +988,7 @@ def main() -> None:
         use_delta_rule=bool(args.use_delta_rule), use_b2b_hopfield=bool(args.use_b2b_hopfield),
         use_m6_ph=bool(args.use_m6_ph), use_m7_cnma_uisr=bool(args.use_m7_cnma_uisr),
         lardo_w8_core=bool(args.lardo_w8_core), pnbr_protect_tau=float(args.pnbr_protect_tau),
+        rtd_w8_top_layers=int(args.rtd_w8_top_layers),
     ).to(device)
     era_grl = OfflineEraGRLHead(AI_END_V130, NUM_ERAS_V122).to(device)
     # v2.0-ApexPrism Zero-Inference-Byte 64-d Ultra Manifold Projectors (external to `model` -> 0 bytes / 0 ms at ONNX export!)
@@ -1684,6 +1686,7 @@ def main() -> None:
 
     preqat_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     best_q_sd = {k: v.clone() for k, v in preqat_sd.items()}
+    final_q_sd = {k: v.clone() for k, v in preqat_sd.items()}
     ema_sd = {k: v.clone() for k, v in preqat_sd.items()}
     best_q_obj = best_p2_obj
     if p3_steps > 0:
@@ -1697,6 +1700,8 @@ def main() -> None:
                 else:
                     q_core_p.append(p)
         set_v130_qat_mode(model, True)
+        # Initialize QAT baseline under fake-quant mode (never compare quantized QAT against unquantized FP16!)
+        best_q_obj = _eval_quick(r0_only=False, outer_steps=4)["sel_obj"]
         if q_rtd_p:
             opt3 = _make_adamw([
                 {"params": q_core_p, "lr": float(args.qat_lr), "lr_mult": 1.0, "weight_decay": 0.005},
@@ -1730,12 +1735,13 @@ def main() -> None:
                     best_q_obj = ev["sel_obj"]
                     best_q_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 print(f"  [Phase3-QAT step={step}/{p3_steps}] loss={loss.item():.4f} {ev}", flush=True)
+        final_q_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         set_v130_qat_mode(model, False)
 
-    # 8-Candidate Same-Basin WiSE-FT Auto-Ship-Gate (zero-disk bit-exact MGVZ10 roundtrip!)
+    # Same-Basin WiSE-FT Auto-Ship-Gate (zero-disk bit-exact MGVZ10 roundtrip!)
     anc_sd = torch.load(args.wise_anchor_fp16, map_location="cpu", weights_only=True) if (args.wise_anchor_fp16 and args.wise_anchor_fp16.is_file()) else preqat_sd
     ship_cands: dict[str, dict[str, torch.Tensor]] = {
-        "direct_pack_preqat": preqat_sd, "light_qat": best_q_sd, "fp16_ema_soup": ema_sd,
+        "direct_pack_preqat": preqat_sd, "light_qat": best_q_sd, "final_qat": final_q_sd, "fp16_ema_soup": ema_sd,
     }
     for alpha_w in (0.85, 0.70, 0.50, 0.30, 0.15):
         soup = {}

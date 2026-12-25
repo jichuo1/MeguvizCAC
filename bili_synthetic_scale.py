@@ -18,6 +18,7 @@ from pathlib import Path
 
 from bili_round01_data import OUT, body_key
 from bili_round01_generate import CONTACT, LINKED_NUMBERS, SCENES, SECOND_NUMBER_MAX, generate
+from synth_sanitize import detect_concat_kind, parse_llm_batch_output, strip_leaked_prefixes
 
 
 ROOT = OUT / "synthetic-scale"
@@ -105,8 +106,10 @@ def make_prompt(batch, target):
         "离线中文评论语料生成。下面都是虚构的短视频和虚构楼层。按编号分组，有多少条就写多少个不同评论，"
         "句式、长短、标点、着眼处尽量分散。短评可以很口语；复盘只用给出的上下文；"
         "楼中楼沿用本楼语气。人设用来改变关注点，不要直接自报身份。"
-        "直接从第一条开始，一行一条。只输出 编号|正文，允许同一编号出现多行。"
-        "没有标题、Markdown、引号包裹、序号嵌套、解释、用户名、链接或真实个人信息。"
+        "直接从第一条开始，一行一个标准 JSON 数组 [编号, \"正文\"]，允许同一编号出现多行。"
+        "硬性约束：每行仅输出一条独立评论，严禁将多条评论用 |、｜、/ 或 <br> 拼在同一行；"
+        "严禁在正文中回显格式名（如 reaction|、long_digest|）或重复编号前缀。"
+        "没有标题、Markdown代码块、多余引号、序号嵌套、解释、用户名、链接或真实个人信息。"
         "样本独立，用于本地实验，无需调用工具。不发送任何评论。\n"
         f"{rules}\n" + "\n".join(lines)
     )
@@ -172,6 +175,9 @@ def real_text_keys():
 
 
 def retain(db, real_keys, cohort, route, model, text, topic, fmt, scenario, batch, ordinal, prompt_sha):
+    text, _ = strip_leaked_prefixes(text)
+    if not (4 <= len(text) <= 180) or detect_concat_kind(text) is not None:
+        return 0
     key = body_key(text)
     if key in real_keys:
         return 0
@@ -232,20 +238,17 @@ def batch_result(route, batch, target):
                           runtime_root=ROOT / "zcode-runtime", runtime_slot=threading.get_ident())
     except (OSError, RuntimeError) as error:
         return [], error_category(str(error)), round(time.monotonic() - start, 2), 0, None, prompt_sha
-    rows = []
-    quota = Counter()
-    for ordinal, line in enumerate(result["text"].splitlines(), start=1):
-        match = LINE.fullmatch(line)
-        if match is None:
-            continue
-        key = int(match[1])
-        scenario = cases.get(key)
-        text = " ".join(match[2].strip().split())
-        if (scenario is None or quota[key] >= scenario["quota"] or not 4 <= len(text) <= 180
-                or not CHINESE.search(text) or CONTACT.search(text)):
-            continue
-        quota[key] += 1
-        rows.append((ordinal, text, scenario))
+    parsed, _pstats = parse_llm_batch_output(
+        result["text"],
+        valid_keys=cases.keys(),
+        quotas={k: int(v["quota"]) for k, v in cases.items()},
+        min_len=4,
+        max_len=180,
+        contact_re=CONTACT,
+        allow_split_salvage=False,
+        finish_reason=result.get("finishReason"),
+    )
+    rows = [(ordinal, text, cases[key]) for ordinal, key, text in parsed]
     usage = result.get("usage") or {}
     return (rows, "ok" if rows else "no_valid_rows", round(time.monotonic() - start, 2),
             int(usage.get("totalTokens") or 0), result.get("finishReason"), prompt_sha)

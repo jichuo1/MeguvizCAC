@@ -1,0 +1,10 @@
+{
+  "source": "browser",
+  "chrome": "/usr/bin/google-chrome-stable",
+  "workers": 2,
+  "published_since": "2026-10-31",
+  "discovery_pages": 1,
+  "discovery_max_candidates": 120,
+  "min_interval_ms": 1500,
+  "max_pages": 30
+}

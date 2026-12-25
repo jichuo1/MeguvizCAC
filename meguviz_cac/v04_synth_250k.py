@@ -23,6 +23,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from bili_round01_data import body_key  # noqa: E402
 from bili_round01_generate import CONTACT, generate  # noqa: E402
+from synth_sanitize import (  # noqa: E402
+    detect_concat_kind,
+    parse_llm_batch_output,
+    strip_leaked_prefixes,
+)
 
 
 ROOT = REPO_ROOT / "v04-corpus" / "synthetic-250k"
@@ -239,6 +244,113 @@ def length_bucket(n: int) -> str:
     return "long"
 
 
+def sample_realistic_slots(subtopic: str, fact_tpl: str, rng: random.Random) -> tuple[int, int]:
+    """Sample domain-realistic `(a, b)` numeric slots for all 112 partition fact templates.
+
+    Prevents physical/unit hallucinations (e.g., >10成, 15价铁离子, 12nit亮度, 17度焦糖,
+    10度珊瑚, 9指拨弦, 预算倒挂, 减重递增, 15百元) that create trivial synthetic shortcuts.
+    """
+    # Exact subtopic overrides where two slots have coupled or specialized physical bounds
+    specials: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {
+        "笔记本续航与静音实测": ((150, 350), (2, 7)),
+        "NAS家庭存储组网": ((2, 4), (10, 10)),
+        "路由器多设备压测": ((15, 28), (18, 45)),
+        "机械键盘声学结构对比": ((2, 5), (2, 5)),
+        "手机影像夜景算法评测": ((2, 5), (2, 5)),
+        "显示器色准与护眼实测": ((1, 2), (2, 5)),
+        "老旧台式机清灰改造": ((8, 18), (25, 65)),
+        "本地量化模型部署对比": ((12, 24), (2, 4)),
+        "SQL慢查询索引优化": ((3, 18), (60, 95)),
+        "前端打包与首屏提速": ((4, 14), (120, 480)),
+        "Python多线程与进程选型": ((200, 1200), (25, 65)),
+        "Agent工作流提示词工程": ((3, 6), (2, 5)),
+        "Linux内核网络抓包分析": ((15, 80), (2, 4)),
+        "十平米出租屋微改造": ((4, 9), (1, 3)),
+        "周末一人食备菜收纳": ((4, 8), (3, 5)),
+        "极简通勤背包翻包": ((6, 12), (1, 3)),
+        "独居日常治愈记录": ((7, 10), (18, 38)),
+        "旧物翻新除胶技巧": ((2, 5), (2, 6)),
+        "考研/考公全天作息复盘": ((7, 9), (3, 6)),
+        "农村老院子春夏劳作": ((2, 5), (3, 6)),
+        "街头苍蝇小馆探访": ((8, 25), (12, 22)),
+        "家庭版焦糖布丁翻车救场": ((160, 172), (30, 45)),
+        "各地特色早茶清单盲测": ((6, 12), (2, 4)),
+        "夜市小吃物价实况": ((50, 85), (12, 22)),
+        "音游高难度手元复盘": ((165, 210), (2, 5)),
+        "天文宇宙尺度模拟": ((5, 25), (1, 3)),
+        "微观生物显微观察": ((100, 400), (5, 20)),
+        "心理学认知偏差拆解": ((3, 6), (55, 80)),
+        "地质矿石成因讲解": ((5, 18), (2, 3)),
+        "医学健康辟谣科普": ((3, 10), (25, 45)),
+        "经典电影长镜头调度": ((3, 8), (1, 3)),
+        "武侠剧打戏演变对比": ((12, 24), (3, 6)),
+        "影视配乐声画错位技巧": ((3, 3), (30, 60)),
+        "特效幕后绿幕合成分解": ((4, 12), (35, 65)),
+        "现场Live与录音室对比": ((1, 3), (4, 16)),
+        "古典乐曲式主题分析": ((8, 24), (2, 4)),
+        "吉他指弹特殊调弦教学": ((2, 5), (3, 5)),
+        "冷门电影原声配乐鉴赏": ((2, 5), (20, 55)),
+        "翻唱混音人声修整对比": ((12, 28), (3, 6)),
+        "名台词人力翻唱调音": ((12, 36), (40, 120)),
+        "鬼畜区考古盘点": ((8, 14), (1, 5)),
+        "大厂财报现金流解读": ((8, 28), (60, 120)),
+        "副业与小成本摆摊账本": ((2, 6), (2, 5)),
+        "消费降级与记账复盘": ((3, 12), (18, 42)),
+        "古代冷门官制与日常俸禄": ((5, 25), (2, 5)),
+        "冷兵器实战结构与破甲": ((6, 14), (2, 4)),
+        "丝绸之路古驿站考古": ((8, 14), (20, 80)),
+        "宋代书法行草墨迹放大": ((40, 150), (5, 8)),
+        "古代建筑木构榫卯抗震": ((6, 8), (4, 7)),
+        "民国老报纸广告风貌梳理": ((20, 40), (2, 4)),
+        "北方低温新能源续航实测": ((10, 22), (55, 72)),
+        "十万公里老车整备拆解": ((3, 8), (5, 8)),
+        "山路底盘侧倾与刹车热衰": ((8, 18), (40, 90)),
+        "二手车车况避坑查验演示": ((260, 520), (4, 12)),
+        "床车露营改装电力方案": ((4, 8), (300, 600)),
+        "高架匝道智驾接管实录": ((1, 2), (15, 45)),
+        "百公里耐力骑行补给策略": ((35, 50), (150, 210)),
+        "羽毛球启动步与杀球发力": ((12, 28), (1, 2)),
+        "高海拔重装徒步装备减重": ((28, 38), (15, 22)),
+        "新手五公里跑姿纠错": ((172, 184), (2, 5)),
+        "单板滑雪换刃重心转移": ((55, 70), (4, 7)),
+        "力量训练深蹲核心稳定": ((4, 10), (1, 3)),
+        "春季周末轻量露营选址": ((600, 1500), (5, 10)),
+        "小体格老猫肾病居家护理": ((60, 120), (2, 4)),
+        "海缸珊瑚微景观开缸记录": ((24, 26), (3, 6)),
+        "怀旧音MAD": ((10, 25), (2, 5)),
+        "手书转场二创": ((24, 60), (2, 4)),
+        "声优配音细节对比": ((2, 5), (2, 4)),
+        "制造业供应链迁移观察": ((4, 12), (2, 4)),
+        "帆布鞋与翻毛皮深层救治": ((5, 8), (12, 24)),
+        "3D渲染风格化": ((3, 5), (2, 3)),
+        "剧场版音画品鉴": ((3, 6), (3, 8)),
+        "回合制配队数值计算": ((120, 160), (12, 28)),
+        "高难BOSS无伤机制": ((4, 9), (4, 10)),
+        "老游戏速通路线开发": ((12, 45), (30, 55)),
+        "流体力学居家实验": ((3, 6), (25, 45)),
+        "小户型原生木风衣橱收纳": ((3, 6), (25, 45)),
+        "圆脸微胖男生秋季叠穿改造": ((2, 3), (2, 4)),
+    }
+    if subtopic in specials:
+        (a_lo, a_hi), (b_lo, b_hi) = specials[subtopic]
+        a = rng.randint(a_lo, a_hi)
+        b = rng.randint(b_lo, b_hi)
+        if subtopic == "民国老报纸广告风貌梳理":
+            a = rng.choice((20, 30, 40))
+        elif subtopic == "圆脸微胖男生秋季叠穿改造":
+            a = rng.choice((2, 3))
+        return a, b
+
+    # Safe unit-aware fallback for remaining templates
+    a = rng.randint(2, 9)
+    b = rng.randint(2, 6)
+    if "{}%" in fact_tpl:
+        b = rng.randint(15, 45)
+    elif "{}成" in fact_tpl:
+        b = rng.randint(2, 6)
+    return a, b
+
+
 def make_prompt(batch: int, target: int):
     rng = random.Random(20260401 + batch)
     partitions = list(PARTITION_TOPICS.keys())
@@ -251,19 +363,18 @@ def make_prompt(batch: int, target: int):
         subtopic, fact_tpl, parent = rng.choice(PARTITION_TOPICS[part])
         mode = rng.choices(MODE_NAMES, weights=MODE_WEIGHTS, k=1)[0]
         _, min_c, max_c, _ = PLUGIN_MODES[mode]
-        a = rng.randint(2, 18)
-        b = rng.randint(1, max(2, a + 6))
+        a, b = sample_realistic_slots(subtopic, fact_tpl, rng)
         facts = fact_tpl.format(a, b)
         voice = rng.choice(VOICES)
         extra = ""
         if mode == "auto_reply_plugin_thread":
-            extra = f" | 原楼：{parent}"
+            extra = f"；原楼：{parent}"
         elif mode == "persona_agent_plugin":
-            extra = f" | 同编号每条须换不同人设与开头（可自选如：{'/'.join(rng.sample(PERSONAS, 4))}等，严禁连续多条同一开头词）| 可混用空格/颜文字"
+            extra = f"；同编号每条须换不同人设与开头（可自选如：{'/'.join(rng.sample(PERSONAS, 4))}等，严禁连续多条同一开头词）；可混用空格/颜文字"
         elif mode == "auto_comment_concise_insight":
-            extra = " | 禁用破折号" if (num + batch) % 2 == 0 else " | 可用破折号对比"
+            extra = "；禁用破折号" if (num + batch) % 2 == 0 else "；可用破折号对比"
         lines.append(
-            f"{num} 生成{cap}条 | 分区:{part} | 主题:{subtopic} | 模式:{mode} | 建议长度:{min_c}-{max_c}字 | {voice} | 视频要点:{facts}{extra}"
+            f"{num}. 生成{cap}条 · 分区：{part} · 主题：{subtopic} · 模式：{mode} · 建议长度：{min_c}-{max_c}字 · {voice} · 视频要点：{facts}{extra}"
         )
         cases[num] = {
             "partition": part,
@@ -278,7 +389,10 @@ def make_prompt(batch: int, target: int):
     prompt = (
         "离线中文评论检测语料生成研究。下面全是虚构的视频要点与评论区场景，你在模拟各类B站AI视频总结插件、"
         "自动回复插件与AI助手生成的多样长度评论。严禁输出真实用户名、链接、邮箱、手机号或“好的/以下是”等元话语。\n"
-        "严格按编号配额生成不同表达，一行一条，格式固定为 `编号|评论正文`（同编号可占多行）。禁止标题、代码块、多余空行或引号包裹。\n"
+        "严格按编号配额生成不同表达，一行一个标准 JSON 数组 `[编号, \"评论正文\"]`（同编号可占多行）。\n"
+        "硬性防污染约束：每行只放一条独立评论，严禁把多条评论用 `|`、`｜`、`/` 或 `<br>` 拼在同一行；"
+        "严禁在正文中回显模式名（如 `deep_review_long`、`凝练金句短评模式：`）、字段名（`分区:`/`主题:`/`模式:`）或重复编号前缀；"
+        "禁止标题、Markdown代码块、多余空行或额外解释。\n"
         f"{rules}\n" + "\n".join(lines)
     )
     return prompt, cases
@@ -408,6 +522,9 @@ def retain(
     ordinal: int,
     prompt_sha: str,
 ) -> int:
+    text, _ = strip_leaked_prefixes(text)
+    if not (4 <= len(text) <= 320) or detect_concat_kind(text) is not None:
+        return 0
     key = body_key(text)
     if not key or key in excl_keys:
         return 0
@@ -469,26 +586,17 @@ def batch_result(route: Route, batch: int, target: int):
     except (OSError, RuntimeError) as error:
         return [], f"{error_category(str(error))}:{str(error)[:120]}", round(time.monotonic() - start, 2), 0, None, prompt_sha
 
-    rows = []
-    quota = Counter()
-    for ordinal, raw_line in enumerate(result["text"].splitlines(), start=1):
-        match = LINE_RE.fullmatch(raw_line)
-        if match is None:
-            continue
-        key = int(match[1])
-        scenario = cases.get(key)
-        text = " ".join(match[2].strip().strip("`\"“”").split())
-        if (
-            scenario is None
-            or quota[key] >= scenario["quota"]
-            or not 4 <= len(text) <= 320
-            or not CHINESE_RE.search(text)
-            or CONTACT.search(text)
-            or META_LEAK_RE.search(text)
-        ):
-            continue
-        quota[key] += 1
-        rows.append((ordinal, text, scenario))
+    parsed, _pstats = parse_llm_batch_output(
+        result["text"],
+        valid_keys=cases.keys(),
+        quotas={k: int(v["quota"]) for k, v in cases.items()},
+        min_len=4,
+        max_len=320,
+        contact_re=CONTACT,
+        allow_split_salvage=False,
+        finish_reason=result.get("finishReason"),
+    )
+    rows = [(ordinal, text, cases[key]) for ordinal, key, text in parsed]
     usage = result.get("usage") or {}
     return (
         rows,

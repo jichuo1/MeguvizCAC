@@ -3465,19 +3465,33 @@ class MeguvizV210CascadeEngine:
             meta_rows.append(row)
 
         if self.meta_backend == "meta_v22":
-            from .train_v212_meta_v22_head import META_V22_MASK_GROUPS, extract_meta_v22_features_batch
+            from .train_v212_meta_v22_head import (
+                META_V22_MASK_GROUPS,
+                extract_meta_v22_features_batch,
+                extract_meta_v24_features_batch,
+                extract_meta_v25_features_batch,
+            )
 
             p_peer = expit(z_cal.astype(np.float64) / self.meta_peer_ood_temp) if self.meta_peer_ood_temp > 1.0 else p_clip
-            X_m, M_m, L_m = extract_meta_v22_features_batch(meta_rows, p_peer, use_cohort=use_cohort)
+            meta_in_names = {inp.name for inp in self.sess_meta.get_inputs()}
+            use_m40 = "meta40" in meta_in_names
+            use_m36 = "meta36" in meta_in_names
+            _m_key = "meta40" if use_m40 else ("meta36" if use_m36 else "meta32")
+            _m_fn = (
+                extract_meta_v25_features_batch
+                if use_m40
+                else (extract_meta_v24_features_batch if use_m36 else extract_meta_v22_features_batch)
+            )
+            X_m, M_m, L_m = _m_fn(meta_rows, p_peer, use_cohort=use_cohort)
             if float(M_m.sum()) <= 0.0:
                 return results
             lg_f, p_f, dl_f = self.sess_meta.run(
                 None,
-                {"logit_ai_text": z_cal, "text_len": L_m, "meta32": X_m, "group_mask5": M_m},
+                {"logit_ai_text": z_cal, "text_len": L_m, _m_key: X_m, "group_mask5": M_m},
             )
             group_names = META_V22_MASK_GROUPS
             cohort_idx = 4
-            prefix = "meta_v22"
+            prefix = "meta_v25" if use_m40 else ("meta_v24" if use_m36 else "meta_v22")
         elif self.meta_backend == "meta_v21":
             from .train_v210_meta_v2_head import META_V2_MASK_GROUPS, extract_meta_v2_features_batch
 

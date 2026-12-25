@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from bili_round01_data import OUT, body_key
+from synth_sanitize import parse_llm_batch_output
 
 
 CONTACT = re.compile(r"[@＠]|https?://|\bwww\.|\b1[3-9][0-9]{9}\b|身份证|加我微信|加QQ群", re.I)
@@ -76,6 +77,7 @@ def batch_prompt(batch, rows_per_batch):
         "避免全用一种句式。长短、断句、标点、闲聊和事实密度混合。保留少量常见 B 站表情，无需每条都用。"
         "避免重复其他编号文字。使用给定内容即可，不访问网站，不发帖，不使用工具。"
         f"\n{rules}\n一行一个 JSON 数组 [编号,\"评论正文\"]，每个编号只出现一次。"
+        "严禁将多条评论用 |、｜、/ 或 <br> 拼在同一行，严禁回显模式名或重复编号前缀。"
         "除此之外不要输出标题、代码围栏、解释或空行。\n" + "\n".join(card[3] for card in cards)
     )
     return prompt, {number: (scene, mode) for number, scene, mode, _ in cards}
@@ -152,22 +154,18 @@ def generate(selection, prompt, batch, output_tokens, *, timeout_seconds=105, ru
 
 
 def parse_rows(result, cards, batch, prompt_sha):
-    seen_numbers = set()
     model = result["selection"]["modelId"]
-    for line in result["text"].splitlines():
-        try:
-            pair = json.loads(line.strip())
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(pair, list) or len(pair) != 2:
-            continue
-        number, text = pair
-        if type(number) is not int or number not in cards or number in seen_numbers or not isinstance(text, str):
-            continue
-        text = " ".join(text.split())
-        if not 6 <= len(text) <= 220 or not re.search(r"[\u3400-\u9fff]", text) or CONTACT.search(text):
-            continue
-        seen_numbers.add(number)
+    parsed, _stats = parse_llm_batch_output(
+        result["text"],
+        valid_keys=cards.keys(),
+        quotas={k: 1 for k in cards},
+        min_len=6,
+        max_len=220,
+        contact_re=CONTACT,
+        allow_split_salvage=False,
+        finish_reason=result.get("finishReason"),
+    )
+    for _ordinal, number, text in parsed:
         scene, mode = cards[number]
         key = body_key(text)
         uid = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]

@@ -141,6 +141,12 @@ def _compute_head_tail_lex_drift(text_compact: str) -> float:
     return float(1.0 - jacc)
 
 
+def canonicalize_zero_pii_v11(text: str, max_chars: int = 8192) -> tuple[str, dict[str, float]]:
+    """Return the exact text used by the v11 features without computing the feature vector."""
+    clean, meta = canonicalize_zero_pii_v07(text, max_chars=max_chars)
+    return _CONTACT_ID_PII_RE.sub(r"\1<CONTACT_ID>", clean), meta
+
+
 def extract_style_features_56d(text: str, max_chars: int = 8192) -> tuple[str, np.ndarray, dict[str, float]]:
     """Extract Zero-PII canonical text + 56-d length-invariant macro-stylometry & commercial clues in <0.1 ms.
 
@@ -149,9 +155,7 @@ def extract_style_features_56d(text: str, max_chars: int = 8192) -> tuple[str, n
       - Zero 512->191 cliff: computes smooth length-invariant rates & MATTR-64 across up to 8,192 chars!
       - Preserves paragraph breaks (`\\n+`) before collapsing spaces to capture true paragraph burstiness CV.
     """
-    clean, meta = canonicalize_zero_pii_v07(text, max_chars=max_chars)
-    # Strict Zero-PII scrubbing of raw QQ/WeChat/group contact IDs (preserves funnel cue token before `<CONTACT_ID>`)
-    clean = _CONTACT_ID_PII_RE.sub(r"\1<CONTACT_ID>", clean)
+    clean, meta = canonicalize_zero_pii_v11(text, max_chars=max_chars)
     # Strip Bilibili emotes with "" (NOT " " — avoids injecting synthetic CJK intra-word spaces into `_CJK_SPACE_RE`!)
     emotes = _BILI_EMOTE_V11_RE.findall(clean)
     emote_cnt = len(emotes)
