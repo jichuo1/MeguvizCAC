@@ -2581,19 +2581,22 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 snap_m2b.apply_soup(model, [(0, 1.0)], only_trainable=True)
                 m2b_rolled_back = True
                 print(f"[m2b-vision] Guard restored best snapshot from step {best_m2b_step} (best_ema={best_m2b_ema:.4f} vs final_ema={ema_irepa:.4f})", flush=True)
-            # Mandatory two-stage FP32 QARepVGG BN-fold under NVIDIA_TF32_OVERRIDE=0
+            # Mandatory two-stage strict IEEE-754 FP32 QARepVGG BN-fold (CPU FP32 immune to NVIDIA_TF32_OVERRIDE=1!)
             with _tf32_disabled_scope():
                 model.eval()
                 sample_ob = next(iter(o_cal_eval))
-                f_chk = sample_ob["vis_images"][:1, :1].to(device, dtype=torch.float32).reshape(1, 3, *sample_ob["vis_images"].shape[-2:])
+                f_chk_cpu = sample_ob["vis_images"][:1, :1].cpu().float().reshape(1, 3, *sample_ob["vis_images"].shape[-2:])
+                model_cpu_fold = model.b4_vis.cpu().float()
+                tie_cpu = model.b1_text.word_emb_a.detach().cpu().float()
                 with torch.no_grad():
-                    v_pre = model.forward_vision(f_chk)["vis_tok"].float()
-                model.reparameterize_inplace()
+                    v_pre = model_cpu_fold(f_chk_cpu, tie_word_emb=tie_cpu)["vis_tok"].float()
+                model_cpu_fold.reparameterize_inplace()
                 _invalidate_model_caches(model)
                 with torch.no_grad():
-                    v_post = model.forward_vision(f_chk)["vis_tok"].float()
+                    v_post = model_cpu_fold(f_chk_cpu, tie_word_emb=tie_cpu)["vis_tok"].float()
                 fold_diff = float((v_pre - v_post).abs().max().item())
-                n_bn = sum(1 for mod in model.b4_vis.modules() if isinstance(mod, nn.BatchNorm2d))
+                n_bn = sum(1 for mod in model_cpu_fold.modules() if isinstance(mod, nn.BatchNorm2d))
+                model.b4_vis.to(device)
                 assert fold_diff < 1e-5 and n_bn == 0, f"QARepVGG fold failed: diff={fold_diff}, n_bn={n_bn}"
             receipt["stages"][st_name] = {
                 "irepa_loss": round(last_loss, 6), "best_irepa_ema": round(best_m2b_ema, 6) if math.isfinite(best_m2b_ema) else None,
