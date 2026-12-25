@@ -2049,7 +2049,9 @@ def _build_real_or_smoke_bundle(
         text_train_recs, max_len=cfg.max_len, engram_prime_mod=cfg.engram_prime_mod,
         tokenizer_path=args.vocab_path, charlm_path=args.charlm_path,
     )
-    dl_t_tr = DataLoader(ds_t_tr, batch_size=batch_size, shuffle=True, num_workers=nw, collate_fn=collate_text_v500, drop_last=False)
+    pin_mem = torch.cuda.is_available()
+    pw_kw = {"persistent_workers": True, "prefetch_factor": 2} if nw > 0 else {}
+    dl_t_tr = DataLoader(ds_t_tr, batch_size=batch_size, shuffle=True, num_workers=nw, pin_memory=pin_mem, collate_fn=collate_text_v500, drop_last=False, **pw_kw)
 
     if not text_cal_recs:
         raise ValueError(
@@ -2081,7 +2083,6 @@ def _build_real_or_smoke_bundle(
             video_meta_backfill_path=args.video_meta_backfill,
             engram_prime_mod=cfg.engram_prime_mod,
         )
-        dl_o_tr = DataLoader(ds_o_tr, batch_size=omni_bs, shuffle=True, num_workers=nw, collate_fn=collate_omni_v500)
         if not cal_fit_vids:
             raise ValueError(
                 "Non-smoke execution requires independent cal_fit_v5 video records in --splits-json; "
@@ -2093,7 +2094,13 @@ def _build_real_or_smoke_bundle(
             video_meta_backfill_path=args.video_meta_backfill,
             engram_prime_mod=cfg.engram_prime_mod,
         )
-        o_cal_eval_loader = DataLoader(ds_o_ca, batch_size=omni_bs, shuffle=False, num_workers=nw, collate_fn=collate_omni_v500)
+        # Pre-warm fork-safe TarShardIndexV500 ONCE in parent for video stages (zero N-worker rescan!)
+        stg_req = str(getattr(args, "stage", "all"))
+        if stg_req not in ("stage0-pretrain", "m1-text", "m4b-calib-meta"):
+            ds_o_ca._idx = ds_o_tr._lazy_idx()
+            ds_o_ca._backfill = ds_o_tr._lazy_backfill()
+        dl_o_tr = DataLoader(ds_o_tr, batch_size=omni_bs, shuffle=True, num_workers=nw, pin_memory=pin_mem, collate_fn=collate_omni_v500, **pw_kw)
+        o_cal_eval_loader = DataLoader(ds_o_ca, batch_size=omni_bs, shuffle=False, num_workers=nw, pin_memory=pin_mem, collate_fn=collate_omni_v500, **pw_kw)
     else:
         raise ValueError("Non-smoke execution requires valid --shards-dir and train_vid records in --splits-json.")
 
