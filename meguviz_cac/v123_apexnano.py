@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.2.3-ApexNano-Pro Model, HAWQ-V2 Bit Reallocation, Length-Aware z5_softmin & 11-Gate CI.
 
 Strictly preserves all `v1.0.0`, `v1.1.0`, `v1.2.0`, `v1.2.1`, and `v1.2.2` modules untouched while keeping

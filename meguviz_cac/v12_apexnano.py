@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.2.0-ApexNano-Omni Architecture, Bundle v7 (`MGVZ7 <= 2.20 MB`), 5-Stage ONNX, & Cascade Engine.
 
 Implements ADR-v1.2 (`docs/roadmap-v1.2.0-apexnano-omni.md`) with 100% exact dense key alignment to `v1.1.0-R1`

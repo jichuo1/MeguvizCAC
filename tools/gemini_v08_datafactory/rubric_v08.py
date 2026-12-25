@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v0.8.0 External Gemini Data Factory — Rubric v3.0, Structured Schemas & Prompt Builders.
 
 Calibrated 1:1 with `relabel-hydrogen/hydrogen-xhigh-rubric-v2.txt` and `meguviz_cac/v04_co_teacher_gate.py`

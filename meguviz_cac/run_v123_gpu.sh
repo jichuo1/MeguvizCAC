@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v1.2.3-ApexNano-Pro Colab G4 RTX PRO 6000 / A100 80GB Driver
 # Warm-starts directly from v1.2.2-R1 FP16 Master (0.0 shock!) + HAWQ-V2 W4 + R0<->T2 Mutual KD + 203k Sibling + optional v123-sibling-delta!
 set -euo pipefail

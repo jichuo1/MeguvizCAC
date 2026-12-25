@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.7.1 Post-Training Suite (v1.6.1 Natural R0++ Anchor + Frontier Miner + Full-Recipe Stage A PUC/KD/CF/Longform + Stage B Protected PNBR/J-Cert + Stage C APD-v2/68B TitanGuard/WiSE-FT/IUT + 26/26 CI).
 
 Incorporates ALL empirical lessons from the v1.7.0 9-Way Blind Showdown:

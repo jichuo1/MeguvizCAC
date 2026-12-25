@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.1.0-OmniGuard Epistemic Data Refinery & Poison Quarantine Engine.
 
 Grounded directly in our per-`score_source` forensic audit of `v04-merged-1m4-r3.jsonl.gz` (1,372,143 rows)

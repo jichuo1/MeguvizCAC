@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.1.0-OmniGuard Architecture, P1 Zero-Shock Surgery, Bundle v6+ (`MGVZ6`), & 4-Session Static ONNX.
 
 Strictly implements ALL 12 code-audit findings (`F1–F12`) & architectural pillars (`P1, P4, P5, P8`) from

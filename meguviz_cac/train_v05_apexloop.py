@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """Train, Stage-0 RTD align, Stage-1 mmBERT-ApexLoop distill, Stage-2 Born-Again EMA + PIFE refine,
 Stage-3 fixed-step LoopQ QAT+SWA, Smooth PAVA / Conformal / L2 Prototype calibrate & export MeguvizCAC v0.5.0-ApexLoop."""
 

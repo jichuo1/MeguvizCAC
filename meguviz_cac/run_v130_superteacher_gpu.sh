@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v1.3.0-ApexKD 3-Model 24L Chinese Super-Teacher Driver (Colab G4 RTX PRO 6000 96GB)
 # Trains: chinese-electra-180g-large + chinese-macbert-large + bge-large-zh-v1.5 -> exports 180K Soft-Logit Distill Pool + Top-3000 AL-R4 Queue!
 set -euo pipefail

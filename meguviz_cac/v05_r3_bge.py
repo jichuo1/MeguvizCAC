@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v0.5.0-R3 (BGE-4L-pAUC-SAE) Architecture, ONNX INT8/Edge-W4 Exporter & Runtime Engine.
 
 Fuses all empirically verified winners from v0.4.0-R3, v0.5.0-R1/R2, and the RTX 4060 Ti Lab:

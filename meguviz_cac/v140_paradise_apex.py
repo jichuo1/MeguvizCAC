@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.4.0-ParadiseApex-Loop: BiXT + Mini-mHC Nested-Loop <=5.00 MiB Dual-Axis Detector.
 
 Synthesizes MeguvizCAC's signature `H=384, FFN=896, 16-Slot` Nested-Loop Symplectic Architecture

@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v1.4.0-SuperTeacher-Ultra Driver (Colab G4 RTX PRO 6000 96 GB Blackwell)
 # Trains 3-Paradigm Super-Teacher Ensemble anchored by SenseTime SenseNova-Loop-9B (56 effective looped layers + mHC):
 #   electra_large (325M RTD) + bge_m3 (568M ML Contrastive) + sensenova_loop_9b (9.0B 56L Looped Hybrid-Attn + mHC LoRA)

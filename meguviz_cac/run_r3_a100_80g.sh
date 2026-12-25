@@ -1,4 +1,12 @@
 #!/bin/bash
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 # MeguvizCAC v0.4.0 R3 Full Retrain Driver — A100-SXM4-80GB Saturated Throughput Edition
 # - Runs a ~20s worst-case Stage-3 QAT+EMA+Pairs peak-VRAM & torch.compile probe
 # - Automatically picks the largest safe batch size fitting <=92% of VRAM (target 768–1024 on 80GB)

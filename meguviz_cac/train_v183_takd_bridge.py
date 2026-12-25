@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.8.3 TAKD Bridge Teaching Assistant (`hfl/chinese-electra-180g-base-discriminator`, 102M, Apache-2.0).
 
 Bridges the 4,500x capacity gap between our 14-Teacher Tetradeca-Prism LLM array (7B–36B) and our

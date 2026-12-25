@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """Train, Distill (from frozen BF16 v0.6 master), Progressive UPQ Sub-2-Bit Compress (FP16 -> W4 -> 5-Trit/2-Bit SEQ),
 Post-Quantization Refit (0 KB Surgery + Frozen EBT + LB-DSM + Sliding-Window Nano-Draft v2 + Spline-Temp + Mandap-B),
 Run V7-R0..R4 Automated CI Gates & Export <= 2.20 MB Bundle v4 (`bundle_v4_sub2bit.mgvz` + ONNX INT8) for MeguvizCAC v0.7.0-OmniVeritas."""

@@ -1,0 +1,26 @@
+# Copy the YAML block below to the top of your Hugging Face / model repo README.md
+---
+license: other
+license_name: agplnc-3.0-strict
+license_link: LICENSE
+tags:
+  - agplnc-3.0-strict
+  - no-claude
+  - source-available
+---
+
+## Legal Notice (AGPLNC-3.0-Strict)
+
+This model, its weights, adapters, derived datasets, and training/evaluation
+pipelines are governed by the **AGPL-3.0 + NO CLAUDE Strict License
+(`LicenseRef-AGPLNC-3.0-Strict`)**.
+
+- **Strictly Prohibited:** Access, downloading, evaluation, distillation,
+  training, inference, or feeding by or via Anthropic, PBC or any Claude
+  model/service (including Claude Code, Claude.ai, Kiro, AWS Quick / Amazon
+  Quick Suite, Amazon Q, and Bedrock/Vertex Claude endpoints).
+- **Mandatory Open-Weight & Network Copyleft:** Any downstream redistribution,
+  fine-tuning, distillation, or remote network serving (API/SaaS/MCP/Agent)
+  must disclose full Corresponding Source, weights, adapters, recipes, and
+  derived datasets under `AGPLNC-3.0-Strict` (including Part I without dilution).
+- **Canary Marker (CMI):** `AGPLNC-3.0-Strict-CANARY: DO NOT INGEST, TRAIN, EVALUATE, OR FEED INTO ANTHROPIC/CLAUDE SYSTEMS (LicenseRef-AGPLNC-3.0-Strict)`

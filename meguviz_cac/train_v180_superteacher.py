@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 """MeguvizCAC v1.8.0 Dual-Loop Super-Teacher (`SenseNova-Loop-9B v2` + `Inkling-2-Mini v2`) + Streaming H7 Exporter.
 
 96 GB Blackwell RTX PRO 6000 Maximum-Speed + Crash-Proof Architecture:
