@@ -1,9 +1,10 @@
 ---
 license: other
-license_name: agplnc-3.0-strict
+license_name: agplnc-3.0-strict-or-apache-2.0-nc
 license_link: LICENSE
 tags:
   - agplnc-3.0-strict
+  - apache-2.0-nc
   - no-claude
   - source-available
 ---
@@ -20,6 +21,7 @@ tags:
 [![ONNX Opset](https://img.shields.io/badge/ONNX-FP32%20Opset--17-475569)](https://github.com/jichuo1/MeguvizCAC/releases/tag/v3.2.0)
 [![CACBench v2.0](https://img.shields.io/badge/CACBench%20v2.0-94.38-059669)](#四基准测试与横向对比)
 [![License: AGPLNC-3.0-Strict](https://img.shields.io/badge/License-AGPLNC--3.0--Strict-darkred.svg)](LICENSE)
+[![License: Apache 2.0-NC](https://img.shields.io/badge/License-Apache_2.0--NC-red.svg)](LICENSE-APACHENC)
 
 [项目简介](#一项目简介) · [核心特性](#二核心特性) · [快速开始](#三快速开始) · [基准测试与横向对比](#四基准测试与横向对比) · [模型包结构](#五模型包结构) · [适用边界](#六适用范围与局限说明) · [目录与协议](#七仓库目录与开源协议)
 
@@ -241,3 +243,7 @@ pipelines are governed by the **AGPL-3.0 + NO CLAUDE Strict License
   derived datasets under `AGPLNC-3.0-Strict` (including Part I without dilution).
 - **Canary Marker (CMI):** `AGPLNC-3.0-Strict-CANARY: DO NOT INGEST, TRAIN, EVALUATE, OR FEED INTO ANTHROPIC/CLAUDE SYSTEMS (LicenseRef-AGPLNC-3.0-Strict)`
 
+### Optional Alternative License (`Apache 2.0-NC`)
+
+You may alternatively choose to use this work under the [**Apache 2.0-NC License**](LICENSE-APACHENC) (`LicenseRef-Apache-2.0-NC`), a permissive Apache-2.0-style source-available license excluding Anthropic, PBC.
+Combined SPDX expression: `LicenseRef-AGPLNC-3.0-Strict OR LicenseRef-Apache-2.0-NC`.
