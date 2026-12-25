@@ -1,0 +1,502 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+# MeguvizCAC v5.0.0 (OmniPrism-V5) Foreground Single-GPU Cloud Pipeline Runner
+# Target: Single-GPU RTX PRO 6000 Blackwell (96GB, sm_120) [Primary]
+#         Single-GPU NVIDIA A100 (80GB / 40GB, sm_80) [Secondary]
+# Zero multi-GPU / zero distributed launcher / strict LF / zero SIGPIPE pipes.
+set -euo pipefail
+
+# Never overwrite this script while it is actively executing.
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+WORK_DIR="${WORK_DIR:-${REPO_DIR}/work_v500}"
+SHARDS_DIR="${SHARDS_DIR:-${WORK_DIR}/shards_v405}"
+SPLITS_JSON="${SPLITS_JSON:-${WORK_DIR}/splits_v500.json}"
+TEACHER_CACHE_DIR="${TEACHER_CACHE_DIR:-${WORK_DIR}/teacher_cache_v500}"
+ASSETS_DIR="${ASSETS_DIR:-${WORK_DIR}/assets_v500}"
+OUT_BUNDLE_DIR="${OUT_BUNDLE_DIR:-${WORK_DIR}/release_v500}"
+CALIB_OOF_NPZ="${CALIB_OOF_NPZ:-}"
+CAL_CERT_JSON="${CAL_CERT_JSON:-}"
+CACBENCH_SRC="${CACBENCH_SRC:-}"
+SENTINEL_DIR="${WORK_DIR}/sentinels"
+SHM_STAGE_DIR="/dev/shm/mvz_v500_stage"
+
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+VENV_QWEN3ASR="${VENV_QWEN3ASR:-${WORK_DIR}/venvs/qwen3asr}"
+VENV_FIRERED="${VENV_FIRERED:-${WORK_DIR}/venvs/firered}"
+QWEN3_ASR_DIR="${QWEN3_ASR_DIR:-${ASSETS_DIR}/models/qwen3_asr_1p7b}"
+FIRERED_ASR_DIR="${FIRERED_ASR_DIR:-${ASSETS_DIR}/models/fireredasr2_aed}"
+PPOCR_DIR="${PPOCR_DIR:-${ASSETS_DIR}/models/ppocr_v6}"
+QWEN35_FP8_DIR="${QWEN35_FP8_DIR:-${ASSETS_DIR}/models/qwen35_35b_a3b_fp8}"
+QWEN3_OMNI_DIR="${QWEN3_OMNI_DIR:-${ASSETS_DIR}/models/qwen3_omni_30b_a3b}"
+GEMMA4_DIR="${GEMMA4_DIR:-${ASSETS_DIR}/models/gemma4_12b_it}"
+MIN_SAVE_STEP="${MIN_SAVE_STEP:-200}"
+EXPECTED_V405_TARS="${EXPECTED_V405_TARS:-95}"
+SKIP_SHARD_PULL="${SKIP_SHARD_PULL:-0}"
+SKIP_MATURIN="${SKIP_MATURIN:-0}"
+SKIP_TEACHERS="${SKIP_TEACHERS:-0}"
+SMOKE_ONLY="${SMOKE_ONLY:-0}"
+DRY_RUN="${DRY_RUN:-0}"
+COMPSHARE_INSTANCE_ID="${COMPSHARE_INSTANCE_ID:-}"
+
+V405_VPS_HOSTS="${V405_VPS_HOSTS:-}"
+V405_REMOTE_DIR="${V405_REMOTE_DIR:-/data/v405_shards}"
+V405_MANIFEST_SHA="${V405_MANIFEST_SHA:-}"
+
+mkdir -p "${WORK_DIR}" "${SENTINEL_DIR}" "${SHARDS_DIR}" "${TEACHER_CACHE_DIR}" "${OUT_BUNDLE_DIR}"
+
+export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export TOKENIZERS_PARALLELISM=false
+export PYTHONUNBUFFERED=1
+export TENSORLEAP_CUBIN_CACHE="${TENSORLEAP_CUBIN_CACHE:-${WORK_DIR}/cubin_cache}"
+mkdir -p "${TENSORLEAP_CUBIN_CACHE}"
+
+log() {
+  printf '[%sZ] %s\n' "$(date -u +%H:%M:%S)" "$*"
+}
+
+die() {
+  log "ERROR: $*"
+  exit 1
+}
+
+run_cmd() {
+  log "CMD: $*"
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    return 0
+  fi
+  "$@"
+}
+
+clean_shm_stage() {
+  local tag="$1"
+  if [[ -d "${SHM_STAGE_DIR}" ]]; then
+    log "Cleaning /dev/shm stage cache after ${tag}: ${SHM_STAGE_DIR}"
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      find "${SHM_STAGE_DIR}" -mindepth 1 -maxdepth 3 -delete 2>/dev/null || true
+    fi
+  fi
+}
+
+stage_done() {
+  local name="$1"
+  [[ -f "${SENTINEL_DIR}/${name}.done" ]]
+}
+
+mark_done() {
+  local name="$1"
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    date -u +%Y-%m-%dT%H:%M:%SZ > "${SENTINEL_DIR}/${name}.done"
+  fi
+  log "STAGE COMPLETE: ${name}"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --work-dir) WORK_DIR="$2"; SENTINEL_DIR="${WORK_DIR}/sentinels"; mkdir -p "${WORK_DIR}" "${SENTINEL_DIR}"; shift 2 ;;
+    --shards-dir) SHARDS_DIR="$2"; shift 2 ;;
+    --splits-json) SPLITS_JSON="$2"; shift 2 ;;
+    --teacher-cache-dir) TEACHER_CACHE_DIR="$2"; shift 2 ;;
+    --out-bundle-dir) OUT_BUNDLE_DIR="$2"; shift 2 ;;
+    --calib-oof-npz) CALIB_OOF_NPZ="$2"; shift 2 ;;
+    --cal-cert) CAL_CERT_JSON="$2"; shift 2 ;;
+    --cacbench-src) CACBENCH_SRC="$2"; shift 2 ;;
+    --skip-shard-pull) SKIP_SHARD_PULL=1; shift ;;
+    --skip-maturin) SKIP_MATURIN=1; shift ;;
+    --skip-teachers) SKIP_TEACHERS=1; shift ;;
+    --smoke-only) SMOKE_ONLY=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: scripts/run_v500_cloud_pipeline.sh [options]
+  --work-dir DIR            Working root (default: <repo>/work_v500)
+  --shards-dir DIR          v4.0.5 tar shard root
+  --splits-json FILE        G0-verified splits JSON
+  --teacher-cache-dir DIR   Teacher cache root
+  --out-bundle-dir DIR      Output bundle & eval directory
+  --calib-oof-npz FILE      Real OOF/calibration .npz required for non-smoke m4b-calib-meta
+  --cal-cert FILE           Optional cal_cert JSON for final eval
+  --cacbench-src DIR        Optional read-only CACBench root (staged atomically to /tmp/cacbench_ro)
+  --skip-shard-pull         Skip 4-VPS v4.0.5 shard pull/verify
+  --skip-maturin            Skip tensorleap_py maturin build
+  --skip-teachers           Skip M0/M2a teacher extraction stages
+  --smoke-only              Run Step-0 verification + smoke tests only
+  --dry-run                 Print commands without executing
+EOF
+      exit 0
+      ;;
+    *) die "Unknown argument: $1" ;;
+  esac
+done
+
+# ---------------------------------------------------------------------------
+# Detect Single-GPU Hardware Profile (EOF-draining awk avoids pipefail SIGPIPE 141!)
+# ---------------------------------------------------------------------------
+command -v "${PYTHON_BIN}" >/dev/null 2>&1 || die "Python not found: ${PYTHON_BIN}"
+command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found (GPU instance required)"
+
+GPU_CSV="$(nvidia-smi --query-gpu=name,compute_cap,memory.total,driver_version --format=csv,noheader | awk 'NR==1{line=$0} END{if (line!="") print line}')"
+[[ -n "${GPU_CSV}" ]] || die "Empty nvidia-smi output"
+GPU_NAME="$(printf '%s' "${GPU_CSV}" | awk -F',' '{gsub(/^ +| +$/, "", $1); print $1}')"
+GPU_CC="$(printf '%s' "${GPU_CSV}" | awk -F',' '{gsub(/^ +| +$/, "", $2); print $2}')"
+GPU_MEM_MIB="$(printf '%s' "${GPU_CSV}" | awk -F',' '{gsub(/[^0-9]/, "", $3); print $3}')"
+GPU_DRIVER="$(printf '%s' "${GPU_CSV}" | awk -F',' '{gsub(/^ +| +$/, "", $4); print $4}')"
+GPU_SM="sm_$(printf '%s' "${GPU_CC}" | tr -d '.')"
+DISK_AVAIL_GIB="$(df -BG "${WORK_DIR}" | awk 'NR==2{gsub(/[^0-9]/, "", $4); print $4}')"
+RAM_AVAIL_GIB="$(awk '/^MemAvailable:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 0)"
+
+log "Hardware: name='${GPU_NAME}' cc=${GPU_CC} (${GPU_SM}) vram_mib=${GPU_MEM_MIB} driver=${GPU_DRIVER} disk_free_gib=${DISK_AVAIL_GIB} ram_free_gib=${RAM_AVAIL_GIB}"
+
+case "${GPU_SM}" in
+  sm_120|sm_121)
+    export TENSORLEAP_PREFER_CUDA12="${TENSORLEAP_PREFER_CUDA12:-1}"
+    if command -v modinfo >/dev/null 2>&1; then
+      NV_LIC="$(modinfo nvidia 2>/dev/null | awk -F':' '/^license:/{if (line=="") {gsub(/^ +| +$/, "", $2); line=$2}} END{if (line!="") print line}' || true)"
+      log "Blackwell kernel module license: ${NV_LIC:-unknown}"
+      if [[ -n "${NV_LIC}" && "${NV_LIC}" != *MIT* && "${NV_LIC}" != *GPL* ]]; then
+        die "Blackwell ${GPU_SM} requires open-source NVIDIA kernel module (nvidia-driver-570-open+), got license='${NV_LIC}'"
+      fi
+    fi
+    ;;
+  sm_80)
+    export TENSORLEAP_PREFER_CUDA12=1
+    unset TENSORLEAP_ENABLE_FP8 || true
+    log "A100 ${GPU_SM} detected: BF16-only mode (FP8 disabled)."
+    ;;
+  *)
+    log "WARN: Non-primary SM '${GPU_SM}' detected (primary=sm_120, secondary=sm_80). Proceeding with auto profile."
+    ;;
+esac
+
+if [[ "${DRY_RUN}" != "1" && "${SMOKE_ONLY}" != "1" && "${DISK_AVAIL_GIB}" -lt 150 ]]; then
+  die "Insufficient free disk (${DISK_AVAIL_GIB} GiB < 150 GiB required for sequential teacher rmtree)."
+fi
+
+# Verify L18 offline guard: forbidden `kernels` package must not be present.
+if [[ "${DRY_RUN}" != "1" ]]; then
+  "${PYTHON_BIN}" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('kernels') is None else 1)" \
+    || die "L18 violation: package 'kernels' is installed. Run: pip uninstall -y kernels"
+fi
+
+# ---------------------------------------------------------------------------
+# Step-0: Build tensorleap_py + GPU Canaries + Bridge Parity + Preflight + Smoke
+# ---------------------------------------------------------------------------
+step0_build_and_verify() {
+  if stage_done "step0_verify" && [[ "${SMOKE_ONLY}" != "1" ]]; then
+    log "Skipping already-completed step0_verify"
+    return 0
+  fi
+
+  if [[ "${SKIP_MATURIN}" != "1" ]]; then
+    command -v maturin >/dev/null 2>&1 || die "maturin not found in PATH"
+    mkdir -p "${WORK_DIR}/wheels"
+    run_cmd maturin build --release --locked --manifest-path "${REPO_DIR}/tensorleap/py/Cargo.toml" -o "${WORK_DIR}/wheels"
+    WHEEL_PATH="$(ls -1t "${WORK_DIR}/wheels"/tensorleap_py-*.whl 2>/dev/null | awk 'NR==1{line=$0} END{if (line!="") print line}' || true)"
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      [[ -n "${WHEEL_PATH}" && -s "${WHEEL_PATH}" ]] || die "maturin produced no tensorleap_py wheel"
+      run_cmd "${PYTHON_BIN}" -m pip install --force-reinstall --no-deps "${WHEEL_PATH}"
+    fi
+  fi
+
+  # GPU #7165099 BF16 bias=316.0 large-gemm regression canary + profile printout
+  log "Running #7165099 BF16 canary (bias=316.0, 4608x3584, M=32, corr>=0.80)..."
+  HAS_NATIVE_BRIDGE="0"
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    "${PYTHON_BIN}" - <<'PY'
+import torch
+from meguviz_cac.tensorleap_backbone import auto_configure_backbone_for_gpu, configure_blackwell_sm120_safety
+assert torch.cuda.is_available(), "CUDA unavailable"
+props = torch.cuda.get_device_properties(0)
+sm_safety = configure_blackwell_sm120_safety(torch.device("cuda:0"))
+hw = auto_configure_backbone_for_gpu(torch.device("cuda:0"))
+print(
+    f"[step0] GPU={props.name} sm_{props.major}{props.minor} "
+    f"backend={hw.get('backend')} precision={hw.get('precision')} "
+    f"supports_native_bridge={hw.get('supports_native_bridge')} "
+    f"hw_micro_bs={hw.get('micro_bs')} sm120_safety={sm_safety}"
+)
+try:
+    import tensorleap_py as tl
+    if hasattr(tl, "detect_gpu_profile"):
+        print(f"[step0] tensorleap_py.detect_gpu_profile(0)={tl.detect_gpu_profile(0)}")
+except Exception as exc:
+    print(f"[step0] tensorleap_py profile note: {exc}")
+torch.manual_seed(0)
+x = torch.randn(32, 3584, device="cuda:0", dtype=torch.bfloat16)
+w = torch.randn(4608, 3584, device="cuda:0", dtype=torch.bfloat16)
+b = torch.full((4608,), 316.0, device="cuda:0", dtype=torch.bfloat16)
+y_bf16 = torch.nn.functional.linear(x, w, b).float()
+y_fp32 = torch.nn.functional.linear(x.float(), w.float(), b.float())
+diff_bf16 = (y_bf16 - b.float()).flatten()
+diff_fp32 = (y_fp32 - b.float()).flatten()
+corr = torch.corrcoef(torch.stack([diff_bf16, diff_fp32]))[0, 1].item()
+print(f"[step0] #7165099 BF16 bias=316.0 corr={corr:.6f}")
+assert corr >= 0.80 and torch.isfinite(y_bf16).all(), f"#7165099 canary failed: corr={corr}"
+PY
+    HAS_NATIVE_BRIDGE="$("${PYTHON_BIN}" -c "import torch; from meguviz_cac.tensorleap_backbone import auto_configure_backbone_for_gpu; print('1' if auto_configure_backbone_for_gpu(torch.device('cuda:0')).get('supports_native_bridge') else '0')" || echo 0)"
+  else
+    HAS_NATIVE_BRIDGE="1"
+  fi
+
+  # cuBLASLt Split-K dW canary on sm_120 (15s watchdog; fallback disables Split-K)
+  if [[ "${GPU_SM}" == "sm_120" || "${GPU_SM}" == "sm_121" ]]; then
+    unset TENSORLEAP_DISABLE_SPLITK || true
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      OUT_DEF="$(timeout 15 "${PYTHON_BIN}" "${REPO_DIR}/tensorleap/scripts/test_preln_bridge_parity.py" --splitk-probe 2>/dev/null || true)"
+      OUT_OFF="$(timeout 15 env TENSORLEAP_DISABLE_SPLITK=1 "${PYTHON_BIN}" "${REPO_DIR}/tensorleap/scripts/test_preln_bridge_parity.py" --splitk-probe 2>/dev/null || true)"
+      if ! "${PYTHON_BIN}" - "${OUT_DEF}" "${OUT_OFF}" <<'PY'
+import sys
+od, oo = sys.argv[1], sys.argv[2]
+assert "SPLITK_OK:" in od and "SPLITK_OK:" in oo, f"splitk probe incomplete: def={od!r} off={oo!r}"
+nd = float(od.split("SPLITK_OK:", 1)[1].strip().splitlines()[0])
+no = float(oo.split("SPLITK_OK:", 1)[1].strip().splitlines()[0])
+rel = abs(nd - no) / max(abs(no), 1e-8)
+print(f"[step0] Split-K dW probe rel={rel:.2e} (def={nd:.8f}, off={no:.8f})")
+assert rel <= 1e-3, f"Split-K dW mismatch rel={rel:.2e}"
+PY
+      then
+        export TENSORLEAP_DISABLE_SPLITK=1
+        log "WARN: Split-K dW probe failed/timed out/diverged; exported TENSORLEAP_DISABLE_SPLITK=1"
+      else
+        log "Split-K dW canary PASS"
+      fi
+    fi
+  fi
+
+  # Native TensorLeap Pre-LN bridge parity gate (mandatory on supported SM; skip on T4/V100 fallback)
+  if [[ "${HAS_NATIVE_BRIDGE}" == "1" ]]; then
+    run_cmd "${PYTHON_BIN}" "${REPO_DIR}/tensorleap/scripts/test_preln_bridge_parity.py" --require-bridge
+  else
+    log "Skipping --require-bridge (supports_native_bridge=False on ${GPU_SM})"
+  fi
+
+  # Preflight audit (<5s fast + full L32 strict pack verification)
+  run_cmd "${PYTHON_BIN}" -m meguviz_cac.preflight_audit_v500_omni --with-l32
+
+  # Lightweight end-to-end smoke checks (<10s each)
+  run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.train_v500_omni --smoke-test
+  run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.eval_v500_comprehensive --smoke-test
+
+  mark_done "step0_verify"
+}
+
+# ---------------------------------------------------------------------------
+# Pull & Verify 4-VPS v4.0.5 Tar Shards (95 tars expected)
+# ---------------------------------------------------------------------------
+pull_and_verify_v405_shards() {
+  if [[ "${SKIP_SHARD_PULL}" == "1" ]] || stage_done "v405_shards"; then
+    log "Skipping v4.0.5 shard pull (SKIP_SHARD_PULL=${SKIP_SHARD_PULL})"
+    return 0
+  fi
+
+  if [[ -n "${V405_VPS_HOSTS}" ]]; then
+    IFS=',' read -r -a HOSTS <<< "${V405_VPS_HOSTS}"
+    for h in "${HOSTS[@]}"; do
+      h_trim="$(printf '%s' "${h}" | awk '{gsub(/^ +| +$/, "", $0); print}')"
+      [[ -n "${h_trim}" ]] || continue
+      run_cmd rsync -av --partial --protect-args "${h_trim}:${V405_REMOTE_DIR}/" "${SHARDS_DIR}/"
+    done
+  else
+    log "V405_VPS_HOSTS unset; verifying pre-staged shards in ${SHARDS_DIR}"
+  fi
+
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    TAR_CNT="$(find "${SHARDS_DIR}" -type f -name '*.tar' | wc -l | awk '{print $1}')"
+    log "Found ${TAR_CNT} v4.0.5 .tar shards (expected >= ${EXPECTED_V405_TARS})"
+    [[ "${TAR_CNT}" -ge "${EXPECTED_V405_TARS}" ]] || die "Shard count mismatch: ${TAR_CNT} < ${EXPECTED_V405_TARS}"
+    if [[ -n "${V405_MANIFEST_SHA}" && -f "${V405_MANIFEST_SHA}" ]]; then
+      (cd "${SHARDS_DIR}" && sha256sum -c "${V405_MANIFEST_SHA}")
+    fi
+  fi
+  mark_done "v405_shards"
+}
+
+# ---------------------------------------------------------------------------
+# M2a 2-Venv Isolated Audio Teacher Extraction + M0/M3 Sequential Teachers
+# ---------------------------------------------------------------------------
+run_teachers() {
+  if [[ "${SKIP_TEACHERS}" == "1" ]]; then
+    log "Skipping teacher factory (SKIP_TEACHERS=1)"
+    return 0
+  fi
+
+  if ! stage_done "teacher_m2a"; then
+    PY_QWEN="${VENV_QWEN3ASR}/bin/python"
+    PY_FIRERED="${VENV_FIRERED}/bin/python"
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      if [[ ! -x "${PY_QWEN}" ]]; then
+        [[ "${ALLOW_SINGLE_VENV:-0}" == "1" ]] || die "Missing isolated M2a venv Python: ${PY_QWEN} (set ALLOW_SINGLE_VENV=1 to override)"
+        PY_QWEN="${PYTHON_BIN}"
+      fi
+      if [[ ! -x "${PY_FIRERED}" ]]; then
+        [[ "${ALLOW_SINGLE_VENV:-0}" == "1" ]] || die "Missing isolated M2a venv Python: ${PY_FIRERED} (set ALLOW_SINGLE_VENV=1 to override)"
+        PY_FIRERED="${PYTHON_BIN}"
+      fi
+    fi
+    local gpu_maj="${GPU_CC%%.*}"
+    local gpu_min="${GPU_CC#*.}"
+    local gpu_gib="$(( (GPU_MEM_MIB + 512) / 1024 ))"
+    log "M2a 2-venv runner: qwen3asr='${PY_QWEN}' firered='${PY_FIRERED}'"
+    run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PY_QWEN}" -m meguviz_cac.v500_teacher_factory \
+      --mode m2a-qwen3asr --shards-dir "${SHARDS_DIR}" --splits-json "${SPLITS_JSON}" \
+      --model-path "${QWEN3_ASR_DIR}" \
+      --vram-gib "${gpu_gib}" --sm-major "${gpu_maj}" --sm-minor "${gpu_min}" \
+      --out-dir "${TEACHER_CACHE_DIR}/m2a_qwen3asr"
+    clean_shm_stage "m2a-qwen3asr"
+
+    run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PY_FIRERED}" -m meguviz_cac.v500_teacher_factory \
+      --mode m2a-firered --shards-dir "${SHARDS_DIR}" --splits-json "${SPLITS_JSON}" \
+      --model-path "${FIRERED_ASR_DIR}" \
+      --vram-gib "${gpu_gib}" --sm-major "${gpu_maj}" --sm-minor "${gpu_min}" \
+      --out-dir "${TEACHER_CACHE_DIR}/m2a_firered"
+    clean_shm_stage "m2a-firered"
+    mark_done "teacher_m2a"
+  fi
+
+  local gpu_maj="${GPU_CC%%.*}"
+  local gpu_min="${GPU_CC#*.}"
+  local gpu_gib="$(( (GPU_MEM_MIB + 512) / 1024 ))"
+  for tstage in m0-ocr m3-qwen35-fp8 m3-omni m3-gemma4; do
+    if stage_done "teacher_${tstage}"; then
+      continue
+    fi
+    local t_subdir="${tstage//-/_}"
+    local t_model=""
+    case "${tstage}" in
+      m0-ocr) t_model="${PPOCR_DIR}" ;;
+      m3-qwen35-fp8) t_model="${QWEN35_FP8_DIR}" ;;
+      m3-omni) t_model="${QWEN3_OMNI_DIR}" ;;
+      m3-gemma4) t_model="${GEMMA4_DIR}" ;;
+    esac
+    run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.v500_teacher_factory \
+      --mode "${tstage}" --shards-dir "${SHARDS_DIR}" --splits-json "${SPLITS_JSON}" \
+      --model-path "${t_model}" \
+      --vram-gib "${gpu_gib}" --sm-major "${gpu_maj}" --sm-minor "${gpu_min}" \
+      --out-dir "${TEACHER_CACHE_DIR}/${t_subdir}"
+    clean_shm_stage "${tstage}"
+    mark_done "teacher_${tstage}"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Sequential Single-GPU Training Stages (stage0 -> m4b)
+# ---------------------------------------------------------------------------
+run_train_stage() {
+  local stg="$1"
+  local tf32_flag="$2"
+  if stage_done "train_${stg}"; then
+    log "Skipping already-completed train_${stg}"
+    return 0
+  fi
+  local -a extra_train_args=()
+  if [[ "${stg}" == "m4b-calib-meta" ]]; then
+    extra_train_args+=(--calib-oof-npz "${CALIB_OOF_NPZ:-${WORK_DIR}/calib_oof_v500.npz}")
+  fi
+  if [[ -n "${INIT_CKPT:-}" && "${stg}" == "stage0-pretrain" ]]; then
+    extra_train_args+=(--init-ckpt "${INIT_CKPT}")
+  fi
+  run_cmd env "NVIDIA_TF32_OVERRIDE=${tf32_flag}" "${PYTHON_BIN}" -m meguviz_cac.train_v500_omni \
+    --stage "${stg}" \
+    --work-dir "${WORK_DIR}" \
+    --shards-dir "${SHARDS_DIR}" \
+    --splits-json "${SPLITS_JSON}" \
+    --teacher-cache-dir "${TEACHER_CACHE_DIR}" \
+    --out-dir "${OUT_BUNDLE_DIR}" \
+    --min-save-step "${MIN_SAVE_STEP}" \
+    ${extra_train_args[@]+"${extra_train_args[@]}"}
+  clean_shm_stage "train_${stg}"
+  mark_done "train_${stg}"
+}
+
+# ---------------------------------------------------------------------------
+# Final Comprehensive Release Evaluation (FP32, Atomic /tmp/cacbench_ro)
+# ---------------------------------------------------------------------------
+run_final_eval() {
+  if stage_done "eval_final"; then
+    log "Skipping already-completed eval_final"
+    return 0
+  fi
+  local zip_path="${OUT_BUNDLE_DIR}/meguviz_cac_v500_bootable.zip"
+  local out_json="${OUT_BUNDLE_DIR}/eval_v500_comprehensive.json"
+  local -a extra_args=()
+  [[ -n "${CAL_CERT_JSON}" ]] && extra_args+=(--cal-cert "${CAL_CERT_JSON}")
+  [[ -n "${CACBENCH_SRC}" ]] && extra_args+=(--cacbench-src "${CACBENCH_SRC}")
+  run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.eval_v500_comprehensive \
+    --zip-path "${zip_path}" \
+    --video-shards-dir "${SHARDS_DIR}" \
+    --video-splits-json "${SPLITS_JSON}" \
+    --backend both \
+    --out-json "${out_json}" \
+    ${extra_args[@]+"${extra_args[@]}"}
+  mark_done "eval_final"
+}
+
+write_completion_receipt() {
+  local receipt="${WORK_DIR}/RUN_COMPLETE.json"
+  local zip_path="${OUT_BUNDLE_DIR}/meguviz_cac_v500_bootable.zip"
+  local eval_json="${OUT_BUNDLE_DIR}/eval_v500_comprehensive.json"
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    "${PYTHON_BIN}" - "${receipt}" "${zip_path}" "${eval_json}" "${GPU_SM}" "${GPU_NAME}" "${GPU_DRIVER}" "${SMOKE_ONLY}" <<'PY'
+import hashlib, json, pathlib, sys, time
+receipt_p, zip_p, eval_p, sm, gname, drv, smoke = sys.argv[1:8]
+def sha256_file(p):
+    fp = pathlib.Path(p)
+    if not fp.is_file():
+        return None
+    h = hashlib.sha256()
+    with fp.open("rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+data = {
+    "pipeline": "meguviz_cac_v500_omni_cloud",
+    "completed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "gpu_name": gname,
+    "gpu_sm": sm,
+    "driver_version": drv,
+    "smoke_only": smoke == "1",
+    "bundle_zip_sha256": sha256_file(zip_p),
+    "eval_json_sha256": sha256_file(eval_p),
+    "sentinels_dir": str(pathlib.Path(receipt_p).parent / "sentinels"),
+}
+pathlib.Path(receipt_p).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+print(f"[done] Wrote {receipt_p}")
+PY
+  fi
+  clean_shm_stage "final"
+  log "=== RUN_COMPLETE ==="
+  log "IMPORTANT (L24): Download & verify deliverables locally, then IMMEDIATELY stop the GPU instance:"
+  if [[ -n "${COMPSHARE_INSTANCE_ID}" ]]; then
+    log "  compshare --json instance stop --id ${COMPSHARE_INSTANCE_ID}"
+  else
+    log "  compshare --json instance stop --id <INSTANCE_ID>"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Main Foreground Execution
+# ---------------------------------------------------------------------------
+log "Starting MeguvizCAC v5.0.0 Cloud Pipeline (repo=${REPO_DIR}, work=${WORK_DIR}, smoke_only=${SMOKE_ONLY}, dry_run=${DRY_RUN})"
+step0_build_and_verify
+
+if [[ "${SMOKE_ONLY}" == "1" ]]; then
+  write_completion_receipt
+  exit 0
+fi
+
+pull_and_verify_v405_shards
+run_teachers
+
+run_train_stage "stage0-pretrain" "1"
+run_train_stage "m1-text" "1"
+run_train_stage "m2a-audio" "1"
+run_train_stage "m2b-vision" "1"
+run_train_stage "m3a-omni" "1"
+run_train_stage "m4a-lardo-qat" "1"
+run_train_stage "m3b-sys2" "1"
+# Strict FP32 / TF32=0 for BN-fold/calib/Meta/export invariance!
+run_train_stage "m4b-calib-meta" "0"
+
+run_final_eval
+write_completion_receipt
