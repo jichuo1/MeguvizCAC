@@ -2093,12 +2093,16 @@ def _build_real_or_smoke_bundle(
 
     # Real video-audio shard loaders (`cal_fit_v5` kept strictly independent!)
     omni_bs = max(1, batch_size // 4)
+    stg_req = str(getattr(args, "stage", "all"))
     if args.shards_dir and Path(args.shards_dir).is_dir() and train_vids:
         ds_o_tr = OmniWindowDatasetV500(
             [args.shards_dir], train_vids, win_sec=60, max_vis_frames=16, training=True,
             tokenizer_path=args.vocab_path, charlm_path=args.charlm_path,
             video_meta_backfill_path=args.video_meta_backfill,
             engram_prime_mod=cfg.engram_prime_mod,
+            skip_vision=(stg_req == "m2a-audio"),
+            skip_audio=(stg_req == "m2b-vision"),
+            anchor_start_zero=(stg_req == "m2a-audio"),
         )
         if not cal_fit_vids:
             raise ValueError(
@@ -2110,9 +2114,9 @@ def _build_real_or_smoke_bundle(
             tokenizer_path=args.vocab_path, charlm_path=args.charlm_path,
             video_meta_backfill_path=args.video_meta_backfill,
             engram_prime_mod=cfg.engram_prime_mod,
+            skip_audio=(stg_req == "m2b-vision"),
         )
         # Pre-warm fork-safe TarShardIndexV500 ONCE in parent for video stages (zero N-worker rescan!)
-        stg_req = str(getattr(args, "stage", "all"))
         if stg_req not in ("stage0-pretrain", "m1-text", "m4b-calib-meta"):
             ds_o_ca._idx = ds_o_tr._lazy_idx()
             ds_o_ca._backfill = ds_o_tr._lazy_backfill()
@@ -2598,7 +2602,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     if (args.smoke_test or "window_id" not in ob)
                     else [str(x) for x in ob["window_id"]]
                 )
-                tb_m3 = teacher_reader.fetch_batch(w_ids, t12=max(1, int(wb["mel"].shape[1]) // 8), device=device)
+                tb_m3 = teacher_reader.fetch_batch(w_ids, t12=max(1, int(wb["mel"].shape[1]) // 8), device=device, m3_only=True)
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                     out = model.forward_omni(wb, is_live=is_live)
                     loss, last_m_o = _compute_omni_loss_v500(out, wb, pauc_w=0.12)
@@ -2706,6 +2710,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.5, weight_decay=0.01)
             model.train()
             last_sys2 = 0.0
+            t_s2 = time.perf_counter()
+            log_every_s2 = max(1, min(50, n_steps // 10))
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
                 ob = o_train_cyc.next_batch()
@@ -2719,6 +2725,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 (scaler.scale(loss_s2) if scaler else loss_s2).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
                 last_sys2 = float(loss_s2.detach().item())
+                if (not args.smoke_test) and (s == 1 or s % log_every_s2 == 0 or s == n_steps):
+                    dt = max(1e-3, time.perf_counter() - t_s2)
+                    sps = s / dt
+                    eta_m = (n_steps - s) / max(sps, 1e-6) / 60.0
+                    vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
+                    print(f"[m3b-sys2] step {s}/{n_steps} | loss={last_sys2:.4f} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
             assert _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",)) == pre_spine, "M3b mutated frozen spine!"
             assert _state_dict_prefix_sha256(model, ("b2_aud", "b3_omni_tmp", "b4_vis")) == pre_b234, "M3b mutated frozen b2..b4!"
             oof_written: Optional[str] = None

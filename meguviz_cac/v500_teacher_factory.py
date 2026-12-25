@@ -31,14 +31,18 @@ import gzip
 import hashlib
 import inspect
 import json
+import logging
 import math
+import multiprocessing as mp
 import os
 import re
 import shutil
 import struct
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -2018,9 +2022,20 @@ class TeacherCacheReaderV500:
             raise ValueError(f"max_han_id must be >= {CTC_TOP_HAN_K}, got {eff_max}")
         self.max_han_id = min(eff_max, V_CTC_HAN)
         self._shard_cache: Dict[str, Dict[str, np.ndarray]] = {}
+        self._m3_cache: Dict[str, Dict[str, np.ndarray]] = {}
+        self._cache_lock = threading.Lock()
+        self._io_pool: Optional[ThreadPoolExecutor] = None
         self._cot_factory = CotDetoxFactoryV500(mock=True)
         if not self.mock and (self.cache_dir is None or not self.cache_dir.exists()):
             raise FileNotFoundError(f"Teacher cache_dir does not exist: {self.cache_dir}")
+
+    _M3_ONLY_SUBDIRS: Tuple[str, ...] = (
+        "m3_qwen35_fp8", "m3-qwen35-fp8",
+        "m3_omni", "m3-omni",
+        "m3_omni_thinking", "m3-omni-thinking",
+        "m3_gemma4", "m3-gemma4",
+        "m3_cot",
+    )
 
     _MODE_CACHE_SUBDIRS: Tuple[str, ...] = (
         "m2a_qwen3asr", "m2a-qwen3asr",
@@ -2042,13 +2057,14 @@ class TeacherCacheReaderV500:
                 return {str(k): np.asarray(z[k]) for k in z.files}
         raise ValueError(f"Unsupported teacher cache file extension: {path}")
 
-    def _collect_window_parts(self, window_id: str) -> Dict[str, np.ndarray]:
+    def _collect_window_parts(self, window_id: str, *, m3_only: bool = False) -> Dict[str, np.ndarray]:
         assert self.cache_dir is not None
         wid_str = str(window_id)
         base_wid = re.sub(r"(?:_c\d+)?_(?:t|w)\d+$", "", wid_str)
         cand_ids = [wid_str] if (not base_wid or base_wid == wid_str) else [wid_str, base_wid]
-        search_dirs: List[Path] = [self.cache_dir]
-        for sub in self._MODE_CACHE_SUBDIRS:
+        subdirs = self._M3_ONLY_SUBDIRS if m3_only else self._MODE_CACHE_SUBDIRS
+        search_dirs: List[Path] = [] if m3_only else [self.cache_dir]
+        for sub in subdirs:
             sd = self.cache_dir / sub
             if sd.is_dir():
                 search_dirs.append(sd)
@@ -2076,7 +2092,7 @@ class TeacherCacheReaderV500:
                         merged[k] = np.asarray(v)
                 break  # prefer first matching extension per directory
 
-        if not found_any:
+        if not found_any and not m3_only:
             raise FileNotFoundError(
                 f"Missing verified teacher shard for window_id={window_id} (base={base_wid}) in {self.cache_dir} (flat + mode subdirs)"
             )
@@ -2091,16 +2107,29 @@ class TeacherCacheReaderV500:
             ], dtype=np.float32)
         return merged
 
-    def _load_window_real(self, window_id: str, t12: int) -> Dict[str, np.ndarray]:
+    def _load_window_real(self, window_id: str, t12: int, *, m3_only: bool = False) -> Dict[str, np.ndarray]:
         assert self.cache_dir is not None
         wid_str = str(window_id)
         base_wid = re.sub(r"(?:_c\d+)?_(?:t|w)\d+$", "", wid_str)
         cache_key = hashlib.sha256((base_wid or wid_str).encode("utf-8")).hexdigest()[:24]
-        if cache_key not in self._shard_cache:
-            if len(self._shard_cache) >= 2048:
-                self._shard_cache.pop(next(iter(self._shard_cache)))
-            self._shard_cache[cache_key] = self._collect_window_parts(window_id)
-        raw = self._shard_cache[cache_key]
+        cache_dict = self._m3_cache if m3_only else self._shard_cache
+        cache_cap = 24000 if m3_only else 6144
+        with self._cache_lock:
+            raw = cache_dict.get(cache_key)
+        if raw is None:
+            raw = self._collect_window_parts(window_id, m3_only=m3_only)
+            with self._cache_lock:
+                if len(cache_dict) >= cache_cap:
+                    cache_dict.pop(next(iter(cache_dict)))
+                cache_dict[cache_key] = raw
+        if m3_only:
+            return {
+                "cbm14_teacher_logits": raw.get("cbm14_teacher_logits", np.zeros((len(CBM_V5_14D),), dtype=np.float32)).astype(np.float32),
+                "cot_emb_vl": raw.get("cot_emb_vl", np.zeros((256,), dtype=np.float32)).astype(np.float32),
+                "cot_emb_omni": raw.get("cot_emb_omni", np.zeros((256,), dtype=np.float32)).astype(np.float32),
+                "cot_emb_gemma": raw.get("cot_emb_gemma", np.zeros((256,), dtype=np.float32)).astype(np.float32),
+                "cot_valid_mask": raw["cot_valid_mask"].astype(np.float32),
+            }
         for req_k in ("aut_feat", "ctc_top14_ids", "ctc_buckets17_p"):
             if req_k not in raw:
                 raise FileNotFoundError(
@@ -2178,15 +2207,29 @@ class TeacherCacheReaderV500:
         *,
         t12: int = 750,
         device: Optional[torch.device] = None,
+        m3_only: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """Return canonical Gate-A `#528/#532/#535` teacher batch dict (+ compat top-16 views)."""
         if not window_ids:
             raise ValueError("window_ids must be non-empty")
-        rows = [
-            self._load_window_mock(w, int(t12)) if self.mock else self._load_window_real(w, int(t12))
-            for w in window_ids
-        ]
+        t12_i = int(t12)
+        if self.mock:
+            rows = [self._load_window_mock(w, t12_i) for w in window_ids]
+        elif len(window_ids) >= 4:
+            if self._io_pool is None:
+                self._io_pool = ThreadPoolExecutor(max_workers=12)
+            rows = list(self._io_pool.map(lambda w: self._load_window_real(w, t12_i, m3_only=m3_only), window_ids))
+        else:
+            rows = [self._load_window_real(w, t12_i, m3_only=m3_only) for w in window_ids]
         dev = device if device is not None else torch.device("cpu")
+        if m3_only:
+            return {
+                "cbm14_teacher_logits": torch.from_numpy(np.stack([r["cbm14_teacher_logits"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
+                "cot_emb_vl": torch.from_numpy(np.stack([r["cot_emb_vl"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
+                "cot_emb_omni": torch.from_numpy(np.stack([r["cot_emb_omni"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
+                "cot_emb_gemma": torch.from_numpy(np.stack([r["cot_emb_gemma"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
+                "cot_valid_mask": torch.from_numpy(np.stack([r["cot_valid_mask"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
+            }
 
         top14 = torch.from_numpy(np.stack([r["ctc_top14_ids"] for r in rows], axis=0)).to(dev, dtype=torch.int32)
         b17 = torch.from_numpy(np.stack([r["ctc_buckets17_p"] for r in rows], axis=0)).to(dev, dtype=torch.float32)
@@ -2501,6 +2544,102 @@ def _check_runtime_packages_for_mode(mode: str) -> List[str]:
         if not any(importlib.util.find_spec(pkg) is not None for pkg in alt_group):
             missing.append("|".join(alt_group))
     return missing
+
+
+_FORK_OCR_CTX: Optional[Tuple[Any, List[Dict[str, Any]], Dict[str, Dict[str, Any]], str, int]] = None
+_FORK_OCR_ENG: Any = None
+
+
+def _build_rapidocr_engine(mdir: Path) -> Any:
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    logging.getLogger("RapidOCR").setLevel(logging.ERROR)
+    try:
+        from rapidocr import RapidOCR  # type: ignore[import-not-found]
+        is_rapid_v3 = True
+    except ImportError:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+        is_rapid_v3 = False
+    ocr_root = mdir if mdir.is_dir() else mdir.parent
+    det_cands = sorted(ocr_root.rglob("*det*.onnx"))
+    rec_cands = sorted(ocr_root.rglob("*rec*.onnx"))
+    cls_cands = sorted(ocr_root.rglob("*cls*.onnx"))
+    if is_rapid_v3 and (det_cands or rec_cands):
+        r_params: Dict[str, Any] = {}
+        if det_cands:
+            r_params["Det.model_path"] = str(det_cands[0])
+        if rec_cands:
+            r_params["Rec.model_path"] = str(rec_cands[0])
+        if cls_cands:
+            r_params["Cls.model_path"] = str(cls_cands[0])
+        return RapidOCR(params=r_params)
+    if (not is_rapid_v3) and (det_cands or rec_cands):
+        r_kw: Dict[str, Any] = {}
+        if det_cands:
+            r_kw["det_model_path"] = str(det_cands[0])
+        if rec_cands:
+            r_kw["rec_model_path"] = str(rec_cands[0])
+        if cls_cands:
+            r_kw["cls_model_path"] = str(cls_cands[0])
+        return RapidOCR(**r_kw)
+    return RapidOCR()
+
+
+def _extract_ocr_lines_from_frames(ocr_eng: Any, wid: str, frames: Sequence[Any]) -> List[Dict[str, Any]]:
+    out_lines: List[Dict[str, Any]] = []
+    for fr in frames:
+        arr = np.asarray(fr)
+        if arr.ndim != 3 or int(arr.shape[0]) < 180:
+            continue
+        res = ocr_eng(arr)
+        items = res[0] if isinstance(res, tuple) else getattr(res, "txts", None)
+        for it in items or ():
+            h_box = 12
+            txt = ""
+            if isinstance(it, (list, tuple)) and len(it) >= 2:
+                box = it[0]
+                txt = str(it[1])
+                try:
+                    ys = [float(pt[1]) for pt in box]
+                    h_box = int(round(max(ys) - min(ys)))
+                except Exception:
+                    h_box = 12
+            else:
+                txt = str(it)
+            if h_box < 10:
+                continue
+            out_lines.append({
+                "window_id": wid,
+                "h_box": h_box,
+                "is_hard_ctc": bool(h_box >= 12),
+                "text_scrubbed": scrub_pii_text_v500(txt),
+            })
+    return out_lines
+
+
+def _m0_ocr_worker_init() -> None:
+    global _FORK_OCR_ENG
+    assert _FORK_OCR_CTX is not None
+    tar_idx, _matched, _bf, mdir_s, _max_f = _FORK_OCR_CTX
+    # Reset thread-local tar FD map so forked workers never share parent FDs
+    if hasattr(tar_idx, "_local"):
+        tar_idx._local = threading.local()
+    _FORK_OCR_ENG = _build_rapidocr_engine(Path(mdir_s))
+
+
+def _m0_ocr_worker_chunk(bounds: Tuple[int, int]) -> Tuple[int, List[Dict[str, Any]]]:
+    assert _FORK_OCR_CTX is not None and _FORK_OCR_ENG is not None
+    tar_idx, matched, backfill_map, _mdir_s, max_f = _FORK_OCR_CTX
+    lo, hi = bounds
+    lines: List[Dict[str, Any]] = []
+    for rec in matched[lo:hi]:
+        wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
+        bvid = str(rec.get("bvid") or wid)
+        cid = int(rec.get("cid") or 0)
+        vm = rec.get("vshot_meta") or backfill_map.get(bvid)
+        frames = tar_idx.read_native_frames(bvid, cid=cid, vshot_meta=vm, max_frames=max_f)
+        lines.extend(_extract_ocr_lines_from_frames(_FORK_OCR_ENG, wid, frames))
+    return (hi - lo), lines
 
 
 def _load_split_records(splits_json: Path) -> List[Dict[str, Any]]:
@@ -2876,76 +3015,42 @@ def _execute_offline_mode_shards(
         if mode == "m0-ocr":
             if not hasattr(tar_idx, "read_native_frames"):
                 raise RuntimeError("TarShardIndexV500.read_native_frames is required for m0-ocr")
-            try:
-                from rapidocr import RapidOCR  # type: ignore[import-not-found]
-                is_rapid_v3 = True
-            except ImportError:
-                from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-                is_rapid_v3 = False
-            ocr_root = mdir if mdir.is_dir() else mdir.parent
-            det_cands = sorted(ocr_root.rglob("*det*.onnx"))
-            rec_cands = sorted(ocr_root.rglob("*rec*.onnx"))
-            cls_cands = sorted(ocr_root.rglob("*cls*.onnx"))
-            if is_rapid_v3 and (det_cands or rec_cands):
-                r_params: Dict[str, Any] = {}
-                if det_cands:
-                    r_params["Det.model_path"] = str(det_cands[0])
-                if rec_cands:
-                    r_params["Rec.model_path"] = str(rec_cands[0])
-                if cls_cands:
-                    r_params["Cls.model_path"] = str(cls_cands[0])
-                ocr_eng = RapidOCR(params=r_params)
-            elif (not is_rapid_v3) and (det_cands or rec_cands):
-                r_kw: Dict[str, Any] = {}
-                if det_cands:
-                    r_kw["det_model_path"] = str(det_cands[0])
-                if rec_cands:
-                    r_kw["rec_model_path"] = str(rec_cands[0])
-                if cls_cands:
-                    r_kw["cls_model_path"] = str(cls_cands[0])
-                ocr_eng = RapidOCR(**r_kw)
-            else:
-                ocr_eng = RapidOCR()
+            ocr_max_f = max(1, int(os.environ.get("V500_OCR_MAX_FRAMES", "6")))
+            ocr_workers = max(1, int(os.environ.get("V500_OCR_WORKERS", str(min(24, os.cpu_count() or 1)))))
             t_ocr = time.perf_counter()
-            for idx_o, rec in enumerate(matched, 1):
-                wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
-                bvid = str(rec.get("bvid") or wid)
-                cid = int(rec.get("cid") or 0)
-                vm = rec.get("vshot_meta") or backfill_map.get(bvid)
-                frames = tar_idx.read_native_frames(bvid, cid=cid, vshot_meta=vm, max_frames=16)
-                for fr in frames:
-                    arr = np.asarray(fr)
-                    if arr.ndim != 3 or int(arr.shape[0]) < 180:
-                        continue
-                    res = ocr_eng(arr)
-                    items = res[0] if isinstance(res, tuple) else getattr(res, "txts", None)
-                    for it in items or ():
-                        h_box = 12
-                        txt = ""
-                        if isinstance(it, (list, tuple)) and len(it) >= 2:
-                            box = it[0]
-                            txt = str(it[1])
-                            try:
-                                ys = [float(pt[1]) for pt in box]
-                                h_box = int(round(max(ys) - min(ys)))
-                            except Exception:
-                                h_box = 12
-                        else:
-                            txt = str(it)
-                        if h_box < 10:
-                            continue
-                        ocr_lines_out.append({
-                            "window_id": wid,
-                            "h_box": h_box,
-                            "is_hard_ctc": bool(h_box >= 12),
-                            "text_scrubbed": scrub_pii_text_v500(txt),
-                        })
-                n_written += 1
-                if idx_o % 200 == 0 or idx_o == len(matched):
-                    dt = max(1e-3, time.perf_counter() - t_ocr)
-                    rate = idx_o / dt
-                    rem_m = max(0, len(matched) - idx_o) / max(rate, 1e-3) / 60.0
-                    print(f"[m0-ocr] {idx_o}/{len(matched)} | lines={len(ocr_lines_out)} | {rate:.1f} vid/s | ETA={rem_m:.1f}m", flush=True)
+            if os.name == "posix" and ocr_workers > 1 and len(matched) >= 64:
+                global _FORK_OCR_CTX
+                _FORK_OCR_CTX = (tar_idx, matched, backfill_map, str(mdir), ocr_max_f)
+                chunk_sz = 32
+                chunks = [(i, min(len(matched), i + chunk_sz)) for i in range(0, len(matched), chunk_sz)]
+                ctx = mp.get_context("fork")
+                done_v = 0
+                with ctx.Pool(processes=ocr_workers, initializer=_m0_ocr_worker_init) as pool:
+                    for c_cnt, c_lines in pool.imap_unordered(_m0_ocr_worker_chunk, chunks):
+                        done_v += c_cnt
+                        n_written += c_cnt
+                        ocr_lines_out.extend(c_lines)
+                        if done_v % 256 < chunk_sz or done_v >= len(matched):
+                            dt = max(1e-3, time.perf_counter() - t_ocr)
+                            rate = done_v / dt
+                            rem_m = max(0, len(matched) - done_v) / max(rate, 1e-3) / 60.0
+                            print(f"[m0-ocr x{ocr_workers}] {done_v}/{len(matched)} | lines={len(ocr_lines_out)} | {rate:.1f} vid/s | ETA={rem_m:.1f}m", flush=True)
+                _FORK_OCR_CTX = None
+            else:
+                ocr_eng = _build_rapidocr_engine(mdir)
+                for idx_o, rec in enumerate(matched, 1):
+                    wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
+                    bvid = str(rec.get("bvid") or wid)
+                    cid = int(rec.get("cid") or 0)
+                    vm = rec.get("vshot_meta") or backfill_map.get(bvid)
+                    frames = tar_idx.read_native_frames(bvid, cid=cid, vshot_meta=vm, max_frames=ocr_max_f)
+                    ocr_lines_out.extend(_extract_ocr_lines_from_frames(ocr_eng, wid, frames))
+                    n_written += 1
+                    if idx_o % 200 == 0 or idx_o == len(matched):
+                        dt = max(1e-3, time.perf_counter() - t_ocr)
+                        rate = idx_o / dt
+                        rem_m = max(0, len(matched) - idx_o) / max(rate, 1e-3) / 60.0
+                        print(f"[m0-ocr] {idx_o}/{len(matched)} | lines={len(ocr_lines_out)} | {rate:.1f} vid/s | ETA={rem_m:.1f}m", flush=True)
             jsonl_p = out_dir / "ocr_lines.jsonl"
             tmp_j = jsonl_p.with_suffix(".jsonl.tmp")
             tmp_j.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in ocr_lines_out), encoding="utf-8")
@@ -2959,12 +3064,28 @@ def _execute_offline_mode_shards(
                 "Real offline semantic --cot-embedder-path (or COT_EMBEDDER_DIR) is required for non-mock M3 CoT extraction"
             )
         from PIL import Image as _PILImage  # type: ignore[import-not-found]
-        from transformers import AutoModel as _HFAutoModel, AutoTokenizer as _HFAutoTokenizer  # type: ignore[import-not-found]
+        from transformers import AutoModel as _HFAutoModel, AutoProcessor as _HFAutoProcessor, AutoTokenizer as _HFAutoTokenizer  # type: ignore[import-not-found]
         from vllm import LLM, SamplingParams  # type: ignore[import-not-found]
 
-        emb_tok = _HFAutoTokenizer.from_pretrained(eff_emb_dir, local_files_only=True)
-        emb_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        emb_mod = _HFAutoModel.from_pretrained(eff_emb_dir, local_files_only=True, torch_dtype=torch.bfloat16 if emb_dev.type == "cuda" else torch.float32).to(emb_dev).eval()
+        # Pre-load optional M0 OCR lines (`out_dir.parent/m0_ocr/ocr_lines.jsonl`) for blind M3 packet grounding!
+        ocr_by_wid: Dict[str, List[Dict[str, Any]]] = {}
+        ocr_jsonl = out_dir.parent / "m0_ocr" / "ocr_lines.jsonl"
+        if ocr_jsonl.is_file():
+            with ocr_jsonl.open("r", encoding="utf-8", errors="ignore") as fo:
+                for ln in fo:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        rec_o = json.loads(ln)
+                        w_o = str(rec_o.get("window_id") or "")
+                        if w_o:
+                            lst_o = ocr_by_wid.setdefault(w_o, [])
+                            if len(lst_o) < 24:
+                                lst_o.append({"h_box": int(rec_o.get("h_box", 12)), "text": str(rec_o.get("text_scrubbed", ""))})
+                    except Exception:
+                        continue
+            print(f"[{mode}] Loaded M0 OCR lines for {len(ocr_by_wid)} windows from {ocr_jsonl}", flush=True)
 
         slot_key = {
             "m3-qwen35-fp8": "cot_emb_vl",
@@ -2972,12 +3093,38 @@ def _execute_offline_mode_shards(
             "m3-omni-thinking": "cot_emb_omni",
             "m3-gemma4": "cot_emb_gemma",
         }[mode]
+        use_audio = mode in ("m3-omni", "m3-omni-thinking")  # Gemma-4-12B-it & Qwen3.5-35B-FP8 are V+T!
+        max_mm_imgs = max(1, int(os.environ.get("V500_M3_MAX_FRAMES", "8")))
+        mm_limits: Dict[str, int] = {"image": max_mm_imgs}
+        if use_audio:
+            mm_limits["audio"] = 1
+
+        try:
+            m3_proc = _HFAutoProcessor.from_pretrained(str(mdir), local_files_only=True, trust_remote_code=False)
+        except Exception:
+            m3_proc = _HFAutoTokenizer.from_pretrained(str(mdir), local_files_only=True, trust_remote_code=False)
+
+        # Initialize vLLM engine FIRST with reserved headroom for Qwen3-Embedding-0.6B (~1.5 GiB)
         llm = LLM(
             model=str(mdir),
             tensor_parallel_size=1,
             max_model_len=8192 if float(hw["m3_qwen35"]["free_kv_gib"]) >= 32.0 else 4096,
             enable_prefix_caching=False,
+            trust_remote_code=False,
+            gpu_memory_utilization=float(os.environ.get("V500_VLLM_GPU_UTIL", "0.80")),
+            limit_mm_per_prompt=mm_limits,
         )
+        emb_tok = _HFAutoTokenizer.from_pretrained(eff_emb_dir, local_files_only=True)
+        emb_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        try:
+            emb_mod = _HFAutoModel.from_pretrained(
+                eff_emb_dir, local_files_only=True,
+                dtype=torch.bfloat16 if emb_dev.type == "cuda" else torch.float32,
+            ).to(emb_dev).eval()
+        except RuntimeError:
+            emb_dev = torch.device("cpu")
+            emb_mod = _HFAutoModel.from_pretrained(eff_emb_dir, local_files_only=True, dtype=torch.float32).to(emb_dev).eval()
+
         sp = SamplingParams(temperature=0.0, max_tokens=256)
         cbm_schema_str = ",".join(CBM_V5_14D)
         vllm_bs = max(1, int(os.environ.get("V500_VLLM_BATCH", "24")))
@@ -2986,14 +3133,37 @@ def _execute_offline_mode_shards(
         pending_meta: List[Tuple[str, Path]] = []
         pending_reqs: List[Dict[str, Any]] = []
 
+        def _format_m3_prompt(text_body: str, n_imgs: int, has_aud: bool) -> str:
+            content_blocks: List[Dict[str, Any]] = []
+            if has_aud:
+                content_blocks.append({"type": "audio"})
+            for _ in range(n_imgs):
+                content_blocks.append({"type": "image"})
+            content_blocks.append({"type": "text", "text": text_body})
+            messages = [{"role": "user", "content": content_blocks}]
+            ct_kw: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+            if mode == "m3-qwen35-fp8":
+                ct_kw["enable_thinking"] = False
+            try:
+                p_str = str(m3_proc.apply_chat_template(messages, **ct_kw))
+            except TypeError:
+                ct_kw.pop("enable_thinking", None)
+                p_str = str(m3_proc.apply_chat_template(messages, **ct_kw))
+                if mode == "m3-qwen35-fp8" and "<think>" not in p_str:
+                    p_str = p_str + "<think>\n</think>\n"
+            return p_str
+
         def _flush_m3_batch() -> None:
             nonlocal n_written
             if not pending_reqs:
                 return
             gen_outs = llm.generate(pending_reqs, sp)
-            for (wid_i, spath_i), g_item in zip(pending_meta, gen_outs):
+            cleaned_list: List[str] = []
+            cbm_list: List[np.ndarray] = []
+            for g_item in gen_outs:
                 raw_txt = g_item.outputs[0].text if (g_item and g_item.outputs) else ""
                 cleaned, _n_sc = cot_factory.sanitize_cot_text(raw_txt)
+                cleaned_list.append(cleaned or "empty")
                 cbm_vec = np.zeros((len(CBM_V5_14D),), dtype=np.float32)
                 j_st = cleaned.find("{")
                 j_ed = cleaned.rfind("}")
@@ -3005,17 +3175,19 @@ def _execute_offline_mode_shards(
                             cbm_vec = np.asarray([float(v) for v in raw_c], dtype=np.float32)
                     except Exception:
                         pass
-                tok_in = emb_tok(cleaned or "empty", return_tensors="pt", truncation=True, max_length=512).to(emb_dev)
-                with torch.no_grad():
-                    eo = emb_mod(**tok_in)
-                    ehs = eo.last_hidden_state.float()
-                    am = tok_in["attention_mask"].float().unsqueeze(-1)
-                    pooled = (ehs * am).sum(dim=1) / am.sum(dim=1).clamp_min(1.0)
-                emb = _project_semantic_emb_256(pooled[0].cpu().numpy())
-                cbm = enforce_cbm14_constraints_v500(cbm_vec)
+                cbm_list.append(enforce_cbm14_constraints_v500(cbm_vec))
+            # Batched semantic CoT embedding across the whole vLLM flush batch!
+            tok_in = emb_tok(cleaned_list, return_tensors="pt", padding=True, truncation=True, max_length=512).to(emb_dev)
+            with torch.no_grad():
+                eo = emb_mod(**tok_in)
+                ehs = eo.last_hidden_state.float()
+                am = tok_in["attention_mask"].float().unsqueeze(-1)
+                pooled = ((ehs * am).sum(dim=1) / am.sum(dim=1).clamp_min(1.0)).cpu().numpy()
+            for idx_b, ((wid_i, spath_i), cbm_i) in enumerate(zip(pending_meta, cbm_list)):
+                emb = _project_semantic_emb_256(pooled[idx_b])
                 NvmeTeacherShardStoreV500.write_shard(
                     spath_i,
-                    {slot_key: emb, "cbm14_teacher_logits": cbm},
+                    {slot_key: emb, "cbm14_teacher_logits": cbm_i},
                     t12=750,
                 )
                 n_written += 1
@@ -3032,23 +3204,29 @@ def _execute_offline_mode_shards(
                 n_written += 1
                 n_m3_skip += 1
                 continue
-            pkt = build_blind_window_packet_v500(rec, window_id=wid, asr_text=str(rec.get("asr_text", "")))
-            prompt = (
-                f"Analyze blindly for sponsored content and return JSON {{\"cbm14\":[14 floats for {cbm_schema_str}],\"rationale\":\"...\"}}. "
+            pkt = build_blind_window_packet_v500(
+                rec, window_id=wid, asr_text=str(rec.get("asr_text", "")),
+                ocr_lines=ocr_by_wid.get(wid) or ocr_by_wid.get(bvid) or (),
+            )
+            text_body = (
+                f"Analyze blindly for sponsored content and return ONLY strict JSON {{\"cbm14\":[14 floats in [-4,4] for {cbm_schema_str}],\"rationale\":\"short neutral evidence\"}}. "
                 f"Packet: {json.dumps(pkt, ensure_ascii=False)}"
             )
             mm_data: Dict[str, Any] = {}
+            n_imgs_cur = 0
+            has_aud_cur = False
             if hasattr(tar_idx, "read_native_frames"):
                 vm = rec.get("vshot_meta") or backfill_map.get(bvid)
-                raw_frames = tar_idx.read_native_frames(bvid, cid=cid, vshot_meta=vm, max_frames=8)
-                pil_frames = [_PILImage.fromarray(np.asarray(fr, dtype=np.uint8)) for fr in raw_frames if np.asarray(fr).ndim == 3]
+                raw_frames = tar_idx.read_native_frames(bvid, cid=cid, vshot_meta=vm, max_frames=max_mm_imgs)
+                pil_frames = [_PILImage.fromarray(np.asarray(fr, dtype=np.uint8)).convert("RGB") for fr in raw_frames if np.asarray(fr).ndim == 3]
                 if pil_frames:
-                    mm_data["image"] = pil_frames
-            if mode in ("m3-omni", "m3-omni-thinking", "m3-gemma4") and hasattr(tar_idx, "read_audio_16k"):
+                    mm_data["image"] = pil_frames if len(pil_frames) > 1 else pil_frames[0]
+                    n_imgs_cur = len(pil_frames)
+            if use_audio and hasattr(tar_idx, "read_audio_16k"):
                 wav_np = _unwrap_audio_16k(tar_idx.read_audio_16k(bvid, cid=cid))
-                if mode == "m3-gemma4":
-                    wav_np = wav_np[: 30 * AUDIO_SAMPLE_RATE]
-                mm_data["audio"] = [(wav_np, AUDIO_SAMPLE_RATE)]
+                mm_data["audio"] = (wav_np, AUDIO_SAMPLE_RATE)
+                has_aud_cur = True
+            prompt = _format_m3_prompt(text_body, n_imgs_cur, has_aud_cur)
             req_obj: Dict[str, Any] = {"prompt": prompt}
             if mm_data:
                 req_obj["multi_modal_data"] = mm_data

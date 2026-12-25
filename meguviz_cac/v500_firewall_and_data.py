@@ -3956,13 +3956,16 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
         page_dropout_p: float = 0.55,
         k_q: int = 8,
         engram_prime_mod: int = ENGRAM_PRIME_MOD_V500,
+        skip_vision: bool = False,
+        skip_audio: bool = False,
+        anchor_start_zero: bool = False,
     ) -> None:
         self.shards_roots = shards_roots
         self.win_sec = int(win_sec)
         self.max_vis_frames = int(max_vis_frames)
         self.target_bucket = target_bucket
         self.training = bool(training)
-        self.av_sync_jitter_ms = float(av_sync_jitter_ms) if training else 0.0
+        self.av_sync_jitter_ms = 0.0 if anchor_start_zero else (float(av_sync_jitter_ms) if training else 0.0)
         self.seed = int(seed)
         self.records = list(split_records)
         self.tokenizer_path = str(tokenizer_path) if tokenizer_path else None
@@ -3971,6 +3974,9 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
         self.page_dropout_p = float(np.clip(page_dropout_p, 0.0, 1.0)) if training else 0.0
         self.k_q = int(k_q)
         self.engram_prime_mod = int(engram_prime_mod)
+        self.skip_vision = bool(skip_vision)
+        self.skip_audio = bool(skip_audio)
+        self.anchor_start_zero = bool(anchor_start_zero)
         self._idx: Optional[TarShardIndexV500] = None
         self._backfill: Optional[Dict[str, Dict[str, Any]]] = None
 
@@ -4014,7 +4020,9 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
 
         max_st = max(0.0, dur - self.win_sec)
         sp = [s for s in segs_v5 if s.cat == 0]
-        if sp and self.training:
+        if self.anchor_start_zero:
+            win_start = 0.0
+        elif sp and self.training:
             pick = sp[int(rng.integers(len(sp)))]
             win_start = float(np.clip(pick.start_s - float(rng.uniform(2.0, max(3.0, self.win_sec - 10.0))), 0.0, max_st))
         elif sp:
@@ -4025,61 +4033,85 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
         delta_ms = float(rng.uniform(-self.av_sync_jitter_ms, self.av_sync_jitter_ms)) if (self.training and self.av_sync_jitter_ms > 0.0 and rng.random() < 0.70) else 0.0
         actual_dur = min(float(self.win_sec), max(1.0, dur - win_start))
         aud_start = max(0.0, win_start + (delta_ms / 1000.0))
-        wav_np, is_real_aud = tidx.read_audio_16k(bv, cid=cid, start_sec=aud_start, dur_sec=actual_dur)
-        if self.training and is_real_aud > 0.5:
-            wav_np, _aug_name = apply_pre_agc_waveform_aug_v500(wav_np, rng=rng, p_clean=0.55)
-        wav_np = apply_causal_agc_v500(wav_np, route_key=(bv, cid, AUDIO_SAMPLE_RATE, 1, 0, 0))
+        if self.skip_audio:
+            wav_np = np.zeros((max(1, int(round(actual_dur * AUDIO_SAMPLE_RATE))),), dtype=np.float32)
+            is_real_aud = 0.0
+        else:
+            wav_np, is_real_aud = tidx.read_audio_16k(bv, cid=cid, start_sec=aud_start, dur_sec=actual_dur)
+            if self.training and is_real_aud > 0.5:
+                wav_np, _aug_name = apply_pre_agc_waveform_aug_v500(wav_np, rng=rng, p_clean=0.55)
+            wav_np = apply_causal_agc_v500(wav_np, route_key=(bv, cid, AUDIO_SAMPLE_RATE, 1, 0, 0))
 
-        # Resolve `vshot_meta`: record -> backfill -> tar `meta.json`
-        vshot_meta: Dict[str, Any] = {}
-        for src_vm in (
-            rec.get("vshot_meta") or rec.get("vshot_meta_json"),
-            bf.get("vshot_meta") or bf.get("vshot_meta_json"),
-            meta.get("vshot_meta") or meta.get("vshot_meta_json"),
-        ):
-            parsed = _parse_vshot_meta_v500(src_vm)
-            if parsed:
-                vshot_meta = parsed
-                break
-        vshot_img_cnt = int(rec.get("vshot_img_cnt") or bf.get("vshot_img_cnt") or meta.get("vshot_img_cnt") or 0)
-        vis_dict = slice_videoshot_window(
-            vshot_meta,
-            lambda si: tidx.read_vshot_sheet(bv, si, cid=cid),
-            win_start_sec=win_start,
-            win_len_sec=float(self.win_sec),
-            max_frames=self.max_vis_frames,
-            target_bucket=self.target_bucket,
-            entry_cid=cid,
-            rng=rng,
-            training=self.training,
-            k_q=self.k_q,
-            duration_sec=dur,
-            vshot_img_cnt=vshot_img_cnt,
-        )
-        if abs(delta_ms) > 0.0 and is_real_aud < 0.5:
-            v_shift_ticks = int(round(delta_ms * TMROPE_TICK_HZ / 1000.0))
-            vis_dict["vis_frame_pos"] = torch.clamp(vis_dict["vis_frame_pos"] + v_shift_ticks, min=0)
+        # Resolve `vshot_meta`: record -> backfill -> tar `meta.json` (skipped when `skip_vision=True` for M2a audio!)
+        if self.skip_vision:
+            _bkt = self.target_bucket or "vis_land_live"
+            _th, _tw, _ = _VISION_BUCKET_HW.get(_bkt, (192, 320, 0))
+            _fh, _fw = max(1, _th // 16), max(1, _tw // 16)
+            vis_dict = {
+                "vis_images": torch.zeros((self.max_vis_frames, 3, _th, _tw), dtype=torch.float32),
+                "vis_coords_2d": build_2d_coord_grid_v500(_fh, _fw).unsqueeze(0).expand(self.max_vis_frames, -1, -1).contiguous(),
+                "vis_spatial_prior_bias": torch.zeros((self.max_vis_frames, max(1, int(self.k_q)), _fh * _fw), dtype=torch.float32),
+                "vis_frame_mask": torch.zeros((self.max_vis_frames,), dtype=torch.float32),
+                "vis_frame_pos": torch.zeros((self.max_vis_frames,), dtype=torch.int32),
+                "vis_in_win": torch.zeros((self.max_vis_frames,), dtype=torch.float32),
+                "bucket": _bkt,
+                "orient_id": 0,
+            }
+        else:
+            vshot_meta: Dict[str, Any] = {}
+            for src_vm in (
+                rec.get("vshot_meta") or rec.get("vshot_meta_json"),
+                bf.get("vshot_meta") or bf.get("vshot_meta_json"),
+                meta.get("vshot_meta") or meta.get("vshot_meta_json"),
+            ):
+                parsed = _parse_vshot_meta_v500(src_vm)
+                if parsed:
+                    vshot_meta = parsed
+                    break
+            vshot_img_cnt = int(rec.get("vshot_img_cnt") or bf.get("vshot_img_cnt") or meta.get("vshot_img_cnt") or 0)
+            vis_dict = slice_videoshot_window(
+                vshot_meta,
+                lambda si: tidx.read_vshot_sheet(bv, si, cid=cid),
+                win_start_sec=win_start,
+                win_len_sec=float(self.win_sec),
+                max_frames=self.max_vis_frames,
+                target_bucket=self.target_bucket,
+                entry_cid=cid,
+                rng=rng,
+                training=self.training,
+                k_q=self.k_q,
+                duration_sec=dur,
+                vshot_img_cnt=vshot_img_cnt,
+            )
+            if abs(delta_ms) > 0.0 and is_real_aud < 0.5:
+                v_shift_ticks = int(round(delta_ms * TMROPE_TICK_HZ / 1000.0))
+                vis_dict["vis_frame_pos"] = torch.clamp(vis_dict["vis_frame_pos"] + v_shift_ticks, min=0)
 
         # Anti-shortcut PageText (`title + desc + pinned`, strictly blanking `pinned` on stealth/double/TIER3)
-        lbl_u = str(rec.get("label") or bf.get("triage_label") or "").strip().upper()
-        title_s = str(rec.get("title") or bf.get("title") or meta.get("title") or "").strip()
-        desc_s = str(rec.get("desc") or rec.get("desc_snippet") or bf.get("desc_snippet") or meta.get("desc") or "").strip()
-        if lbl_u in _SPONSOR_PINNED_BLANK_LABELS or tier == TIER3_PINNED_MIL:
-            pinned_s = ""
-        else:
-            pinned_s = str(rec.get("pinned") or rec.get("pinned_text") or bf.get("pinned_text") or meta.get("pinned") or "").strip()
-        page_text = " | ".join(p for p in (title_s, desc_s[:160], pinned_s[:160]) if p)
-        if self.training and self.page_dropout_p > 0.0 and rng.random() < self.page_dropout_p:
-            page_text = ""
-
-        if page_text and self.tokenizer_path:
-            tok = _load_v500_tokenizer(self.tokenizer_path)
-            charlm = _load_v500_charlm(self.charlm_path) if self.charlm_path else None
-            p_ids, p_msk, p_side, _ = _encode_head_tail_side20_v500(page_text, 48, tok, charlm)
-        else:
+        if self.skip_vision or self.skip_audio:
             p_ids = torch.zeros((48,), dtype=torch.int32)
             p_msk = torch.zeros((48,), dtype=torch.float32)
             p_side = torch.zeros((48, 20), dtype=torch.float32)
+        else:
+            lbl_u = str(rec.get("label") or bf.get("triage_label") or "").strip().upper()
+            title_s = str(rec.get("title") or bf.get("title") or meta.get("title") or "").strip()
+            desc_s = str(rec.get("desc") or rec.get("desc_snippet") or bf.get("desc_snippet") or meta.get("desc") or "").strip()
+            if lbl_u in _SPONSOR_PINNED_BLANK_LABELS or tier == TIER3_PINNED_MIL:
+                pinned_s = ""
+            else:
+                pinned_s = str(rec.get("pinned") or rec.get("pinned_text") or bf.get("pinned_text") or meta.get("pinned") or "").strip()
+            page_text = " | ".join(p for p in (title_s, desc_s[:160], pinned_s[:160]) if p)
+            if self.training and self.page_dropout_p > 0.0 and rng.random() < self.page_dropout_p:
+                page_text = ""
+
+            if page_text and self.tokenizer_path:
+                tok = _load_v500_tokenizer(self.tokenizer_path)
+                charlm = _load_v500_charlm(self.charlm_path) if self.charlm_path else None
+                p_ids, p_msk, p_side, _ = _encode_head_tail_side20_v500(page_text, 48, tok, charlm)
+            else:
+                p_ids = torch.zeros((48,), dtype=torch.int32)
+                p_msk = torch.zeros((48,), dtype=torch.float32)
+                p_side = torch.zeros((48, 20), dtype=torch.float32)
 
         blind5 = np.asarray(rec.get("blind_outer_ctx_flags", [0, 0, 0, 0, 0]), dtype=np.int32)[:5]
         return _pack_omni_item(
