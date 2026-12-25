@@ -383,8 +383,23 @@ def _make_crc32c_table() -> Tuple[int, ...]:
 _CRC32C_TABLE = _make_crc32c_table()
 
 
+try:
+    import google_crc32c as _GOOGLE_CRC32C  # type: ignore[import-not-found]
+except Exception:
+    _GOOGLE_CRC32C = None
+
+try:
+    import crc32c as _HW_CRC32C  # type: ignore[import-not-found]
+except Exception:
+    _HW_CRC32C = None
+
+
 def crc32c(data: Union[bytes, bytearray, memoryview], init: int = 0) -> int:
     """Compute IEEE Castagnoli CRC32C (RFC 3720: crc32c(b'123456789') == 0xE3069283)."""
+    if _GOOGLE_CRC32C is not None:
+        return int(_GOOGLE_CRC32C.value(data, init & 0xFFFFFFFF)) & 0xFFFFFFFF
+    if _HW_CRC32C is not None:
+        return int(_HW_CRC32C.crc32c(data, init & 0xFFFFFFFF)) & 0xFFFFFFFF
     c = (init ^ 0xFFFFFFFF) & 0xFFFFFFFF
     tbl = _CRC32C_TABLE
     mv = memoryview(data)

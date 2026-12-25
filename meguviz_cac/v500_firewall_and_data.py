@@ -3959,6 +3959,7 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
         skip_vision: bool = False,
         skip_audio: bool = False,
         anchor_start_zero: bool = False,
+        gpu_audio_aug: bool = False,
     ) -> None:
         self.shards_roots = shards_roots
         self.win_sec = int(win_sec)
@@ -3977,6 +3978,7 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
         self.skip_vision = bool(skip_vision)
         self.skip_audio = bool(skip_audio)
         self.anchor_start_zero = bool(anchor_start_zero)
+        self.gpu_audio_aug = bool(gpu_audio_aug)
         self._idx: Optional[TarShardIndexV500] = None
         self._backfill: Optional[Dict[str, Dict[str, Any]]] = None
 
@@ -4038,9 +4040,10 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
             is_real_aud = 0.0
         else:
             wav_np, is_real_aud = tidx.read_audio_16k(bv, cid=cid, start_sec=aud_start, dur_sec=actual_dur)
-            if self.training and is_real_aud > 0.5:
-                wav_np, _aug_name = apply_pre_agc_waveform_aug_v500(wav_np, rng=rng, p_clean=0.55)
-            wav_np = apply_causal_agc_v500(wav_np, route_key=(bv, cid, AUDIO_SAMPLE_RATE, 1, 0, 0))
+            if not self.gpu_audio_aug:
+                if self.training and is_real_aud > 0.5:
+                    wav_np, _aug_name = apply_pre_agc_waveform_aug_v500(wav_np, rng=rng, p_clean=0.55)
+                wav_np = apply_causal_agc_v500(wav_np, route_key=(bv, cid, AUDIO_SAMPLE_RATE, 1, 0, 0))
 
         # Resolve `vshot_meta`: record -> backfill -> tar `meta.json` (skipped when `skip_vision=True` for M2a audio!)
         if self.skip_vision:

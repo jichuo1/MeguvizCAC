@@ -2103,6 +2103,7 @@ def _build_real_or_smoke_bundle(
             skip_vision=(stg_req == "m2a-audio"),
             skip_audio=(stg_req == "m2b-vision"),
             anchor_start_zero=(stg_req == "m2a-audio"),
+            gpu_audio_aug=True,
         )
         if not cal_fit_vids:
             raise ValueError(
@@ -2115,6 +2116,7 @@ def _build_real_or_smoke_bundle(
             video_meta_backfill_path=args.video_meta_backfill,
             engram_prime_mod=cfg.engram_prime_mod,
             skip_audio=(stg_req == "m2b-vision"),
+            gpu_audio_aug=True,
         )
         # Pre-warm fork-safe TarShardIndexV500 ONCE in parent for video stages (zero N-worker rescan!)
         if stg_req not in ("stage0-pretrain", "m1-text", "m4b-calib-meta"):
