@@ -1403,7 +1403,7 @@ class OnlineDualVisionTeacherV500:
         assert self._radio_model is not None and self._siglip_model is not None
         dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
         x = raw_rgb_bchw.to(device=self.device, dtype=torch.float32)
-        if float(x.max().item()) > 1.5:
+        if float(x.max().item()) > 10.0:
             x = x / 255.0
         x = x.clamp(0.0, 1.0)
         if int(x.shape[-2]) != h or int(x.shape[-1]) != w:

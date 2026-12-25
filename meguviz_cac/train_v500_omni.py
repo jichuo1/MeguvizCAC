@@ -2520,13 +2520,21 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 frames = ob["vis_images"].to(device, dtype=torch.float32)
                 Bv, Fv, Cv, Hv, Wv = frames.shape
                 flat = frames.reshape(Bv * Fv, Cv, Hv, Wv)
+                if "vis_frame_mask" in ob and isinstance(ob["vis_frame_mask"], torch.Tensor):
+                    vmask = ob["vis_frame_mask"].to(device).reshape(-1) > 0.5
+                    if int(vmask.sum().item()) >= 4:
+                        flat = flat[vmask]
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                     v_out = model.forward_vision(flat)
                 fmap = v_out["fused_map"].float()  # [Bv*Fv, D, Hf, Wf]
                 fmap_hwc = fmap.permute(0, 2, 3, 1)
                 stu_r = irepa_radio_proj(fmap_hwc).float()
                 stu_s = irepa_siglip_proj(fmap_hwc).float()
-                t_out = vis_teacher.forward_targets(flat, (Hv, Wv))
+                # Un-normalize ImageNet frames -> true [0, 1] RGB for C-RADIOv4 & SigLIP2-NaFlex!
+                im_mean = flat.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+                im_std = flat.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+                flat_rgb = (flat * im_std + im_mean).clamp(0.0, 1.0)
+                t_out = vis_teacher.forward_targets(flat_rgb, (Hv, Wv))
                 tr_sp = t_out["radio_spatial"].to(device, dtype=torch.float32)
                 ts_sp = t_out["siglip_spatial"].to(device, dtype=torch.float32)
                 if stu_r.shape[1:3] != tr_sp.shape[1:3]:
@@ -2543,7 +2551,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 else:
                     l_svvp = loss_v.new_tensor(0.0)
                 loss_tot = loss_v + 0.05 * l_svvp
-                # V1-320 <- V2-384.detach() multi-resolution self-distillation (non-smoke)
+                # V1-320 <- V2-384.detach() scale-invariant cosine self-distillation (zero radial blowup!)
                 if (not args.smoke_test) and Hv >= 64 and Wv >= 64:
                     lo_hw = (max(32, (Hv * 5 // 6) // 32 * 32), max(32, (Wv * 5 // 6) // 32 * 32))
                     flat_lo = F.interpolate(flat, size=lo_hw, mode="bilinear", align_corners=False)
@@ -2551,7 +2559,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         v_lo = model.forward_vision(flat_lo)["vis_tok"].float()
                     v_hi = v_out["vis_tok"].float().detach()
                     if v_lo.shape == v_hi.shape:
-                        loss_tot = loss_tot + 0.25 * F.smooth_l1_loss(v_lo, v_hi)
+                        loss_tot = loss_tot + 0.25 * (1.0 - F.cosine_similarity(v_lo, v_hi, dim=-1).mean())
                 (scaler.scale(loss_tot) if scaler else loss_tot).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
                 last_loss = float(loss_v.detach().item())
