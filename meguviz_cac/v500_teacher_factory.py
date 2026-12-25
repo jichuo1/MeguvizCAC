@@ -2641,15 +2641,26 @@ def _execute_offline_mode_shards(
             ced_local = CedBaseLocalV500().to(device).eval()
 
             def _qwen_audio_hidden(wav_1d: np.ndarray) -> np.ndarray:
-                inputs = proc(audios=wav_1d, sampling_rate=AUDIO_SAMPLE_RATE, return_tensors="pt")
+                fe = getattr(proc, "feature_extractor", proc)
+                try:
+                    inputs = fe(wav_1d, sampling_rate=AUDIO_SAMPLE_RATE, return_tensors="pt", return_attention_mask=True)
+                except TypeError:
+                    inputs = proc(audios=wav_1d, sampling_rate=AUDIO_SAMPLE_RATE, return_tensors="pt")
                 inputs = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
                 with torch.no_grad():
-                    if hasattr(tea_m, "audio_tower") and "input_features" in inputs:
-                        inp_f = inputs["input_features"].to(dtype=next(tea_m.audio_tower.parameters()).dtype)
-                        out_h = tea_m.audio_tower(inp_f)
-                    elif hasattr(tea_m, "thinker") and hasattr(tea_m.thinker, "audio_tower") and "input_features" in inputs:
-                        inp_f = inputs["input_features"].to(dtype=next(tea_m.thinker.audio_tower.parameters()).dtype)
-                        out_h = tea_m.thinker.audio_tower(inp_f)
+                    at = getattr(tea_m, "audio_tower", None) or (
+                        getattr(tea_m.thinker, "audio_tower", None) if hasattr(tea_m, "thinker") else None
+                    )
+                    if at is not None and "input_features" in inputs:
+                        inp_f = inputs["input_features"].to(dtype=next(at.parameters()).dtype)
+                        at_params = inspect.signature(at.forward).parameters
+                        if "input_features_mask" in at_params:
+                            am = inputs.get("attention_mask", inputs.get("feature_attention_mask"))
+                            if am is None:
+                                am = torch.ones((inp_f.shape[0], inp_f.shape[-1]), device=device, dtype=torch.int32)
+                            out_h = at(input_features=inp_f, input_features_mask=am)
+                        else:
+                            out_h = at(inp_f)
                     else:
                         out_h = tea_m(**inputs)
                     hs = out_h.last_hidden_state if hasattr(out_h, "last_hidden_state") else out_h[0]
