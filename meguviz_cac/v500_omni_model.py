@@ -327,6 +327,10 @@ class QLoraLinearV500(nn.Module):
         self.w_eff = None
         return True
 
+    def _eff_weight(self) -> torch.Tensor:
+        """Return STE W8 fake-quantized base weight for TensorLeap PreLnVarlenBridge during QAT."""
+        return _fake_quant_w8(self.weight, self.quant_mode, self.gs) if self.qat_active else self.weight
+
     def effective_weight(self, dtype: torch.dtype, *, use_lora: Optional[bool] = None) -> torch.Tensor:
         w = _fake_quant_w8(self.weight, self.quant_mode, self.gs) if self.qat_active else self.weight
         apply_lora = self.lora_enabled if use_lora is None else bool(use_lora)

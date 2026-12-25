@@ -1890,8 +1890,16 @@ def _run_lardo_and_guarded_qat(
 
     set_v500_qat_mode(model, True, codec_map=filtered_map or None)
     model.train()
-    for st in range(1, max(1, int(qat_steps)) + 1):
-        step_fn(st)
+    n_q = max(1, int(qat_steps))
+    t_q0 = time.perf_counter()
+    q_log = max(1, min(50, n_q // 6))
+    for st in range(1, n_q + 1):
+        ql = step_fn(st)
+        if n_q >= 10 and (st == 1 or st % q_log == 0 or st == n_q):
+            dt = max(1e-3, time.perf_counter() - t_q0)
+            sps = st / dt
+            eta_m = (n_q - st) / max(sps, 1e-6) / 60.0
+            print(f"[qat:{stage_name}] step {st}/{n_q} | loss={float(ql):.4f} | pre_sel={pre_qat_sel:.5f} | {sps:.2f} st/s | ETA={eta_m:.1f}m", flush=True)
     set_v500_qat_mode(model, False)
 
     # Real MGVZ12-A v2.1 roundtrip check before accepting QAT (§5.3 / L13)
@@ -1912,6 +1920,7 @@ def _run_lardo_and_guarded_qat(
         model.load_state_dict(pre_qat_sd, strict=True)
         _invalidate_model_caches(model)
     del post_qat_rt, pre_qat_sd
+    print(f"[qat:{stage_name}] DONE | pre_qat_fit_sel={pre_qat_sel:.5f} | post_qat_fit_sel={post_qat_sel:.5f} | qat_adopted={qat_adopted}", flush=True)
     return {
         "stage": stage_name,
         "master_path": str(master_path),
@@ -2235,7 +2244,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             receipt["resumed_from_step"] = int(restored.get("step", 0))
             spine_sha = str(restored.get("spine_sha256", spine_sha))
 
-    n_steps = 2 if args.smoke_test else max(1, int(args.steps))
+    n_steps = 2 if args.smoke_test else max(0, int(args.steps))
     n_qat = 1 if args.smoke_test else max(1, int(args.qat_steps))
 
     # Pre-allocated snapshot pool (reused across same-basin Soup forks, zero alloc)
@@ -2358,7 +2367,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             zca_info = model.fit_and_set_shrinkage_zca(shrinkage_lambda=0.05)
             spine_sha = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",))
             receipt["stages"][st_name] = {
-                "best_step": best_step, "best_sel": round(best_sel, 6), "opt": opt_info,
+                "best_step": best_step,
+                "best_sel": round(best_sel, 6) if math.isfinite(best_sel) else round(float(qat_rep["pre_qat_fit_sel"]), 6),
+                "opt": opt_info,
                 "qat": qat_rep, "zca": zca_info, "metrics": last_m_t, "spine_sha256": spine_sha,
             }
 
