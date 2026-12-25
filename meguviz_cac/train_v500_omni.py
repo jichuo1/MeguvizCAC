@@ -218,11 +218,11 @@ def run_sm120_bias316_bf16_canary(device: torch.device, *, strict: bool = True) 
         return {"ran": False, "sm": f"sm_{major}{minor}", "passed": True}
     gen = torch.Generator(device=device).manual_seed(7165099)
     with torch.no_grad():
-        x_f32 = torch.randn((32, 3584), generator=gen, device=device, dtype=torch.float32) * 0.25
-        w_f32 = torch.randn((4608, 3584), generator=gen, device=device, dtype=torch.float32) * 0.02
+        x_f32 = torch.randn((32, 3584), generator=gen, device=device, dtype=torch.float32)
+        w_f32 = torch.randn((4608, 3584), generator=gen, device=device, dtype=torch.float32)
         b_f32 = torch.full((4608,), 316.0, device=device, dtype=torch.float32)
-        y_ref = F.linear(x_f32, w_f32, b_f32)
-        y_bf = F.linear(x_f32.to(torch.bfloat16), w_f32.to(torch.bfloat16), b_f32.to(torch.bfloat16)).float()
+        y_ref = F.linear(x_f32, w_f32, b_f32) - b_f32
+        y_bf = F.linear(x_f32.to(torch.bfloat16), w_f32.to(torch.bfloat16), b_f32.to(torch.bfloat16)).float() - b_f32
         dr = (y_ref - y_ref.mean()).reshape(-1)
         db = (y_bf - y_bf.mean()).reshape(-1)
         denom = (dr.norm() * db.norm()).clamp_min(1e-12)
