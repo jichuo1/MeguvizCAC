@@ -1303,7 +1303,7 @@ def compute_irepa_spatial_loss_v500(
         cos = F.cosine_similarity(sc, tc, dim=-1).mean()
         s_std = sc.std(dim=1, unbiased=False).clamp_min(1e-5)
         t_std = tc.std(dim=1, unbiased=False).clamp_min(1e-5)
-        var_pen = F.smooth_l1_loss(s_std, t_std)
+        var_pen = F.smooth_l1_loss(torch.log1p(s_std), torch.log1p(t_std))
         return (1.0 - cos) + float(gamma) * var_pen
 
     return 0.5 * (_one_head(stu_radio_map, tea_radio_map) + _one_head(stu_siglip_map, tea_siglip_map))

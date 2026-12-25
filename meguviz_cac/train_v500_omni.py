@@ -655,10 +655,19 @@ def _optimizer_step_with_guards(
         _invalidate_model_caches(model)
         return float(out_gn[0].item()) if (out_gn is not None and out_gn.numel() >= 1) else 0.0
 
+    all_opt_params = [
+        p for g in opt.param_groups for p in g.get("params", ())
+        if isinstance(p, torch.Tensor) and p.requires_grad and p.grad is not None
+    ]
     grad_norm = float(torch.nn.utils.clip_grad_norm_(
-        [p for p in model.parameters() if p.requires_grad and p.grad is not None],
+        all_opt_params,
         max_norm=float(max_grad_norm),
-    ).item())
+    ).item()) if all_opt_params else 0.0
+    if not math.isfinite(grad_norm):
+        opt.zero_grad(set_to_none=True)
+        if scaler is not None:
+            scaler.update()
+        return grad_norm
     if scaler is not None:
         scaler.step(opt)
         scaler.update()
@@ -2484,11 +2493,20 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             # Standalone local channel-last iREPA 1152-d projectors (outside model per #621 §1 / #624 §1)
             irepa_radio_proj = nn.Linear(cfg.dim, 1152, bias=False).to(device)
             irepa_siglip_proj = nn.Linear(cfg.dim, 1152, bias=False).to(device)
-            opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.8, weight_decay=0.01)
+            m2b_peak_lr = args.lr * 0.8
+            opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=m2b_peak_lr, weight_decay=0.01)
             opt.add_param_group({
                 "params": list(irepa_radio_proj.parameters()) + list(irepa_siglip_proj.parameters()),
-                "lr": args.lr * 0.8, "base_lr": args.lr * 0.8, "weight_decay": 0.0,
+                "lr": m2b_peak_lr, "base_lr": m2b_peak_lr, "weight_decay": 0.01,
             })
+            w_m2b = max(1, n_steps // 10)
+            st_m2b = max(1, n_steps // 2)
+            dc_m2b = max(1, n_steps - w_m2b - st_m2b)
+            wsd_m2b = WsdLrScheduleV500(m2b_peak_lr, m2b_peak_lr * 0.05, w_m2b, st_m2b, dc_m2b, decay_kind="cosine")
+            snap_m2b = PreallocatedSnapshotPoolV500(model, max_slots=1)
+            best_m2b_ema = float("inf")
+            best_m2b_step = 0
+            ema_irepa: Optional[float] = None
             model.train()
             irepa_radio_proj.train()
             irepa_siglip_proj.train()
@@ -2496,6 +2514,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             t_m2b = time.perf_counter()
             log_every = max(1, min(50, n_steps // 10))
             for s in range(1, n_steps + 1):
+                _set_optimizer_lr_ratio(opt, wsd_m2b.lr_at(s) / max(m2b_peak_lr, 1e-12))
                 opt.zero_grad(set_to_none=True)
                 ob = o_train_cyc.next_batch()
                 frames = ob["vis_images"].to(device, dtype=torch.float32)
@@ -2537,12 +2556,23 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
                 last_loss = float(loss_v.detach().item())
                 last_svvp = float(l_svvp.detach().item())
+                if math.isfinite(last_loss):
+                    ema_irepa = last_loss if ema_irepa is None else (0.95 * ema_irepa + 0.05 * last_loss)
+                    if (s >= min_save_step or s == n_steps) and (s % 50 == 0 or s == n_steps) and ema_irepa < best_m2b_ema:
+                        best_m2b_ema = ema_irepa
+                        best_m2b_step = s
+                        snap_m2b.save_into(0, model, tag="m2b_best", step=s, score=-ema_irepa)
                 if (not args.smoke_test) and (s == 1 or s % log_every == 0 or s == n_steps):
                     dt = max(1e-3, time.perf_counter() - t_m2b)
                     sps = s / dt
                     eta_m = (n_steps - s) / max(sps, 1e-6) / 60.0
                     vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
-                    print(f"[m2b-vision] step {s}/{n_steps} | irepa={last_loss:.4f} svvp={last_svvp:.4f} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
+                    print(f"[m2b-vision] step {s}/{n_steps} | irepa={last_loss:.4f} ema={ema_irepa or last_loss:.4f} svvp={last_svvp:.4f} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
+            m2b_rolled_back = False
+            if snap_m2b.valid_indices() and ema_irepa is not None and ema_irepa > best_m2b_ema * 1.15:
+                snap_m2b.apply_soup(model, [(0, 1.0)], only_trainable=True)
+                m2b_rolled_back = True
+                print(f"[m2b-vision] Guard restored best snapshot from step {best_m2b_step} (best_ema={best_m2b_ema:.4f} vs final_ema={ema_irepa:.4f})", flush=True)
             # Mandatory two-stage FP32 QARepVGG BN-fold under NVIDIA_TF32_OVERRIDE=0
             with _tf32_disabled_scope():
                 model.eval()
@@ -2558,7 +2588,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 n_bn = sum(1 for mod in model.b4_vis.modules() if isinstance(mod, nn.BatchNorm2d))
                 assert fold_diff < 1e-5 and n_bn == 0, f"QARepVGG fold failed: diff={fold_diff}, n_bn={n_bn}"
             receipt["stages"][st_name] = {
-                "irepa_loss": round(last_loss, 6), "svvp_ortho": round(last_svvp, 6),
+                "irepa_loss": round(last_loss, 6), "best_irepa_ema": round(best_m2b_ema, 6) if math.isfinite(best_m2b_ema) else None,
+                "best_step": best_m2b_step, "rolled_back": m2b_rolled_back, "svvp_ortho": round(last_svvp, 6),
                 "bn_fold_diff": round(fold_diff, 8), "residual_bn": n_bn,
                 "opt": opt_info, "dead_init": _check_dead_init_v500(model, ("b4_vis",)),
             }
@@ -2582,8 +2613,13 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     p.requires_grad_(True)
             # Standalone local CoT 256-d projector (outside model per #621 §1)
             cot_proj = nn.Linear(cfg.dim, 256, bias=False).to(device)
-            opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.5, weight_decay=0.01)
-            opt.add_param_group({"params": list(cot_proj.parameters()), "lr": args.lr * 0.5, "base_lr": args.lr * 0.5, "weight_decay": 0.0})
+            m3a_peak_lr = args.lr * 0.5
+            opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=m3a_peak_lr, weight_decay=0.01)
+            opt.add_param_group({"params": list(cot_proj.parameters()), "lr": m3a_peak_lr, "base_lr": m3a_peak_lr, "weight_decay": 0.01})
+            w_m3a = max(1, n_steps // 10)
+            st_m3a = max(1, n_steps // 2)
+            dc_m3a = max(1, n_steps - w_m3a - st_m3a)
+            wsd_m3a = WsdLrScheduleV500(m3a_peak_lr, m3a_peak_lr * 0.05, w_m3a, st_m3a, dc_m3a, decay_kind="cosine")
             m3a_best_sel = float("-inf")
             m3a_best_step = 0
             snap_m3a = PreallocatedSnapshotPoolV500(model, max_slots=2)
@@ -2593,6 +2629,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             t_m3a = time.perf_counter()
             log_every = max(1, min(50, n_steps // 10))
             for s in range(1, n_steps + 1):
+                _set_optimizer_lr_ratio(opt, wsd_m3a.lr_at(s) / max(m3a_peak_lr, 1e-12))
                 opt.zero_grad(set_to_none=True)
                 ob = o_train_cyc.next_batch()
                 wb = _move_omni_batch_for_model(ob, device)
@@ -2709,12 +2746,18 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             pre_spine = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",))
             pre_b234 = _state_dict_prefix_sha256(model, ("b2_aud", "b3_omni_tmp", "b4_vis"))
             freeze_prefixes(model, ("b0_r0", "b1_text", "b2_aud", "b3_omni_tmp", "b4_vis"), ("b5_sys2",))
-            opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.5, weight_decay=0.01)
+            s2_peak_lr = args.lr * 0.5
+            opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=s2_peak_lr, weight_decay=0.01)
+            w_s2 = max(1, n_steps // 10)
+            st_s2 = max(1, n_steps // 2)
+            dc_s2 = max(1, n_steps - w_s2 - st_s2)
+            wsd_s2 = WsdLrScheduleV500(s2_peak_lr, s2_peak_lr * 0.05, w_s2, st_s2, dc_s2, decay_kind="cosine")
             model.train()
             last_sys2 = 0.0
             t_s2 = time.perf_counter()
             log_every_s2 = max(1, min(50, n_steps // 10))
             for s in range(1, n_steps + 1):
+                _set_optimizer_lr_ratio(opt, wsd_s2.lr_at(s) / max(s2_peak_lr, 1e-12))
                 opt.zero_grad(set_to_none=True)
                 ob = o_train_cyc.next_batch()
                 wb = _move_omni_batch_for_model(ob, device)
