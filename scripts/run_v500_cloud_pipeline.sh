@@ -10,21 +10,38 @@ set -euo pipefail
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 WORK_DIR="${WORK_DIR:-${REPO_DIR}/work_v500}"
 SHARDS_DIR="${SHARDS_DIR:-${WORK_DIR}/shards_v405}"
-SPLITS_JSON="${SPLITS_JSON:-${WORK_DIR}/splits_v500.json}"
-TEACHER_CACHE_DIR="${TEACHER_CACHE_DIR:-${WORK_DIR}/teacher_cache_v500}"
 ASSETS_DIR="${ASSETS_DIR:-${WORK_DIR}/assets_v500}"
+SPLITS_JSON="${SPLITS_JSON:-${ASSETS_DIR}/curated_splits_v500_clean.json.gz}"
+VOCAB_JSON="${VOCAB_JSON:-${ASSETS_DIR}/bili_zero_unk_wp_v500_12k.json}"
+CHARLM_BIN="${CHARLM_BIN:-${ASSETS_DIR}/charlm_v500.bin}"
+VIDEO_META_BACKFILL="${VIDEO_META_BACKFILL:-${ASSETS_DIR}/v500_all_video_metadata_backfill.jsonl.gz}"
+TEXT_V320_DIR="${TEXT_V320_DIR:-${WORK_DIR}/text_v320}"
+TEXT_TRAIN_JSONL="${TEXT_TRAIN_JSONL:-${TEXT_V320_DIR}/v320_master_train_512k_clean.jsonl.gz}"
+TEXT_CAL_JSONL="${TEXT_CAL_JSONL:-${TEXT_V320_DIR}/v320_cal_clean.jsonl.gz}"
+TEXT_CF_JSONL="${TEXT_CF_JSONL:-${ASSETS_DIR}/text_v320/v320_cf.jsonl.gz}"
+TEXT_META_JSONL="${TEXT_META_JSONL:-${ASSETS_DIR}/text_v320/v320_meta.jsonl.gz}"
+TEACHER_CACHE_DIR="${TEACHER_CACHE_DIR:-${WORK_DIR}/teacher_cache_v500}"
 OUT_BUNDLE_DIR="${OUT_BUNDLE_DIR:-${WORK_DIR}/release_v500}"
 CALIB_OOF_NPZ="${CALIB_OOF_NPZ:-}"
 CAL_CERT_JSON="${CAL_CERT_JSON:-}"
 CACBENCH_SRC="${CACBENCH_SRC:-}"
+MAX_EVAL_ITEMS="${MAX_EVAL_ITEMS:-0}"
+EVAL_EVERY="${EVAL_EVERY:-500}"
+NUM_WORKERS="${NUM_WORKERS:-0}"
 SENTINEL_DIR="${WORK_DIR}/sentinels"
 SHM_STAGE_DIR="/dev/shm/mvz_v500_stage"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 VENV_QWEN3ASR="${VENV_QWEN3ASR:-${WORK_DIR}/venvs/qwen3asr}"
 VENV_FIRERED="${VENV_FIRERED:-${WORK_DIR}/venvs/firered}"
+MMBERT_DIR="${MMBERT_DIR:-${ASSETS_DIR}/models/mmbert_small}"
+RADIO_V4_DIR="${RADIO_V4_DIR:-${ASSETS_DIR}/models/c_radio_v4}"
+SIGLIP2_DIR="${SIGLIP2_DIR:-${ASSETS_DIR}/models/siglip2_so400m}"
+COT_EMBEDDER_DIR="${COT_EMBEDDER_DIR:-${ASSETS_DIR}/models/cot_embedder}"
+VAD_MODEL_DIR="${VAD_MODEL_DIR:-${ASSETS_DIR}/models/firered_vad}"
 QWEN3_ASR_DIR="${QWEN3_ASR_DIR:-${ASSETS_DIR}/models/qwen3_asr_1p7b}"
 FIRERED_ASR_DIR="${FIRERED_ASR_DIR:-${ASSETS_DIR}/models/fireredasr2_aed}"
+FIRERED_ENCODER_MODULE="${FIRERED_ENCODER_MODULE:-}"
 PPOCR_DIR="${PPOCR_DIR:-${ASSETS_DIR}/models/ppocr_v6}"
 QWEN35_FP8_DIR="${QWEN35_FP8_DIR:-${ASSETS_DIR}/models/qwen35_35b_a3b_fp8}"
 QWEN3_OMNI_DIR="${QWEN3_OMNI_DIR:-${ASSETS_DIR}/models/qwen3_omni_30b_a3b}"
@@ -97,6 +114,22 @@ while [[ $# -gt 0 ]]; do
     --work-dir) WORK_DIR="$2"; SENTINEL_DIR="${WORK_DIR}/sentinels"; mkdir -p "${WORK_DIR}" "${SENTINEL_DIR}"; shift 2 ;;
     --shards-dir) SHARDS_DIR="$2"; shift 2 ;;
     --splits-json) SPLITS_JSON="$2"; shift 2 ;;
+    --vocab-path) VOCAB_JSON="$2"; shift 2 ;;
+    --charlm-path) CHARLM_BIN="$2"; shift 2 ;;
+    --video-meta-backfill) VIDEO_META_BACKFILL="$2"; shift 2 ;;
+    --text-train-jsonl) TEXT_TRAIN_JSONL="$2"; shift 2 ;;
+    --text-cal-jsonl) TEXT_CAL_JSONL="$2"; shift 2 ;;
+    --text-cf-jsonl) TEXT_CF_JSONL="$2"; shift 2 ;;
+    --text-meta-jsonl) TEXT_META_JSONL="$2"; shift 2 ;;
+    --mmbert-dir) MMBERT_DIR="$2"; shift 2 ;;
+    --radio-v4-dir) RADIO_V4_DIR="$2"; shift 2 ;;
+    --siglip2-dir) SIGLIP2_DIR="$2"; shift 2 ;;
+    --cot-embedder-dir) COT_EMBEDDER_DIR="$2"; shift 2 ;;
+    --vad-model-dir) VAD_MODEL_DIR="$2"; shift 2 ;;
+    --firered-encoder-module) FIRERED_ENCODER_MODULE="$2"; shift 2 ;;
+    --eval-every) EVAL_EVERY="$2"; shift 2 ;;
+    --num-workers) NUM_WORKERS="$2"; shift 2 ;;
+    --max-eval-items) MAX_EVAL_ITEMS="$2"; shift 2 ;;
     --teacher-cache-dir) TEACHER_CACHE_DIR="$2"; shift 2 ;;
     --out-bundle-dir) OUT_BUNDLE_DIR="$2"; shift 2 ;;
     --calib-oof-npz) CALIB_OOF_NPZ="$2"; shift 2 ;;
@@ -112,7 +145,23 @@ while [[ $# -gt 0 ]]; do
 Usage: scripts/run_v500_cloud_pipeline.sh [options]
   --work-dir DIR            Working root (default: <repo>/work_v500)
   --shards-dir DIR          v4.0.5 tar shard root
-  --splits-json FILE        G0-verified splits JSON
+  --splits-json FILE        G0-verified splits (.json or .json.gz)
+  --vocab-path FILE         bili_zero_unk_wp_v500_12k.json
+  --charlm-path FILE        charlm_v500.bin (MGLM140)
+  --video-meta-backfill F   v500_all_video_metadata_backfill.jsonl.gz
+  --text-train-jsonl FILE   v320 master train .jsonl.gz
+  --text-cal-jsonl FILE     v320 cal .jsonl.gz (strictly fit/cert split by role)
+  --text-cf-jsonl FILE      Optional counterfactual text .jsonl.gz
+  --text-meta-jsonl FILE    Optional text meta .jsonl.gz
+  --mmbert-dir DIR          Offline jhu-clsp/mmBERT-small directory
+  --radio-v4-dir DIR        Offline C-RADIOv4 directory
+  --siglip2-dir DIR         Offline SigLIP2 SO400M directory
+  --cot-embedder-dir DIR    Offline semantic embedder for M3 256-d CoT
+  --vad-model-dir DIR       Optional offline FireRedVAD model path
+  --firered-encoder-module M Optional pkg.mod:factory for real FireRedASR2 encoder
+  --eval-every N            Periodic cal_fit evaluation interval (default: 500)
+  --num-workers N           DataLoader worker count (default: 0)
+  --max-eval-items N        Optional cap for final eval items (default: 0 = all)
   --teacher-cache-dir DIR   Teacher cache root
   --out-bundle-dir DIR      Output bundle & eval directory
   --calib-oof-npz FILE      Real OOF/calibration .npz required for non-smoke m4b-calib-meta
@@ -278,6 +327,21 @@ PY
   run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.train_v500_omni --smoke-test
   run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.eval_v500_comprehensive --smoke-test
 
+  # Fail-fast offline asset & runtime dependency checks before full cloud run (#638 §4)
+  if [[ "${DRY_RUN}" != "1" && "${SMOKE_ONLY}" != "1" ]]; then
+    for req_f in "${VOCAB_JSON}" "${CHARLM_BIN}" "${SPLITS_JSON}" "${VIDEO_META_BACKFILL}" "${TEXT_TRAIN_JSONL}" "${TEXT_CAL_JSONL}"; do
+      [[ -f "${req_f}" ]] || die "Missing required offline asset: ${req_f}"
+    done
+    command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg binary not found in PATH (needed for audio fallback)"
+    "${PYTHON_BIN}" -c "import PIL, av" >/dev/null 2>&1 || die "Missing required Python packages: Pillow (PIL) / PyAV (av)"
+    if [[ "${SKIP_TEACHERS}" != "1" ]]; then
+      "${PYTHON_BIN}" -c "import rapidocr, vllm" >/dev/null 2>&1 || die "Missing teacher packages (rapidocr / vllm); set SKIP_TEACHERS=1 if pre-cached"
+      if [[ -z "${FIRERED_ENCODER_MODULE}" ]]; then
+        log "WARN: FIRERED_ENCODER_MODULE unset; relying on built-in fireredasr2 loader inside v500_teacher_factory"
+      fi
+    fi
+  fi
+
   mark_done "step0_verify"
 }
 
@@ -338,8 +402,14 @@ run_teachers() {
     local gpu_min="${GPU_CC#*.}"
     local gpu_gib="$(( (GPU_MEM_MIB + 512) / 1024 ))"
     log "M2a 2-venv runner: qwen3asr='${PY_QWEN}' firered='${PY_FIRERED}'"
+    local -a t_meta_arg=()
+    [[ -f "${VIDEO_META_BACKFILL}" ]] && t_meta_arg+=(--video-meta-backfill "${VIDEO_META_BACKFILL}")
+    local -a fr_mod_arg=()
+    [[ -n "${FIRERED_ENCODER_MODULE}" ]] && fr_mod_arg+=(--firered-encoder-module "${FIRERED_ENCODER_MODULE}")
     run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PY_QWEN}" -m meguviz_cac.v500_teacher_factory \
       --mode m2a-qwen3asr --shards-dir "${SHARDS_DIR}" --splits-json "${SPLITS_JSON}" \
+      --vocab-path "${VOCAB_JSON}" ${t_meta_arg[@]+"${t_meta_arg[@]}"} \
+      --vad-model-path "${VAD_MODEL_DIR}" \
       --model-path "${QWEN3_ASR_DIR}" \
       --vram-gib "${gpu_gib}" --sm-major "${gpu_maj}" --sm-minor "${gpu_min}" \
       --out-dir "${TEACHER_CACHE_DIR}/m2a_qwen3asr"
@@ -347,7 +417,9 @@ run_teachers() {
 
     run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PY_FIRERED}" -m meguviz_cac.v500_teacher_factory \
       --mode m2a-firered --shards-dir "${SHARDS_DIR}" --splits-json "${SPLITS_JSON}" \
+      --vocab-path "${VOCAB_JSON}" ${t_meta_arg[@]+"${t_meta_arg[@]}"} \
       --model-path "${FIRERED_ASR_DIR}" \
+      ${fr_mod_arg[@]+"${fr_mod_arg[@]}"} \
       --vram-gib "${gpu_gib}" --sm-major "${gpu_maj}" --sm-minor "${gpu_min}" \
       --out-dir "${TEACHER_CACHE_DIR}/m2a_firered"
     clean_shm_stage "m2a-firered"
@@ -357,23 +429,28 @@ run_teachers() {
   local gpu_maj="${GPU_CC%%.*}"
   local gpu_min="${GPU_CC#*.}"
   local gpu_gib="$(( (GPU_MEM_MIB + 512) / 1024 ))"
+  local -a t_meta_arg=()
+  [[ -f "${VIDEO_META_BACKFILL}" ]] && t_meta_arg+=(--video-meta-backfill "${VIDEO_META_BACKFILL}")
   for tstage in m0-ocr m3-qwen35-fp8 m3-omni m3-gemma4; do
     if stage_done "teacher_${tstage}"; then
       continue
     fi
     local t_subdir="${tstage//-/_}"
     local t_model=""
+    local -a t_extra_args=()
     case "${tstage}" in
       m0-ocr) t_model="${PPOCR_DIR}" ;;
-      m3-qwen35-fp8) t_model="${QWEN35_FP8_DIR}" ;;
-      m3-omni) t_model="${QWEN3_OMNI_DIR}" ;;
-      m3-gemma4) t_model="${GEMMA4_DIR}" ;;
+      m3-qwen35-fp8) t_model="${QWEN35_FP8_DIR}"; t_extra_args+=(--cot-embedder-path "${COT_EMBEDDER_DIR}") ;;
+      m3-omni) t_model="${QWEN3_OMNI_DIR}"; t_extra_args+=(--cot-embedder-path "${COT_EMBEDDER_DIR}") ;;
+      m3-gemma4) t_model="${GEMMA4_DIR}"; t_extra_args+=(--cot-embedder-path "${COT_EMBEDDER_DIR}") ;;
     esac
     run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.v500_teacher_factory \
       --mode "${tstage}" --shards-dir "${SHARDS_DIR}" --splits-json "${SPLITS_JSON}" \
+      --vocab-path "${VOCAB_JSON}" ${t_meta_arg[@]+"${t_meta_arg[@]}"} \
       --model-path "${t_model}" \
       --vram-gib "${gpu_gib}" --sm-major "${gpu_maj}" --sm-minor "${gpu_min}" \
-      --out-dir "${TEACHER_CACHE_DIR}/${t_subdir}"
+      --out-dir "${TEACHER_CACHE_DIR}/${t_subdir}" \
+      ${t_extra_args[@]+"${t_extra_args[@]}"}
     clean_shm_stage "${tstage}"
     mark_done "teacher_${tstage}"
   done
@@ -396,11 +473,29 @@ run_train_stage() {
   if [[ -n "${INIT_CKPT:-}" && "${stg}" == "stage0-pretrain" ]]; then
     extra_train_args+=(--init-ckpt "${INIT_CKPT}")
   fi
+  if [[ -n "${TEXT_CF_JSONL}" && -f "${TEXT_CF_JSONL}" ]]; then
+    extra_train_args+=(--text-cf-jsonl "${TEXT_CF_JSONL}")
+  fi
+  if [[ -n "${TEXT_META_JSONL}" && -f "${TEXT_META_JSONL}" ]]; then
+    extra_train_args+=(--text-meta-jsonl "${TEXT_META_JSONL}")
+  fi
+  if [[ -f "${VIDEO_META_BACKFILL}" ]]; then
+    extra_train_args+=(--video-meta-backfill "${VIDEO_META_BACKFILL}")
+  fi
   run_cmd env "NVIDIA_TF32_OVERRIDE=${tf32_flag}" "${PYTHON_BIN}" -m meguviz_cac.train_v500_omni \
     --stage "${stg}" \
     --work-dir "${WORK_DIR}" \
     --shards-dir "${SHARDS_DIR}" \
     --splits-json "${SPLITS_JSON}" \
+    --text-train-jsonl "${TEXT_TRAIN_JSONL}" \
+    --text-cal-jsonl "${TEXT_CAL_JSONL}" \
+    --vocab-path "${VOCAB_JSON}" \
+    --charlm-path "${CHARLM_BIN}" \
+    --mmbert-dir "${MMBERT_DIR}" \
+    --radio-v4-dir "${RADIO_V4_DIR}" \
+    --siglip2-dir "${SIGLIP2_DIR}" \
+    --eval-every "${EVAL_EVERY}" \
+    --num-workers "${NUM_WORKERS}" \
     --teacher-cache-dir "${TEACHER_CACHE_DIR}" \
     --out-dir "${OUT_BUNDLE_DIR}" \
     --min-save-step "${MIN_SAVE_STEP}" \
@@ -421,11 +516,16 @@ run_final_eval() {
   local out_json="${OUT_BUNDLE_DIR}/eval_v500_comprehensive.json"
   local -a extra_args=()
   [[ -n "${CAL_CERT_JSON}" ]] && extra_args+=(--cal-cert "${CAL_CERT_JSON}")
+  [[ -n "${TEXT_CAL_JSONL}" && -f "${TEXT_CAL_JSONL}" ]] && extra_args+=(--text-cal-jsonl "${TEXT_CAL_JSONL}")
+  [[ -f "${VIDEO_META_BACKFILL}" ]] && extra_args+=(--video-meta-backfill "${VIDEO_META_BACKFILL}")
   [[ -n "${CACBENCH_SRC}" ]] && extra_args+=(--cacbench-src "${CACBENCH_SRC}")
   run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.eval_v500_comprehensive \
     --zip-path "${zip_path}" \
+    --vocab-path "${VOCAB_JSON}" \
+    --charlm-path "${CHARLM_BIN}" \
     --video-shards-dir "${SHARDS_DIR}" \
     --video-splits-json "${SPLITS_JSON}" \
+    --max-eval-items "${MAX_EVAL_ITEMS}" \
     --backend both \
     --out-json "${out_json}" \
     ${extra_args[@]+"${extra_args[@]}"}

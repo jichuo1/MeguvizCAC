@@ -463,6 +463,7 @@ def _check_g05_engram_and_tl_attrs(spec: Any, model_mod: Any) -> Dict[str, Any]:
         assert tuple(blk.conv_pre_attn.shape) == (cfg_s.dim, 4)
         assert tuple(blk.conv_pre_ffn.shape) == (cfg_s.dim, 4)
     assert tuple(ms.b1_text.skip_layers) == (5,) or len(ms.b1_text.blocks) < 6
+    assert int(ms.b1_text.rope_cos.shape[2]) >= 3072, f"b1_text rope_cos too short for 50Hz TMRoPE (#635.1): {ms.b1_text.rope_cos.shape}"
 
     # Check opt2_full() widths strictly match TensorLeap preln_varlen_bridge.rs (#533/#534/#536)
     cfg_f = spec.V500OmniConfig.opt2_full()
@@ -588,7 +589,42 @@ def _check_g18_cbm_f6_causality(spec: Any, model_mod: Any, tf_mod: Any) -> Dict[
         ov2 = m.forward_omni({"mel": mel, "vis_images": frames_p, "page_input_ids": t_ids[:, :4], "page_attn_mask": t_msk[:, :4], "out_sec": 8}, is_live=True)
         vis_img_diff = float((ov1["cbm14_pre_6"][:, :2] - ov2["cbm14_pre_6"][:, :2]).abs().max().item())
         assert vis_img_diff > 0.0, "forward_omni ignored canonical `vis_images` key!"
-    return {"f6_u32_xor": f6_xor, "pre_vis_xor": vis_xor, "pre_page_xor": page_xor, "cot_x_xor": cot_xor, "causal_diff": causal_diff, "vis_img_diff": round(vis_img_diff, 6)}
+
+        # Wave P1-A locks (#607/#608/#609/#613): LoRA block-3 routing, monotonic mmBERT indices,
+        # isolated Omni-LoRA (u32_xor===0 on pure text vs diff>1e-3 on omni), and ZCA [0..7] zeroing.
+        assert spec.infer_block_id("b1_text.blocks.6.q_proj.lora_a") == 3
+        assert spec.infer_block_id("b1_text.blocks.6.q_proj.weight") == 1
+        assert int(spec.CTC_SPECIAL_PREFIX_LEN) == 8
+        assert tuple(model_mod.MMBERT_12L_SRC_INDICES) == (0, 2, 3, 4, 6, 7, 9, 12, 15, 18, 20, 21)
+        m_lora = model_mod.MeguvizOmniV500Model(cfg_s).eval()
+        m_lora.attach_omni_lora(rank=4, alpha=8.0, freeze_base=True)
+        bt_lora = m_lora.forward_text(t_ids, t_msk, eg_ids, ts20)
+        bo_lora = m_lora.forward_omni({"mel": mel, "vis_images": frames, "page_input_ids": t_ids[:, :4], "page_attn_mask": t_msk[:, :4], "out_sec": 8}, is_live=False)
+        for nm, p in m_lora.b1_text.named_parameters():
+            if ".lora_" in nm:
+                p.data.add_(5.0)
+        bt_lora2 = m_lora.forward_text(t_ids, t_msk, eg_ids, ts20)
+        bo_lora2 = m_lora.forward_omni({"mel": mel, "vis_images": frames, "page_input_ids": t_ids[:, :4], "page_attn_mask": t_msk[:, :4], "out_sec": 8}, is_live=False)
+        lora_text_xor = int(np.bitwise_xor(bt_lora["logit_ai_3"].numpy().view(np.uint32), bt_lora2["logit_ai_3"].numpy().view(np.uint32)).max())
+        lora_omni_diff = float((bo_lora["promo_logit_1hz"] - bo_lora2["promo_logit_1hz"]).abs().max().item())
+        assert lora_text_xor == 0, f"Omni-LoRA leaked into forward_text: u32_xor={lora_text_xor}"
+        assert lora_omni_diff > 1e-3, f"Omni-LoRA had no effect on forward_omni: diff={lora_omni_diff}"
+        if hasattr(m_lora, "fit_and_set_shrinkage_zca") and int(getattr(cfg_s, "cjk_end", 0)) > 8:
+            m_lora.fit_and_set_shrinkage_zca(0.05)
+            for _sub_nm in ("b1_text", "b2_aud", "b4_vis"):
+                _sub = getattr(m_lora, _sub_nm, None)
+                if _sub is not None and hasattr(_sub, "zca_inv_norm_white"):
+                    assert float(_sub.zca_inv_norm_white[:8].abs().max().item()) == 0.0, f"{_sub_nm} ZCA [:8] non-zero!"
+    return {
+        "f6_u32_xor": f6_xor,
+        "pre_vis_xor": vis_xor,
+        "pre_page_xor": page_xor,
+        "cot_x_xor": cot_xor,
+        "causal_diff": causal_diff,
+        "vis_img_diff": round(vis_img_diff, 6),
+        "lora_text_xor": lora_text_xor,
+        "lora_omni_diff": round(lora_omni_diff, 6),
+    }
 
 
 def _check_g20_g21_canon_and_g0(data_mod: Any) -> Dict[str, Any]:
@@ -653,7 +689,21 @@ def _check_g20_g21_canon_and_g0(data_mod: Any) -> Dict[str, Any]:
         tidx = data_mod.TarShardIndexV500([td], max_open_fds=4)
         assert hasattr(tidx, "_owner_pid") and tidx.read_meta("BV1SHARD00001", cid=42)["cid"] == 42
         tidx.close()
-    return {"g0_purged": 1, "receipt_zero_pii": True, "tar_shard_pid_guard": True}
+
+    # #634 §2: extract_meta_features_v500 must be invariant to label/teacher/tautology keys
+    clean_rec = {"text": "普通测试评论", "duration_sec": 120.0, "reply_count": 5, "has_url": 0}
+    dirty_rec = dict(clean_rec, bsb_segments_json="[{\"start\":10,\"end\":30}]", bsb_full_sponsor=1, sup_tier=1, is_q3=1, has_quoted_ai=1, is_hybrid=1, t_ai_s012=[0.1, 0.8, 0.1], t_pr_s012=[0.1, 0.9, 0.0], is_soft_t2=1, is_targeted_v215=1, live_pinned_promo=1, seed_pinned_promo=1, is_pure_hu_vid=1, is_ood_clean_hu=1, hard_neg=1, is_clean_lbl=1)
+    mc = data_mod.extract_meta_features_v500([clean_rec], head="all")
+    md = data_mod.extract_meta_features_v500([dirty_rec], head="all")
+    for mk in ("meta_x48", "meta_x20", "meta_x37"):
+        assert torch.equal(mc[mk], md[mk]), f"Label/teacher leakage into {mk} (#634.2)!"
+    # #640 §§1-2: unannotated row must have has_pr=0; y_ai=-1 must yield has_ai=0, is_hu_clean=0
+    td_chk = data_mod.TextCommentDatasetV500([{"text": "测试文本一"}, {"text": "测试文本二", "y_ai": -1}])
+    assert float(td_chk[0]["has_pr"].item()) == 0.0, "Unannotated text row defaulted has_pr=1.0 (#640.1)!"
+    if "has_ai" in td_chk[1]:
+        assert float(td_chk[1]["has_ai"].item()) == 0.0, "y_ai=-1 must set has_ai=0.0 (#640.2)!"
+    assert float(td_chk[1]["is_hu_clean"].item()) == 0.0, "y_ai=-1 leaked into is_hu_clean=1.0 (#640.2)!"
+    return {"g0_purged": 1, "receipt_zero_pii": True, "tar_shard_pid_guard": True, "meta_zero_label_leak": True}
 
 
 def _check_g24_ivap_canary_meta(spec: Any, model_mod: Any) -> Dict[str, Any]:
@@ -782,6 +832,87 @@ def _check_g36_g46_ctc_and_decay(spec: Any, model_mod: Any, tf_mod: Any) -> Dict
     return {"rb_kl": round(float(kl.item()), 4), "rb_kl_legacy": round(float(kl_leg.item()), 4), "dw_no_decay": len(dw_ids)}
 
 
+def _extract_argparse_flags(py_path: Path) -> Set[str]:
+    tree = ast.parse(py_path.read_bytes().decode("utf-8"), filename=str(py_path))
+    flags: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
+                    flags.add(arg.value)
+    return flags
+
+
+def _check_sh_cli_flag_parity() -> Dict[str, Any]:
+    if not SH_DELIVERABLE.exists():
+        return {"checked": False}
+    raw_lines = SH_DELIVERABLE.read_bytes().decode("utf-8").splitlines()
+    # Strip heredoc bodies and join backslash continuations
+    logical_cmds: List[str] = []
+    in_heredoc_end: Optional[str] = None
+    buf = ""
+    for line in raw_lines:
+        if in_heredoc_end is not None:
+            if line.strip() == in_heredoc_end:
+                in_heredoc_end = None
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        hd = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", line)
+        if hd:
+            in_heredoc_end = hd.group(1)
+        if line.rstrip().endswith("\\"):
+            buf += line.rstrip()[:-1] + " "
+        else:
+            buf += line
+            logical_cmds.append(buf)
+            buf = ""
+    if buf.strip():
+        logical_cmds.append(buf)
+
+    targets = ("v500_teacher_factory", "train_v500_omni", "eval_v500_comprehensive")
+    known: Dict[str, Set[str]] = {}
+    used: Dict[str, Set[str]] = {}
+    for mod in targets:
+        mp = PKG_DIR / f"{mod}.py"
+        if mp.exists():
+            known[mod] = _extract_argparse_flags(mp)
+            used[mod] = set()
+    fn_to_mod = {
+        "run_teachers": "v500_teacher_factory",
+        "run_train_stage": "train_v500_omni",
+        "run_final_eval": "eval_v500_comprehensive",
+    }
+    fn_open_rx = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
+    cmd_rx = re.compile(r"-m\s+meguviz_cac\.(v500_teacher_factory|train_v500_omni|eval_v500_comprehensive)\b(.*)$")
+    flag_rx = re.compile(r"(?<![A-Za-z0-9_])(--[a-z][a-z0-9-]*)")
+    cur_mod: Optional[str] = None
+    for cmd in logical_cmds:
+        fm = fn_open_rx.match(cmd)
+        if fm:
+            cur_mod = fn_to_mod.get(fm.group(1))
+        elif cmd.strip() == "}":
+            cur_mod = None
+        m = cmd_rx.search(cmd)
+        if m:
+            mod, tail = m.group(1), m.group(2)
+            # Trim anything after shell separators
+            tail = re.split(r"\|\||&&|\||;", tail, maxsplit=1)[0]
+            if mod in used:
+                used[mod].update(flag_rx.findall(tail))
+        elif "extra_args+=(" in cmd and cur_mod in used:
+            used[cur_mod].update(flag_rx.findall(cmd))
+
+    missing: Dict[str, List[str]] = {}
+    for mod, uflags in used.items():
+        diff = sorted(uflags - known[mod])
+        if diff:
+            missing[mod] = diff
+    assert not missing, f"CLI flag mismatch (run_v500_cloud_pipeline.sh vs argparse): {missing}"
+    return {"checked": True, "counts": {k: len(v) for k, v in used.items()}, "missing": []}
+
+
 def _check_g69_g72_tensorleap_and_layer3(tl_mod: Any, allow_partial: bool) -> Dict[str, Any]:
     GiB = 1024 ** 3
     matrix = [
@@ -805,12 +936,27 @@ def _check_g69_g72_tensorleap_and_layer3(tl_mod: Any, allow_partial: bool) -> Di
             assert cfg["disable_inplace_bias_splitk"] is True and cfg["prefer_cuda12"] is True
     assert tl_mod.auto_configure_backbone_for_gpu(torch.device("cpu"), env={})["backend"] == "pytorch_cpu"
 
-    # Layer-3 static contract checks when files exist
+    # Layer-3 static contract checks + Wave P1-B anti-stub & CLI flag parity gates
     l3_info: Dict[str, Any] = {}
     tr_p = PKG_DIR / "train_v500_omni.py"
     ev_p = PKG_DIR / "eval_v500_comprehensive.py"
+    tf_p = PKG_DIR / "v500_teacher_factory.py"
+    if tf_p.exists():
+        tf_txt = tf_p.read_bytes().decode("utf-8")
+        for bad_tok in (
+            "chr(0x4E00" + " + i)",
+            "chr(0x4E00" + "+i)",
+            "e_a = np." + "zeros(",
+            "frombuffer(" + "(digest",
+            "raw_hs_" + "list",
+        ):
+            assert bad_tok not in tf_txt, f"v500_teacher_factory.py contains Wave P1 banned stub/OOM token {bad_tok!r}"
+        l3_info["teacher_antistub"] = True
+
     if tr_p.exists():
         tr_txt = tr_p.read_bytes().decode("utf-8")
+        for bad_tok in ("[next(" + "iter(dl_t))]", "[next(" + "iter(dl_o))]"):
+            assert bad_tok not in tr_txt, f"train_v500_omni.py contains single-batch stub {bad_tok!r}"
         for req in ("micro_bs", "post_qat_fit_sel", "qat_adopted", "invalidate_scoped_eval_cache", "collect_v500_dw_param_ids", "fp16_master", "soft_ctc_rb_kl_fp32", "m4a-lardo-qat", "m3b-sys2", "--calib-oof-npz", "allow_pickle=False", "meta_triad_bytes", "ivap_f32_bytes", "handoff_"):
             assert req in tr_txt, f"train_v500_omni.py missing contract token {req!r}"
         assert ("z_" + "knots=") not in tr_txt, "train_v500_omni.py still contains invalid IvapLutF32 z_knots= arg!"
@@ -826,6 +972,13 @@ def _check_g69_g72_tensorleap_and_layer3(tl_mod: Any, allow_partial: bool) -> Di
             _modes = {int(sp[5]) for sp in _spans}
             assert _modes.issubset({0, 1, 5}), f"Sub-8/unknown QAT span mode(s): {_modes}"
             l3_info["qat_span_modes"] = sorted(_modes)
+            # #637: Omni-LoRA adapters must stay mode=0 (FP16) even with empty codec_map
+            _q_base = sum(1 for sp in _spans if int(sp[5]) != 0)
+            _ms.attach_omni_lora(rank=4, alpha=8.0, freeze_base=True)
+            _spans_l = tr_mod._try_build_qat_row_spans(_ms, {})
+            _q_lora = sum(1 for sp in _spans_l if int(sp[5]) != 0)
+            assert len(_spans_l) > len(_spans) and _q_lora == _q_base, f"LoRA quantized in QAT spans (#637): q_base={_q_base}, q_lora={_q_lora}"
+            l3_info["lora_qat_fp16_ok"] = True
         l3_info["train_contract"] = True
     elif not allow_partial:
         raise FileNotFoundError("Missing train_v500_omni.py")
@@ -834,9 +987,13 @@ def _check_g69_g72_tensorleap_and_layer3(tl_mod: Any, allow_partial: bool) -> Di
         ev_txt = ev_p.read_bytes().decode("utf-8")
         for req in ("passed_all_veto_gates", "core_all_ai", "os.replace", "allow_dyn_int8", "drift"):
             assert req in ev_txt, f"eval_v500_comprehensive.py missing contract token {req!r}"
+        assert ("onset_2_64s_" + "all") not in ev_txt, "eval_v500_comprehensive.py still reads nonexistent onset_2_64s_all (#634.1)!"
         l3_info["eval_contract"] = True
     elif not allow_partial:
         raise FileNotFoundError("Missing eval_v500_comprehensive.py")
+
+    if not allow_partial:
+        l3_info["cli_flag_parity"] = _check_sh_cli_flag_parity()
 
     # Informational check on frozen tensorleap CUDA kernel clamp count (never fails M0)
     qat_cu = REPO_ROOT / "tensorleap" / "kernels" / "qat_ste.cu"
@@ -881,6 +1038,39 @@ def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str,
     feat_roi_max = float(v_opt2["feat_roi"].abs().max().item())
     assert torch.isfinite(v_opt2["vis_tok"]).all() and torch.isfinite(v_opt2["feat_roi"]).all(), "opt2_full forward_vision non-finite!"
     assert vis_tok_max < 200.0 and feat_roi_max < 200.0, f"opt2_full FP16 overflow risk (#571.1): vis_tok={vis_tok_max:.2f}, feat_roi={feat_roi_max:.2f}"
+    # Wave P1-B: opt2_full WITH Omni-LoRA r=16 budget + #618 2-hop PageText / canon_k=4 Live (0,0) check
+    m_full.attach_omni_lora(rank=16, alpha=32.0, freeze_base=True)
+    total_params_lora = sum(p.numel() for p in m_full.parameters())
+    assert 54_500_000 <= total_params_lora <= 58_500_000, f"opt2_full+LoRA r=16 params={total_params_lora:,} outside [54.5M, 58.5M]"
+    w8_pl = w8c_pl = w8c_rl = fp16_pl = 0
+    for nm, p in m_full.named_parameters():
+        if ".lora_" in nm:
+            fp16_pl += p.numel()
+        elif p.ndim >= 2 and ("engram" in nm or "s2_to_s3" in nm or ("b4_vis" in nm and "pw" in nm)):
+            w8c_pl += p.numel()
+            w8c_rl += int(p.shape[0])
+        elif p.ndim == 2 and p.shape[1] % 64 == 0 and ("b1_text" in nm or "b2_aud" in nm or "b3_omni_tmp" in nm):
+            w8_pl += p.numel()
+        else:
+            fp16_pl += p.numel()
+    bud_lora = spec.estimate_v500_bootable_budget(w8_params=w8_pl, w8_cout_params=w8c_pl, w8_cout_rows=w8c_rl, fp16_params=fp16_pl)
+    assert bud_lora["passes_l32"] and bud_lora["passes_boot_zip"], f"opt2_full+LoRA budget exceeded: {bud_lora}"
+    with torch.no_grad():
+        for blk in m_full.b3_omni_tmp.blocks:
+            blk.conv_pre_attn.data.fill_(0.05)
+            blk.conv_pre_ffn.data.fill_(0.05)
+        mel_c = torch.randn(1, 600, cfg_f.n_mels)
+        vis_c = torch.randn(1, 6, 3, 192, 320)
+        p_ids_c = torch.randint(1, 256, (1, 8), dtype=torch.int32)
+        p_msk_c = torch.ones(1, 8)
+        lc1 = m_full.forward_omni({"mel": mel_c, "vis_images": vis_c, "page_input_ids": p_ids_c, "page_attn_mask": p_msk_c, "out_sec": 6}, is_live=True)["promo_logit_1hz"][:, :2]
+        mel_c2 = mel_c.clone()
+        mel_c2[:, 300:, :] += 20.0
+        vis_c2 = vis_c.clone()
+        vis_c2[:, 3:, :, :, :] += 20.0
+        lc2 = m_full.forward_omni({"mel": mel_c2, "vis_images": vis_c2, "page_input_ids": p_ids_c, "page_attn_mask": p_msk_c, "out_sec": 6}, is_live=True)["promo_logit_1hz"][:, :2]
+        opt2_live_causal_diff = float((lc1 - lc2).abs().max().item())
+        assert opt2_live_causal_diff == 0.0, f"opt2_full Live (0,0) leak (#618): diff={opt2_live_causal_diff:.6e}"
     del m_full, v_opt2
 
     # 2. Full smoke_d64() 6-skeleton pure-FP32 Opset-17 export + 18-file ZIP unpack + rehydrate
@@ -925,28 +1115,33 @@ def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str,
             step = "rehydrate_modes"
             bmap_p = unpack_d / "v500_bind_map.bin"
             mgvz_p = unpack_d / "bundle_v12a_omni_v5.mgvz"
-            txt_skel = unpack_d / "v500_text_fp32.skel.onnx"
             rehyd_modes: List[str] = []
-            for mode in ("fp32", "fp16_mixed", "dyn_int8_tier_a"):
-                out_onnx = model_mod.rehydrate_v500_onnx(txt_skel, mgvz_p, bmap_p, target_mode=mode)
-                assert out_onnx is not None
-                out_size = len(out_onnx) if isinstance(out_onnx, (bytes, bytearray)) else Path(out_onnx).stat().st_size
-                assert out_size > 0, f"Empty rehydrated ONNX for mode={mode}"
-                gr_m = spec.validate_v500_onnx_graph(
-                    out_onnx,
-                    max_rank=4,
-                    forbid_cast_int64=True,
-                    allow_dyn_int8=(mode == "dyn_int8_tier_a"),
-                )
-                assert isinstance(gr_m, dict) and gr_m["ok"], f"Rehydrated ONNX fail ({mode}): {gr_m}"
-                rehyd_modes.append(mode)
+            for skel_nm in ("v500_text_fp32.skel.onnx", "v500_omni_temp_fp32.skel.onnx"):
+                skel_p = unpack_d / skel_nm
+                for mode in ("fp32", "fp16_mixed", "dyn_int8_tier_a"):
+                    out_onnx = model_mod.rehydrate_v500_onnx(skel_p, mgvz_p, bmap_p, target_mode=mode)
+                    assert out_onnx is not None
+                    out_size = len(out_onnx) if isinstance(out_onnx, (bytes, bytearray)) else Path(out_onnx).stat().st_size
+                    assert out_size > 0, f"Empty rehydrated ONNX for {skel_nm} mode={mode}"
+                    gr_m = spec.validate_v500_onnx_graph(
+                        out_onnx,
+                        max_rank=4,
+                        forbid_cast_int64=True,
+                        allow_dyn_int8=(mode == "dyn_int8_tier_a"),
+                    )
+                    assert isinstance(gr_m, dict) and gr_m["ok"], f"Rehydrated ONNX fail ({skel_nm}, {mode}): {gr_m}"
+                    if skel_nm == "v500_text_fp32.skel.onnx":
+                        rehyd_modes.append(mode)
         except Exception as exc:
             raise RuntimeError(f"G56 failed at step={step}: {type(exc).__name__}: {exc}") from exc
     return {
         "opt2_total_params": total_params,
+        "opt2_lora_r16_params": total_params_lora,
         "opt2_blocks": blk_params,
         "opt2_target_delta": total_params - spec.OPT2_TARGET_PARAMS,
         "opt2_budget_est": bud,
+        "opt2_lora_budget_est": bud_lora,
+        "opt2_live_causal_diff": opt2_live_causal_diff,
         "n_lardo_plans": len(plans) if isinstance(plans, (list, tuple, dict)) else 0,
         "smoke_zip_mib": rep["zip_mib"],
         "rehydrate_verified": rep["rehydrate_verified"],

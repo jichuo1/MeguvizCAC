@@ -47,8 +47,12 @@ from .v500_firewall_and_data import (
     SyntheticOmniSmokeDatasetV500,
     SyntheticTextSmokeDatasetV500,
     TarShardIndexV500,
+    TextCommentDatasetV500,
+    OmniWindowDatasetV500,
     collate_omni_v500,
     collate_text_v500,
+    load_splits_json_v500,
+    load_v320_jsonl_gz,
 )
 from .v500_omni_model import (
     MeguvizOmniV500Model,
@@ -912,16 +916,417 @@ def audit_rehydrated_onnx_suite(
 
 
 # ---------------------------------------------------------------------------
-# 5. Main Bundle Evaluation Entrypoint (Exact Gate-A Signature)
+# 5. Main Bundle Evaluation Entrypoint (Exact Gate-A + Wave P1-B Contract)
 # ---------------------------------------------------------------------------
+
+def _verify_nonstub_assets(unpack_dir: Path, *, strict: bool = False) -> Dict[str, Any]:
+    """Verify real 12,288-token WordPiece JSON and MGLM140 CharLM inside unpacked ZIP."""
+    vp = unpack_dir / "bili_zero_unk_wp_v500_12k.json"
+    cp = unpack_dir / "charlm_v500.bin"
+    vocab_size = 0
+    if vp.is_file():
+        try:
+            vd = json.loads(vp.read_text(encoding="utf-8"))
+            if isinstance(vd, dict):
+                mv = vd.get("model", {})
+                if isinstance(mv, dict) and isinstance(mv.get("vocab"), (dict, list)):
+                    vocab_size = len(mv["vocab"])
+                elif isinstance(vd.get("vocab"), (dict, list)):
+                    vocab_size = len(vd["vocab"])
+        except Exception:
+            vocab_size = 0
+    charlm_bytes = cp.stat().st_size if cp.is_file() else 0
+    charlm_magic_ok = False
+    if charlm_bytes >= 8:
+        with cp.open("rb") as f:
+            charlm_magic_ok = (f.read(8) == b"MGLM140\x00")
+    vocab_ok = (vocab_size == 12288)
+    nonstub_ok = bool(vocab_ok and charlm_magic_ok and charlm_bytes > 64)
+    if strict and not nonstub_ok:
+        raise AssertionError(
+            f"Bundle contains stub/invalid tokenizer or CharLM: "
+            f"vocab_size={vocab_size} (need 12288), charlm_magic_ok={charlm_magic_ok}, charlm_bytes={charlm_bytes}"
+        )
+    return {
+        "vocab_size": int(vocab_size),
+        "vocab_ok": bool(vocab_ok),
+        "charlm_bytes": int(charlm_bytes),
+        "charlm_magic_ok": bool(charlm_magic_ok),
+        "nonstub_ok": bool(nonstub_ok),
+    }
+
+
+def _check_lora_text_isolation(model_cpu: MeguvizOmniV500Model, cfg: V500OmniConfig) -> Dict[str, Any]:
+    """Verify perturbing Block-3 Omni-LoRA leaves pure-text forward_text bit-exact (u32_xor===0)."""
+    lora_params = [(n, p) for n, p in model_cpu.named_parameters() if ".lora_" in n]
+    if not lora_params:
+        return {"has_lora": False, "lora_param_count": 0, "lora_text_u32_xor": 0}
+    torch.manual_seed(20260511)
+    t_ids = torch.randint(1, min(64, cfg.vocab_size), (2, 16), dtype=torch.int32)
+    t_msk = torch.ones(2, 16, dtype=torch.float32)
+    eg_ids = torch.randint(0, cfg.engram_prime_mod, (2, cfg.engram_heads, 16), dtype=torch.int32)
+    ts20 = torch.randn(2, 16, cfg.tok_side_dim, dtype=torch.float32)
+    saved = [(p, p.detach().clone()) for _n, p in lora_params]
+    try:
+        with torch.no_grad():
+            o0 = model_cpu.forward_text(t_ids, t_msk, eg_ids, ts20)
+            for _n, p in lora_params:
+                p.add_(5.0)
+            o1 = model_cpu.forward_text(t_ids, t_msk, eg_ids, ts20)
+    finally:
+        with torch.no_grad():
+            for p, orig in saved:
+                p.copy_(orig)
+    xor_max = max(
+        _u32_xor_max(o0[k].numpy(), o1[k].numpy())
+        for k in ("logit_ai_3", "logit_pr_3", "z_ai", "z_pr")
+        if k in o0 and k in o1
+    )
+    if xor_max != 0:
+        raise AssertionError(f"Omni-LoRA leaked into pure forward_text: lora_text_u32_xor={xor_max}")
+    return {"has_lora": True, "lora_param_count": len(lora_params), "lora_text_u32_xor": int(xor_max)}
+
+
+def _compute_brier_ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 15) -> Tuple[float, float]:
+    p = np.clip(np.asarray(probs, dtype=np.float64).ravel(), 0.0, 1.0)
+    y = np.asarray(labels, dtype=np.float64).ravel()
+    if p.size == 0 or y.size == 0:
+        return float("nan"), float("nan")
+    brier = float(np.mean((p - y) ** 2))
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = float(p.size)
+    for bi in range(n_bins):
+        lo, hi = edges[bi], edges[bi + 1]
+        msk = (p >= lo) & (p <= hi if bi == n_bins - 1 else p < hi)
+        if not bool(msk.any()):
+            continue
+        ece += (float(msk.sum()) / n) * abs(float(p[msk].mean()) - float(y[msk].mean()))
+    return brier, float(ece)
+
+
+def _apply_plateau_3zone_np(z_bin: np.ndarray, params: Mapping[str, Any]) -> np.ndarray:
+    """Exact mirror of train_v500_omni._eval_plateau_3zone on unified z_bin."""
+    z0 = float(params["z_thr"])
+    s_lo = float(params["s_lo"])
+    s_mid = float(params["s_mid"])
+    s_hi = float(params["s_hi"])
+    w_mid = float(params["w_mid"])
+    d = np.asarray(z_bin, dtype=np.float64) - z0
+    s = np.where(
+        d < -w_mid,
+        s_lo * (d + w_mid) - s_mid * w_mid,
+        np.where(d > w_mid, s_hi * (d - w_mid) + s_mid * w_mid, s_mid * d),
+    )
+    return 1.0 / (1.0 + np.exp(-np.clip(s, -30.0, 30.0)))
+
+
+def _eval_text_cal_cert(
+    model_cpu: MeguvizOmniV500Model,
+    cfg: V500OmniConfig,
+    rows: Sequence[Dict[str, Any]],
+    *,
+    vocab_path: Optional[Union[str, Path]] = None,
+    charlm_path: Optional[Union[str, Path]] = None,
+    thr_ai: float = 0.0,
+    cal_3zone: Optional[Mapping[str, Any]] = None,
+    strict_cert_only: bool = True,
+    max_items: int = 0,
+) -> Dict[str, Any]:
+    """Run real pure-text evaluation strictly on cal_cert rows."""
+    allowed_roles = ("cert", 2, "2") if strict_cert_only else (None, "cert", 2, "2")
+    cert_rows = [r for r in rows if r.get("cal_role") in allowed_roles]
+    if max_items > 0:
+        cert_rows = cert_rows[:max_items]
+    if not cert_rows:
+        return {"n_eval_text": 0, "status": "empty_cert_rows"}
+
+    ds = TextCommentDatasetV500(
+        cert_rows,
+        max_len=128,
+        engram_prime_mod=cfg.engram_prime_mod,
+        tokenizer_path=vocab_path,
+        charlm_path=charlm_path,
+    )
+    z_ai_all: List[np.ndarray] = []
+    z_pr_all: List[np.ndarray] = []
+    y_ai_all: List[np.ndarray] = []
+    y_pr_all: List[np.ndarray] = []
+    has_pr_all: List[np.ndarray] = []
+    is_q3_all: List[np.ndarray] = []
+    raw_texts: List[str] = []
+
+    bs = 64
+    with torch.no_grad():
+        for st in range(0, len(ds), bs):
+            batch = collate_text_v500([ds[i] for i in range(st, min(len(ds), st + bs))])
+            out = model_cpu.forward_text(
+                batch["token_ids"].to(torch.int32),
+                batch["attn_mask"].to(torch.float32),
+                batch["eg_ids"].to(torch.int32),
+                batch["tok_side20"].to(torch.float32),
+            )
+            z_ai_all.append(out["z_ai"].detach().cpu().numpy().astype(np.float64).ravel())
+            z_pr_all.append(out["z_pr"].detach().cpu().numpy().astype(np.float64).ravel())
+            y_ai_all.append(batch["y_ai"].detach().cpu().numpy().astype(np.float64).ravel())
+            y_pr_all.append(batch["y_pr"].detach().cpu().numpy().astype(np.float64).ravel())
+            has_pr_all.append(batch["has_pr"].detach().cpu().numpy().astype(np.float64).ravel())
+            is_q3_all.append(batch["is_q3"].detach().cpu().numpy().astype(np.float64).ravel())
+            rt = batch.get("raw_text", [])
+            raw_texts.extend(str(x) for x in rt)
+
+    z_ai = np.concatenate(z_ai_all)
+    z_pr = np.concatenate(z_pr_all)
+    y_ai_bin = (np.concatenate(y_ai_all) >= 0.5).astype(np.int32)
+    y_pr_bin = (np.concatenate(y_pr_all) >= 0.5).astype(np.int32)
+    has_pr = np.concatenate(has_pr_all) > 0.5
+    is_q3 = np.concatenate(is_q3_all) > 0.5
+
+    ai_auroc, ai_ap = _auroc_pr_np(y_ai_bin, z_ai)
+    preds = (z_ai >= float(thr_ai)).astype(np.int32)
+    tp = int(((preds == 1) & (y_ai_bin == 1)).sum())
+    fp = int(((preds == 1) & (y_ai_bin == 0)).sum())
+    fn = int(((preds == 0) & (y_ai_bin == 1)).sum())
+    prec = float(tp) / float(max(1, tp + fp))
+    rec = float(tp) / float(max(1, tp + fn))
+    ai_f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+
+    promo_auroc = float("nan")
+    if bool(has_pr.any()):
+        promo_auroc, _ = _auroc_pr_np(y_pr_bin[has_pr], z_pr[has_pr])
+
+    z_bin = np.clip(z_ai + math.log(2.0), -30.0, 30.0)
+    cal_params = cal_3zone.get("params") if isinstance(cal_3zone, Mapping) and isinstance(cal_3zone.get("params"), Mapping) else cal_3zone
+    req_cal = ("z_thr", "s_lo", "s_mid", "s_hi", "w_mid")
+    if isinstance(cal_params, Mapping) and all(k in cal_params for k in req_cal):
+        probs = _apply_plateau_3zone_np(z_bin, cal_params)
+        cal_applied = True
+    else:
+        probs = 1.0 / (1.0 + np.exp(-z_bin))
+        cal_applied = False
+    brier, ece = _compute_brier_ece(probs, y_ai_bin)
+
+    q3_mask = is_q3 & (y_ai_bin == 0)
+    if bool(q3_mask.any()) and len(raw_texts) == len(z_ai):
+        q3_rep = template_dedup_q3_evt(
+            [raw_texts[i] for i in range(len(raw_texts)) if q3_mask[i]],
+            z_ai[q3_mask].tolist(),
+            [0] * int(q3_mask.sum()),
+            thr=float(thr_ai),
+        )
+    else:
+        q3_rep = {"n_raw": 0, "n_templates": 0, "dedup_q3_fpr": float("nan")}
+
+    return {
+        "n_eval_text": int(len(ds)),
+        "thr_ai": float(thr_ai),
+        "ai_auroc": round(ai_auroc, 6) if math.isfinite(ai_auroc) else None,
+        "ai_ap": round(ai_ap, 6) if math.isfinite(ai_ap) else None,
+        "ai_f1_at_thr": round(ai_f1, 6),
+        "promo_auroc": round(promo_auroc, 6) if math.isfinite(promo_auroc) else None,
+        "q3_template_dedup": q3_rep,
+        "brier": round(brier, 6) if math.isfinite(brier) else None,
+        "ece": round(ece, 6) if math.isfinite(ece) else None,
+        "brier_ece_calibrated": bool(cal_applied),
+    }
+
+
+def _extract_valid_1hz(batch: Mapping[str, Any], t_len: int) -> np.ndarray:
+    """Derive real 1 Hz non-pad validity mask from mel_mask or valid_samples (never leaks ignore_segments!)."""
+    if "mel_mask" in batch:
+        mm = batch["mel_mask"][0].detach().cpu().numpy().astype(np.float32)
+        n_full = min(t_len, mm.shape[0] // 100)
+        val = np.zeros(t_len, dtype=bool)
+        if n_full > 0:
+            val[:n_full] = (mm[: n_full * 100].reshape(n_full, 100).mean(axis=1) > 0.5)
+        if not val.any():
+            val[:] = True
+        return val
+    if "valid_samples" in batch:
+        vs = int(batch["valid_samples"][0].item())
+        n_sec = max(1, min(t_len, vs // 16000))
+        val = np.zeros(t_len, dtype=bool)
+        val[:n_sec] = True
+        return val
+    val = np.ones(t_len, dtype=bool)
+    if "promo_w" in batch:
+        pw = batch["promo_w"][0].detach().cpu().numpy()[:t_len]
+        if pw.size == t_len and bool((pw > 0.0).any()):
+            if "sponsor_ignore_mask_1hz" in batch:
+                ign = (batch["sponsor_ignore_mask_1hz"][0].detach().cpu().numpy()[:t_len] > 0.5)
+                val = (pw > 0.0) | ign
+            else:
+                val = (pw > 0.0)
+    return val
+
+
+def _eval_video_cal_cert(
+    model_cpu: MeguvizOmniV500Model,
+    cfg: V500OmniConfig,
+    video_shards_dir: Union[str, Path],
+    video_splits_json: Union[str, Path],
+    *,
+    vocab_path: Optional[Union[str, Path]] = None,
+    charlm_path: Optional[Union[str, Path]] = None,
+    video_meta_backfill: Optional[Union[str, Path]] = None,
+    thr_vid: float = 0.0,
+    thr_vid_source: str = "default_0.0",
+    ref_by_up: Optional[Mapping[int, float]] = None,
+    max_items: int = 0,
+    _ds_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Run real cal_cert video evaluation (Live + VOD) with 3-State Viterbi, Onset & Event-F1/TTD."""
+    if _ds_override is not None:
+        split_keys = ["smoke_override"]
+        ds: Any = _ds_override
+    else:
+        sp = load_splits_json_v500(video_splits_json)
+        split_keys = sorted(sp.keys()) if isinstance(sp, dict) else []
+        cert_recs = list(sp.get("cal_cert") or []) if isinstance(sp, dict) else []
+        if max_items > 0:
+            cert_recs = cert_recs[:max_items]
+        if not cert_recs:
+            return {"n_eval_videos": 0, "split_keys": split_keys, "status": "no_cal_cert_records"}
+
+        ds = OmniWindowDatasetV500(
+            [video_shards_dir],
+            cert_recs,
+            win_sec=60,
+            max_vis_frames=4 if cfg.dim == 64 else 16,
+            training=False,
+            tokenizer_path=vocab_path,
+            charlm_path=charlm_path,
+            video_meta_backfill_path=video_meta_backfill,
+            k_q=cfg.ssvvp_k,
+            engram_prime_mod=cfg.engram_prime_mod,
+        )
+
+    def _run_pass(is_live_mode: bool) -> Dict[str, Any]:
+        scores_list: List[np.ndarray] = []
+        valid_list: List[np.ndarray] = []
+        pred_segs_list: List[List[Tuple[int, int]]] = []
+        tiers: List[int] = []
+        win_starts: List[float] = []
+        seg_starts: List[np.ndarray] = []
+        seg_ends: List[np.ndarray] = []
+        seg_valid: List[np.ndarray] = []
+        s_jitters: List[np.ndarray] = []
+        ignore_masks: List[np.ndarray] = []
+        mil_scores: List[float] = []
+        mil_scores_sys1: List[float] = []
+        sys2_deltas: List[float] = []
+        mil_labels: List[int] = []
+        cand_by_up: Dict[int, List[float]] = {}
+
+        with torch.no_grad():
+            for idx in range(len(ds)):
+                batch = collate_omni_v500([ds[idx]])
+                out = model_cpu.forward_omni(batch, is_live=is_live_mode, run_sys2=(not is_live_mode))
+                sc = out["promo_logit_1hz"][0].detach().cpu().numpy().astype(np.float64)
+                t_len = int(sc.shape[0])
+                val = _extract_valid_1hz(batch, t_len)
+                if "sponsor_ignore_mask_1hz" in batch:
+                    ign = (batch["sponsor_ignore_mask_1hz"][0].detach().cpu().numpy()[:t_len] > 0.5)
+                else:
+                    ign = np.zeros(t_len, dtype=bool)
+                segs = viterbi_3state_decode_v500(sc, val, thr=float(thr_vid), min_dur_s=5)
+                scores_list.append(sc)
+                valid_list.append(val)
+                pred_segs_list.append(segs)
+                ignore_masks.append(ign)
+                tiers.append(int(batch["tier"][0].item()))
+                win_starts.append(float(batch["win_start"][0].item()))
+                seg_starts.append(batch["seg_starts_s"][0].detach().cpu().numpy().astype(np.float64))
+                seg_ends.append(batch["seg_ends_s"][0].detach().cpu().numpy().astype(np.float64))
+                seg_valid.append(batch["seg_valid"][0].detach().cpu().numpy().astype(np.float64))
+                s_jitters.append(batch["seg_sjits_s"][0].detach().cpu().numpy().astype(np.float64))
+                ms_sys1 = float(out["video_mil_logit"][0].item())
+                sys2_d = (
+                    float(out["z_sys2_delta"][0].reshape(-1)[0].item())
+                    if ((not is_live_mode) and ("z_sys2_delta" in out))
+                    else 0.0
+                )
+                ms = ms_sys1 + sys2_d
+                ml = int(batch["video_mil_y"][0].item() >= 0.5)
+                mil_scores.append(ms)
+                mil_scores_sys1.append(ms_sys1)
+                sys2_deltas.append(sys2_d)
+                mil_labels.append(ml)
+                up_id = int(batch["up_mid"][0].item())
+                cand_by_up.setdefault(up_id, []).append(float(ml == int(ms >= float(thr_vid))))
+
+        ev_rep = compute_event_f1_ttd_and_oog(
+            pred_segs_list, valid_list, tiers, win_starts, seg_starts, seg_ends, seg_valid,
+            ignore_masks=ignore_masks, iou_thr=0.5,
+        )
+        on_rep = compute_onset_metrics(
+            scores_list, valid_list, tiers, win_starts, seg_starts, seg_ends, seg_valid, s_jitters, thr=float(thr_vid),
+        )
+        vid_auroc, vid_ap = _auroc_pr_np(np.array(mil_labels, dtype=np.int32), np.array(mil_scores, dtype=np.float64))
+        vid_auroc_s1, vid_ap_s1 = _auroc_pr_np(np.array(mil_labels, dtype=np.int32), np.array(mil_scores_sys1, dtype=np.float64))
+        up_means = {u: float(np.mean(vs)) for u, vs in cand_by_up.items()}
+        if ref_by_up is not None and len(up_means) >= 2:
+            common = {u: float(ref_by_up[u]) for u in up_means if u in ref_by_up}
+            bs_rep: Dict[str, Any] = (
+                up_clustered_paired_bootstrap({u: up_means[u] for u in common}, common, n_boot=200)
+                if len(common) >= 2
+                else {"n_ups": len(common), "status": "insufficient_matched_ref_ups"}
+            )
+        else:
+            bs_rep = {"n_ups": len(up_means), "status": "no_ref_baseline_provided"}
+        return {
+            "event_f1_at_0_5": ev_rep["event_f1_iou05"],
+            "median_ttd_s": ev_rep["median_ttd_s"] if math.isfinite(ev_rep["median_ttd_s"]) else None,
+            "pos_oog_fp": ev_rep["pos_oog_fp"],
+            "steal_gt3s": ev_rep["steal_gt3s"],
+            "onset_2s": on_rep["onset_2s_all"] if math.isfinite(on_rep["onset_2s_all"]) else None,
+            "onset_2_64s": on_rep["onset_2p64s"] if math.isfinite(on_rep["onset_2p64s"]) else None,
+            "onset_5s": on_rep["onset_5s"] if math.isfinite(on_rep["onset_5s"]) else None,
+            "onset_10s": on_rep["onset_10s"] if math.isfinite(on_rep["onset_10s"]) else None,
+            "onset_detail": {k: (v if math.isfinite(v) else None) for k, v in on_rep.items()},
+            "video_auroc": round(vid_auroc, 6) if math.isfinite(vid_auroc) else None,
+            "video_ap": round(vid_ap, 6) if math.isfinite(vid_ap) else None,
+            "video_auroc_sys1": round(vid_auroc_s1, 6) if math.isfinite(vid_auroc_s1) else None,
+            "video_ap_sys1": round(vid_ap_s1, 6) if math.isfinite(vid_ap_s1) else None,
+            "sys2_delta_mean": round(float(np.mean(sys2_deltas)), 6) if sys2_deltas else 0.0,
+            "up_bootstrap": {k: (v if not isinstance(v, float) or math.isfinite(v) else None) for k, v in bs_rep.items()},
+        }
+
+    live_rep = _run_pass(is_live_mode=True)
+    vod_rep = _run_pass(is_live_mode=False)
+    out_rep = {
+        "split_keys": split_keys,
+        "n_eval_videos": int(len(ds)),
+        "thr_vid": float(thr_vid),
+        "thr_vid_source": thr_vid_source,
+        **live_rep,
+        "vod_metrics": {
+            "event_f1_at_0_5": vod_rep["event_f1_at_0_5"],
+            "median_ttd_s": vod_rep["median_ttd_s"],
+            "pos_oog_fp": vod_rep["pos_oog_fp"],
+            "steal_gt3s": vod_rep["steal_gt3s"],
+            "video_auroc": vod_rep["video_auroc"],
+            "video_ap": vod_rep["video_ap"],
+            "video_auroc_sys1": vod_rep["video_auroc_sys1"],
+            "video_ap_sys1": vod_rep["video_ap_sys1"],
+            "sys2_delta_mean": vod_rep["sys2_delta_mean"],
+        },
+    }
+    return out_rep
+
 
 def evaluate_v500_bundle(
     zip_path: Union[str, Path],
     *,
     cal_cert_path: Optional[Union[str, Path]] = None,
+    text_cal_jsonl: Optional[Union[str, Path]] = None,
+    vocab_path: Optional[Union[str, Path]] = None,
+    charlm_path: Optional[Union[str, Path]] = None,
+    video_meta_backfill: Optional[Union[str, Path]] = None,
     cacbench_src: Optional[Union[str, Path]] = None,
     video_shards_dir: Optional[Union[str, Path]] = None,
     video_splits_json: Optional[Union[str, Path]] = None,
+    max_eval_items: int = 0,
     backend: str = "both",
     smoke_test: bool = False,
 ) -> Dict[str, Any]:
@@ -934,21 +1339,35 @@ def evaluate_v500_bundle(
         unpack_dir = Path(td)
         zip_audit = audit_zip_security_and_allowlist(zip_path, unpack_dir)
         manifest = zip_audit["manifest"]
+        is_smoke_bundle = bool(smoke_test or manifest.get("is_smoke", False))
 
-        cfg = V500OmniConfig.smoke_d64() if (smoke_test or manifest.get("is_smoke", False) or int(manifest.get("dim", 384)) == 64) else V500OmniConfig.opt2_full()
+        # Verify non-stub WordPiece (V==12288) & MGLM140 CharLM on production bundles
+        assets_audit = _verify_nonstub_assets(unpack_dir, strict=not is_smoke_bundle)
+
+        cfg = V500OmniConfig.smoke_d64() if (is_smoke_bundle or int(manifest.get("dim", 384)) == 64) else V500OmniConfig.opt2_full()
         model_cpu = MeguvizOmniV500Model(cfg).eval()
         _meta, tensors = unpack_mgvz12a_v21(unpack_dir / "bundle_v12a_omni_v5.mgvz", return_torch=True)
+
+        # #621 §3: Auto-attach Block-3 Omni-LoRA BEFORE load_state_dict so LoRA tensors are NOT silently dropped!
+        lora_a_keys = [k for k in tensors if ".lora_a" in k]
+        if lora_a_keys:
+            lora_r = int(tensors[lora_a_keys[0]].shape[0])
+            model_cpu.attach_omni_lora(rank=lora_r, alpha=float(2 * lora_r), freeze_base=True)
+
         incompat = model_cpu.load_state_dict(tensors, strict=False)
         model_cpu.eval()
         loaded = len(tensors) - len(incompat.unexpected_keys)
 
+        # Verify Block-3 Omni-LoRA cannot perturb pure-text forward_text (u32_xor === 0)
+        lora_iso_audit = _check_lora_text_isolation(model_cpu, cfg)
+
         # Verify manifest carries calibrated deployment sections on non-smoke bundles (#562/#563/#568)
         m_has_evt = any(k in manifest for k in ("evt", "evt_threshold", "q3_evt"))
-        m_has_cal = any(k in manifest for k in ("cal", "calibrator", "plateau_cal"))
-        m_has_ivap = any(k in manifest for k in ("ivap", "ivap_f32", "ivap_lut_f32", "ivap_b64", "ivap_hex", "ivap_knots_sha256"))
+        m_has_cal = any(k in manifest for k in ("cal", "calibrator", "plateau_cal", "cal_3zone"))
+        m_has_ivap = any(k in manifest for k in ("ivap", "ivap_f32", "ivap_lut_f32", "ivap_b64", "ivap_hex", "ivap_knots_sha256", "ivap_f32_sha256"))
         m_has_meta = any(k in manifest for k in ("meta", "meta_head", "meta_summary", "meta_triad_sha256"))
         manifest_calib_ok = bool(m_has_evt and m_has_cal and m_has_ivap and m_has_meta)
-        if (not smoke_test) and (not bool(manifest.get("is_smoke", False))) and (not manifest_calib_ok):
+        if (not is_smoke_bundle) and (not manifest_calib_ok):
             raise AssertionError(
                 f"Production manifest_v500.json missing calibration keys: "
                 f"evt={m_has_evt}, cal={m_has_cal}, ivap={m_has_ivap}, meta={m_has_meta}"
@@ -957,6 +1376,21 @@ def evaluate_v500_bundle(
         parity_report: Optional[Dict[str, Any]] = None
         if backend in ("both", "onnx"):
             parity_report = audit_rehydrated_onnx_suite(unpack_dir, model_cpu, cfg, smoke_test=smoke_test)
+
+        # Resolve tokenizer/charlm paths for real cal_cert eval (prefer explicit CLI, else unpacked bundle)
+        eff_vocab: Optional[Path] = Path(vocab_path) if vocab_path else (unpack_dir / "bili_zero_unk_wp_v500_12k.json" if assets_audit["vocab_ok"] else None)
+        eff_charlm: Optional[Path] = Path(charlm_path) if charlm_path else (unpack_dir / "charlm_v500.bin" if assets_audit["charlm_magic_ok"] else None)
+
+        # Pull frozen threshold if persisted in manifest (never tuned on cal_cert/CACBench!)
+        thr_ai = 0.0
+        evt_blk = manifest.get("evt") if isinstance(manifest.get("evt"), dict) else {}
+        if "z_thr" in evt_blk and evt_blk["z_thr"] is not None:
+            try:
+                v_thr = float(evt_blk["z_thr"])
+                if math.isfinite(v_thr):
+                    thr_ai = v_thr
+            except (TypeError, ValueError):
+                pass
 
         # Optional summary-key-only verification from atomic read-only staging (L15 / L16)
         cacbench_summary: Optional[Dict[str, Any]] = None
@@ -968,27 +1402,59 @@ def evaluate_v500_bundle(
                     cacbench_summary = extract_cacbench_summary_keys(cp)
                     break
 
-        # Optional video split metadata audit (no raw comment inspection)
+        # Optional real cal_cert text evaluation (.jsonl / .jsonl.gz)
+        text_eval_report: Optional[Dict[str, Any]] = None
+        cal_cert_info: Optional[Dict[str, Any]] = None
+        text_src: Optional[Path] = None
+        if text_cal_jsonl is not None and Path(text_cal_jsonl).is_file():
+            text_src = Path(text_cal_jsonl)
+        elif cal_cert_path is not None and Path(cal_cert_path).is_file():
+            cp_str = str(cal_cert_path).lower()
+            if cp_str.endswith(".jsonl") or cp_str.endswith(".jsonl.gz"):
+                text_src = Path(cal_cert_path)
+            else:
+                cc = json.loads(Path(cal_cert_path).read_text(encoding="utf-8"))
+                if isinstance(cc, dict):
+                    cal_cert_info = {
+                        "keys": sorted(cc.keys()),
+                        "n_items": len(cc.get("rows", [])) if isinstance(cc.get("rows"), list) else None,
+                    }
+        cal_3zone_manifest = manifest.get("cal_3zone") if isinstance(manifest.get("cal_3zone"), Mapping) else manifest.get("cal")
+        thr_vid, thr_vid_src = 0.0, "default_0.0"
+        for _vk in ("evt_vid", "video_evt"):
+            _vb = manifest.get(_vk)
+            if isinstance(_vb, Mapping) and _vb.get("z_thr") is not None:
+                try:
+                    _vv = float(_vb["z_thr"])
+                    if math.isfinite(_vv):
+                        thr_vid, thr_vid_src = _vv, f"manifest.{_vk}.z_thr"
+                        break
+                except (TypeError, ValueError):
+                    pass
+        if thr_vid_src == "default_0.0" and manifest.get("video_thr") is not None:
+            try:
+                _vv = float(manifest["video_thr"])
+                if math.isfinite(_vv):
+                    thr_vid, thr_vid_src = _vv, "manifest.video_thr"
+            except (TypeError, ValueError):
+                pass
+        if text_src is not None:
+            cert_rows = load_v320_jsonl_gz(text_src, cal_role="cert", max_rows=max_eval_items if max_eval_items > 0 else None)
+            text_eval_report = _eval_text_cal_cert(
+                model_cpu, cfg, cert_rows,
+                vocab_path=eff_vocab, charlm_path=eff_charlm, thr_ai=thr_ai,
+                cal_3zone=cal_3zone_manifest if isinstance(cal_3zone_manifest, Mapping) else None,
+                strict_cert_only=True, max_items=max_eval_items,
+            )
+
+        # Optional real cal_cert video evaluation (no raw comment inspection)
         video_eval_info: Optional[Dict[str, Any]] = None
         if video_shards_dir is not None and video_splits_json is not None:
-            tidx = TarShardIndexV500([video_shards_dir], max_open_fds=32)
-            try:
-                sp = json.loads(Path(video_splits_json).read_text(encoding="utf-8"))
-                video_eval_info = {
-                    "n_indexed_shards": len(getattr(tidx, "_tar_paths", ())),
-                    "split_keys": sorted(sp.keys()) if isinstance(sp, dict) else [],
-                }
-            finally:
-                tidx.close()
-
-        cal_cert_info: Optional[Dict[str, Any]] = None
-        if cal_cert_path is not None and Path(cal_cert_path).is_file():
-            cc = json.loads(Path(cal_cert_path).read_text(encoding="utf-8"))
-            if isinstance(cc, dict):
-                cal_cert_info = {
-                    "keys": sorted(cc.keys()),
-                    "n_items": len(cc.get("rows", [])) if isinstance(cc.get("rows"), list) else None,
-                }
+            video_eval_info = _eval_video_cal_cert(
+                model_cpu, cfg, video_shards_dir, video_splits_json,
+                vocab_path=eff_vocab, charlm_path=eff_charlm, video_meta_backfill=video_meta_backfill,
+                thr_vid=thr_vid, thr_vid_source=thr_vid_src, max_items=max_eval_items,
+            )
 
     elapsed = time.perf_counter() - t0
     return {
@@ -997,6 +1463,8 @@ def evaluate_v500_bundle(
         "smoke_test": bool(smoke_test),
         "zip_path": str(zip_path),
         "loaded_tensors": int(loaded),
+        "assets_audit": assets_audit,
+        "lora_isolation": lora_iso_audit,
         "manifest_calib_audit": {
             "evt": m_has_evt,
             "cal": m_has_cal,
@@ -1007,6 +1475,7 @@ def evaluate_v500_bundle(
         "zip_audit": {k: v for k, v in zip_audit.items() if k != "manifest"},
         "parity_and_onnx": parity_report,
         "cacbench_summary": cacbench_summary,
+        "text_eval_report": text_eval_report,
         "video_eval_info": video_eval_info,
         "cal_cert_info": cal_cert_info,
         "elapsed_sec": round(elapsed, 3),
@@ -1074,6 +1543,9 @@ def _smoke_test() -> int:
         thr=0.0,
     )
     assert on["onset_2s_all"] == 1.0 and on["onset_2s_lowjit"] == 1.0
+    assert "onset_2p64s" in on and "onset_5s" in on and "onset_10s" in on
+    _cp = _apply_plateau_3zone_np(np.array([-3.0, 1.0, 5.0]), {"z_thr": 1.0, "s_lo": 2.0, "s_mid": 0.25, "s_hi": 1.5, "w_mid": 0.5})
+    assert _cp[0] < 0.01 and _cp[2] > 0.99
 
     ev = compute_event_f1_ttd_and_oog(
         [[(5, 11), (30, 34)]], [val], [TIER1_BSB_GOLD], [0.0],
@@ -1089,6 +1561,34 @@ def _smoke_test() -> int:
     _tb = collate_text_v500([SyntheticTextSmokeDatasetV500(2, 16)[0]])
     _ob = collate_omni_v500([SyntheticOmniSmokeDatasetV500(2, win_sec=60, max_vis_frames=2)[0]])
     assert _tb["token_ids"].dtype == torch.int32 and _ob["ctc_top14_ids"].dtype == torch.int32
+    assert rep["lora_isolation"]["has_lora"] is True and rep["lora_isolation"]["lora_text_u32_xor"] == 0
+
+    # Verify non-stub asset checker rejects synthetic stubs & accepts real v500_prepared assets when present
+    assert rep["assets_audit"]["nonstub_ok"] is False
+
+    _m_ev = MeguvizOmniV500Model(cfg).eval()
+    # Exercise exact _eval_video_cal_cert Live+VOD+onset_2p64s path on synthetic batches (no regression!)
+    _v_ev = _eval_video_cal_cert(
+        _m_ev, cfg, ".", ".",
+        thr_vid=0.0, thr_vid_source="smoke",
+        _ds_override=SyntheticOmniSmokeDatasetV500(2, win_sec=60, max_vis_frames=2),
+    )
+    assert _v_ev["n_eval_videos"] == 2 and "onset_2_64s" in _v_ev and "vod_metrics" in _v_ev
+    assert _v_ev["up_bootstrap"]["status"] == "no_ref_baseline_provided"
+
+    # Verify real cal_cert text evaluator pipeline on tiny synthetic cert rows
+    _cert_rows = [
+        {"text": f"测试评论示例 {i} 正常观看", "y_ai": 1.0 if i % 2 == 0 else 0.0, "y_pr": 1.0 if i == 0 else 0.0, "has_pr": 1.0, "is_q3": 1.0 if i % 2 == 1 else 0.0, "cal_role": "cert"}
+        for i in range(6)
+    ]
+    _tr = _eval_text_cal_cert(
+        _m_ev, cfg, _cert_rows, thr_ai=0.0,
+        cal_3zone={"params": {"z_thr": 1.0, "s_lo": 2.0, "s_mid": 0.25, "s_hi": 1.5, "w_mid": 0.5}},
+        strict_cert_only=True,
+    )
+    assert _tr["n_eval_text"] == 6 and _tr["brier"] is not None and _tr["brier_ece_calibrated"] is True
+    # Confirm strict_cert_only rejects cal_role=None rows
+    assert _eval_text_cal_cert(_m_ev, cfg, [{"text": "普通评论", "y_ai": 0.0}], strict_cert_only=True)["n_eval_text"] == 0
 
     dt = time.perf_counter() - t0
     print(json.dumps({
@@ -1096,6 +1596,7 @@ def _smoke_test() -> int:
         "elapsed_sec": round(dt, 3),
         "zip_mib": rep["zip_audit"]["zip_mib"],
         "f6_u32_xor": rep["parity_and_onnx"]["f6_u32_xor"],
+        "lora_text_u32_xor": rep["lora_isolation"]["lora_text_u32_xor"],
         "p1_pad_max_diff": rep["parity_and_onnx"]["p1_pad_max_diff"],
         "meta_drift0_u32_xor": rep["parity_and_onnx"]["meta_direct"]["meta_drift0_u32_xor"],
         "rehydrate_fp16_ok": rep["parity_and_onnx"]["rehydrate_targets"]["fp16_mixed"]["ok"],
@@ -1103,6 +1604,7 @@ def _smoke_test() -> int:
         "q3_templates": q3["n_templates"],
         "event_f1": ev["event_f1_iou05"],
         "bootstrap_delta": bs["mean_delta"],
+        "n_eval_text_smoke": _tr["n_eval_text"],
     }, indent=2))
     return 0
 
@@ -1111,9 +1613,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="MeguvizCAC v5.0.0 Comprehensive Bundle Evaluator")
     ap.add_argument("--zip-path", type=Path, default=None)
     ap.add_argument("--cal-cert", type=Path, default=None)
+    ap.add_argument("--text-cal-jsonl", type=Path, default=None)
+    ap.add_argument("--vocab-path", type=Path, default=None)
+    ap.add_argument("--charlm-path", type=Path, default=None)
+    ap.add_argument("--video-meta-backfill", type=Path, default=None)
     ap.add_argument("--cacbench-src", type=Path, default=None)
     ap.add_argument("--video-shards-dir", type=Path, default=None)
     ap.add_argument("--video-splits-json", type=Path, default=None)
+    ap.add_argument("--max-eval-items", type=int, default=0)
     ap.add_argument("--backend", choices=("both", "pytorch", "onnx"), default="both")
     ap.add_argument("--out-json", type=Path, default=None)
     ap.add_argument("--smoke-test", action="store_true")
@@ -1126,9 +1633,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rep = evaluate_v500_bundle(
         args.zip_path,
         cal_cert_path=args.cal_cert,
+        text_cal_jsonl=args.text_cal_jsonl,
+        vocab_path=args.vocab_path,
+        charlm_path=args.charlm_path,
+        video_meta_backfill=args.video_meta_backfill,
         cacbench_src=args.cacbench_src,
         video_shards_dir=args.video_shards_dir,
         video_splits_json=args.video_splits_json,
+        max_eval_items=args.max_eval_items,
         backend=args.backend,
         smoke_test=False,
     )

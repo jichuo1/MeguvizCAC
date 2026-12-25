@@ -59,9 +59,16 @@ from .v500_firewall_and_data import (
     SyntheticTextSmokeDatasetV500,
     TarShardIndexV500,
     TextCommentDatasetV500,
+    _encode_head_tail_side20_v500,
+    _load_v500_charlm,
+    _load_v500_tokenizer,
     canonicalize_text_v500,
     collate_omni_v500,
     collate_text_v500,
+    compute_engram_ids_v500,
+    extract_meta_features_v500,
+    load_splits_json_v500,
+    load_v320_jsonl_gz,
 )
 from .v500_omni_model import (
     MeguvizOmniV500Model,
@@ -78,6 +85,7 @@ from .v500_omni_spec import (
     CBM_V5_14D,
     CBM_V5_14D_IDX,
     CTC_BLANK_IDX,
+    CTC_SPECIAL_PREFIX_LEN,
     CTC_STUDENT_LOGITS,
     Crf3ConfigV5,
     FP16_MASK_NEG,
@@ -142,11 +150,18 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _state_dict_prefix_sha256(model: nn.Module, prefixes: Tuple[str, ...]) -> str:
+def _state_dict_prefix_sha256(
+    model: nn.Module,
+    prefixes: Tuple[str, ...],
+    *,
+    exclude_substrings: Tuple[str, ...] = (),
+) -> str:
     h = hashlib.sha256()
     sd = model.state_dict()
     for k in sorted(sd.keys()):
         if not k.startswith(prefixes):
+            continue
+        if exclude_substrings and any(sub in k for sub in exclude_substrings):
             continue
         t = sd[k].detach().cpu().contiguous()
         h.update(k.encode("utf-8"))
@@ -377,23 +392,36 @@ class PreallocatedSnapshotPoolV500:
         self,
         model: nn.Module,
         weighted_slots: Sequence[Tuple[int, float]],
+        *,
+        only_trainable: bool = False,
     ) -> Dict[str, Any]:
         pairs = [(int(i) % self.max_slots, float(w)) for i, w in weighted_slots if self._meta[int(i) % self.max_slots]["valid"] and float(w) > 0.0]
         if not pairs:
             raise ValueError("No valid snapshots for Soup")
         w_sum = sum(w for _, w in pairs)
         norm_pairs = [(i, w / w_sum) for i, w in pairs]
+        trainable_names = {n for n, p in model.named_parameters() if p.requires_grad} if only_trainable else None
+        param_names = {n for n, _ in model.named_parameters()}
         sd = model.state_dict()
+        n_merged = 0
         for k, dst in sd.items():
+            if trainable_names is not None:
+                if k not in trainable_names:
+                    continue
+            elif k not in param_names:
+                # Never round-trip frozen buffers (zca_*, rope_*, group_map) through weighted float sums!
+                continue
             if dst.is_floating_point():
                 acc = torch.zeros(dst.shape, dtype=torch.float32, device=dst.device)
                 for si, wi in norm_pairs:
                     acc.add_(self._slots[si][k].to(device=dst.device, dtype=torch.float32), alpha=wi)
                 dst.copy_(acc.to(dtype=dst.dtype))
+                n_merged += 1
             else:
                 dst.copy_(self._slots[norm_pairs[0][0]][k].to(device=dst.device))
+                n_merged += 1
         _invalidate_model_caches(model)
-        return {"slots": norm_pairs, "n_merged": len(norm_pairs)}
+        return {"slots": norm_pairs, "n_merged": n_merged}
 
     def valid_indices(self) -> List[int]:
         return [i for i, m in enumerate(self._meta) if m["valid"]]
@@ -513,7 +541,7 @@ def _try_build_qat_row_spans(
         numel = int(p.numel())
         if numel <= 0:
             continue
-        if len(shp) < 2:
+        if (len(shp) < 2) or (".lora_" in name):
             mode = 0
         else:
             cols = 1
@@ -988,6 +1016,22 @@ def _soft_dice_loss(logits: torch.Tensor, targets: torch.Tensor, weights: torch.
     return (1.0 - (2.0 * inter[has_pos] + 1e-4) / (denom[has_pos] + 1e-4)).mean()
 
 
+def _fp32_xlogy_kl(p_tgt: torch.Tensor, log_p_stu: torch.Tensor) -> torch.Tensor:
+    """Strict FP32 `xlogy` KL divergence (avoids FP16 log underflow)."""
+    p = p_tgt.float().clamp_min(0.0)
+    p = p / p.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    return (torch.special.xlogy(p, p.clamp_min(1e-12)) - p * log_p_stu.float()).sum(dim=-1)
+
+
+def _fp32_jsd_3c(p_a: torch.Tensor, p_b: torch.Tensor) -> torch.Tensor:
+    """Normalized `ln(3)` Jensen-Shannon divergence in strict FP32."""
+    pa = p_a.float().clamp_min(1e-7)
+    pb = p_b.float().clamp_min(1e-7)
+    m = 0.5 * (pa + pb)
+    js = 0.5 * (_fp32_xlogy_kl(pa, torch.log(m)) + _fp32_xlogy_kl(pb, torch.log(m)))
+    return js / math.log(3.0)
+
+
 def _compute_text_loss_v500(
     out: Mapping[str, torch.Tensor],
     batch: Mapping[str, torch.Tensor],
@@ -998,29 +1042,167 @@ def _compute_text_loss_v500(
     e1_w: float = 0.25,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     dev = out["logit_ai_3"].device
-    y_ai = batch["y_ai"].to(dev, dtype=torch.long)
-    y_pr = batch["y_pr"].to(dev, dtype=torch.long)
+    y_ai_raw = batch["y_ai"].to(dev)
+    has_ai = batch.get("has_ai", (y_ai_raw >= 0).float()).to(dev, dtype=torch.float32).clamp(0.0, 1.0)
+    y_ai = y_ai_raw.long().clamp(0, 2)
+    y_pr_raw = batch["y_pr"].to(dev)
+    y_pr = y_pr_raw.long().clamp(0, 2)
+    y_promo_int = batch["y_promo"].to(dev, dtype=torch.long).clamp(0, 2) if "y_promo" in batch else y_pr
     is_q3 = batch.get("is_q3", torch.zeros_like(y_ai, dtype=torch.float32)).to(dev, dtype=torch.float32)
-    l_ai = F.cross_entropy(out["logit_ai_3"].float(), y_ai.clamp(0, 2), label_smoothing=0.01)
-    l_pr = F.cross_entropy(out["logit_pr_3"].float(), y_pr.clamp(0, 2), label_smoothing=0.01)
+    is_hu = batch.get("is_hu_clean", ((y_ai_raw == 0).float())).to(dev, dtype=torch.float32)
+    sw = batch.get("sample_weight", torch.ones_like(y_ai, dtype=torch.float32)).to(dev, dtype=torch.float32).clamp(0.1, 10.0)
+    has_pr = batch.get("has_pr", torch.ones_like(y_ai, dtype=torch.float32)).to(dev, dtype=torch.float32)
+    has_st = batch.get("has_st", torch.zeros_like(y_ai, dtype=torch.float32)).to(dev, dtype=torch.float32)
+    is_soft_t2 = batch.get("is_soft_t2", torch.zeros_like(y_ai, dtype=torch.float32)).to(dev, dtype=torch.float32)
+
+    la_f = out["logit_ai_3"].float()
+    lp_f = out["logit_pr_3"].float()
+    log_pa = F.log_softmax(la_f, dim=-1)
+    log_pp = F.log_softmax(lp_f, dim=-1)
+    pa = log_pa.exp()
+
+    # Soft AI label (`v320` `y_ai_soft` when present, else smoothed one-hot), masked by `has_ai` (#640 §2)
+    if "y_ai_soft" in batch and batch["y_ai_soft"].ndim == 1 and batch["y_ai_soft"].shape[0] == y_ai.shape[0]:
+        s_ai = batch["y_ai_soft"].to(dev, dtype=torch.float32).clamp(0.0, 1.0)
+        p_t2 = is_soft_t2 * 0.5
+        p_tgt_ai = torch.stack([(1.0 - s_ai).clamp_min(0.0), (s_ai * (1.0 - p_t2)).clamp_min(0.0), (s_ai * p_t2).clamp_min(0.0)], dim=-1)
+        p_tgt_ai = p_tgt_ai / p_tgt_ai.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        l_ai_vec = -(p_tgt_ai * log_pa).sum(dim=-1)
+    else:
+        l_ai_vec = F.cross_entropy(la_f, y_ai, label_smoothing=0.01, reduction="none")
+    w_ai = sw * has_ai
+    l_ai = (l_ai_vec * w_ai).sum() / w_ai.sum().clamp_min(1.0) if bool((w_ai > 0.0).any()) else la_f.sum() * 0.0
+
+    # Promo loss masked by `has_pr`: use 3-class `y_promo` when integer class index (never clamp 2 -> 1! #640 §1)
+    use_soft_pr = (
+        y_pr_raw.is_floating_point()
+        and y_pr_raw.ndim == 1
+        and "has_pr" in batch
+        and (float(y_pr_raw.max().item()) <= 1.0 if y_pr_raw.numel() > 0 else False)
+        and (bool(((y_pr_raw > 0.0) & (y_pr_raw < 1.0)).any()) or "y_promo" not in batch)
+    )
+    if use_soft_pr:
+        p_pr = y_pr_raw.float().clamp(0.0, 1.0)
+        tgt_pr = torch.stack([1.0 - p_pr, p_pr * 0.5, p_pr * 0.5], dim=-1)
+        l_pr_vec = -(tgt_pr * log_pp).sum(dim=-1)
+    else:
+        l_pr_vec = F.cross_entropy(lp_f, y_promo_int, label_smoothing=0.01, reduction="none")
+    w_pr = sw * has_pr.clamp(0.0, 1.0)
+    l_pr = (l_pr_vec * w_pr).sum() / w_pr.sum().clamp_min(1.0) if bool((w_pr > 0.0).any()) else l_ai.new_tensor(0.0)
+
+    # 5-family super-teacher distillation (`t_ai_s012`, `t_pr_s012`): Huber-tanh-PoE FKL + ln(3) JSD-T
+    l_st = l_ai.new_tensor(0.0)
+    if bool((has_st > 0.5).any()) and "t_ai_s012" in batch:
+        ta_raw = batch["t_ai_s012"].to(dev, dtype=torch.float32)
+        if ta_raw.ndim == 1:
+            ta_s = ta_raw.clamp(0.0, 1.0)
+            p_ta = torch.stack([1.0 - ta_s, ta_s * 0.5, ta_s * 0.5], dim=-1)
+        else:
+            p_ta = F.softmax(ta_raw.clamp(-12.0, 12.0), dim=-1)
+        # Huber-tanh stabilized PoE mixture (avoids runaway teacher outliers)
+        poe_logit = 0.7 * torch.log(p_ta.clamp_min(1e-6)) + 0.3 * torch.tanh(la_f * 0.25) * 4.0
+        p_poe = F.softmax(poe_logit, dim=-1)
+        fkl_ai = _fp32_xlogy_kl(p_ta, log_pa)
+        jsd_ai = _fp32_jsd_3c(pa, p_poe)
+        st_vec = 0.65 * fkl_ai + 0.35 * jsd_ai
+        if "t_pr_s012" in batch:
+            tp_raw = batch["t_pr_s012"].to(dev, dtype=torch.float32)
+            p_tp = (
+                torch.stack([1.0 - tp_raw.clamp(0.0, 1.0), tp_raw.clamp(0.0, 1.0) * 0.5, tp_raw.clamp(0.0, 1.0) * 0.5], dim=-1)
+                if tp_raw.ndim == 1 else F.softmax(tp_raw.clamp(-12.0, 12.0), dim=-1)
+            )
+            st_vec = st_vec + 0.5 * _fp32_xlogy_kl(p_tp, log_pp)
+        w_st = has_st.clamp(0.0, 1.0) * sw
+        l_st = (st_vec * w_st).sum() / w_st.sum().clamp_min(1.0)
+
     y_bin = (y_ai > 0).float()
-    l_pauc = _hu_nonq3_toppush_pauc(out["z_ai"], y_bin, is_q3, bank=pauc_bank) if pauc_w > 0.0 else l_ai.new_tensor(0.0)
+    inelig_neg = (((y_bin < 0.5) & ((is_q3 > 0.5) | (is_hu < 0.5) | (has_ai < 0.5))) | (has_ai < 0.5)).float()
+    l_pauc = _hu_nonq3_toppush_pauc(out["z_ai"], y_bin * has_ai, inelig_neg, bank=pauc_bank) if (pauc_w > 0.0 and bool((has_ai > 0.5).any())) else l_ai.new_tensor(0.0)
     l_e1 = l_ai.new_tensor(0.0)
     if e1_out is not None and e1_w > 0.0:
-        pa = F.softmax(out["logit_ai_3"].float(), dim=-1).clamp_min(1e-7)
         pb = F.softmax(e1_out["logit_ai_3"].float(), dim=-1).clamp_min(1e-7)
-        l_e1 = 0.5 * (
-            (torch.special.xlogy(pa, pa) - pa * torch.log(pb)).sum(dim=-1).mean()
-            + (torch.special.xlogy(pb, pb) - pb * torch.log(pa)).sum(dim=-1).mean()
-        )
-    loss = l_ai + 1.15 * l_pr + pauc_w * l_pauc + e1_w * l_e1
+        l_e1 = _fp32_jsd_3c(pa, pb).mean()
+    loss = l_ai + 1.15 * l_pr + 0.45 * l_st + pauc_w * l_pauc + e1_w * l_e1
     return loss, {
         "loss": float(loss.detach().item()),
         "l_ai": float(l_ai.detach().item()),
         "l_pr": float(l_pr.detach().item()),
+        "l_st": float(l_st.detach().item()),
         "l_pauc": float(l_pauc.detach().item()),
         "l_e1": float(l_e1.detach().item()),
     }
+
+
+def _apply_real_e1_batch_v500(
+    batch: Mapping[str, Any],
+    *,
+    tok: Any,
+    charlm: Any,
+    max_len: int,
+    engram_prime_mod: int,
+    rng: random.Random,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Re-tokenize `_apply_e1_text_aug_v500(raw_text)` when real tokenizer & `raw_text` exist."""
+    raw_texts = batch.get("raw_text")
+    if tok is None or not isinstance(raw_texts, (list, tuple)) or not raw_texts:
+        return (
+            batch["token_ids"].to(device, dtype=torch.int32),
+            batch["attn_mask"].to(device, dtype=torch.float32),
+            batch["eg_ids"].to(device, dtype=torch.int32),
+            torch.clamp(batch["tok_side20"].to(device, dtype=torch.float32) + 0.01, -5.0, 5.0),
+        )
+    ids_l, msk_l, s20_l, eg_l = [], [], [], []
+    for txt in raw_texts:
+        aug_txt = _apply_e1_text_aug_v500(str(txt), rng)
+        tid, msk, s20, _ = _encode_head_tail_side20_v500(aug_txt, max_len, tok, charlm)
+        eg = compute_engram_ids_v500(tid, vocab_mod=engram_prime_mod, n_heads=4)
+        ids_l.append(tid)
+        msk_l.append(msk)
+        s20_l.append(s20)
+        eg_l.append(eg)
+    return (
+        torch.stack(ids_l, dim=0).to(device, dtype=torch.int32),
+        torch.stack(msk_l, dim=0).to(device, dtype=torch.float32),
+        torch.stack(eg_l, dim=0).to(device, dtype=torch.int32),
+        torch.stack(s20_l, dim=0).to(device, dtype=torch.float32),
+    )
+
+
+def _compute_wwm_mlm_loss_v500(
+    model: MeguvizOmniV500Model,
+    mlm_proj: nn.Module,
+    batch: Mapping[str, Any],
+    device: torch.device,
+    *,
+    mask_prob: float = 0.15,
+    mask_token_id: int = 3,
+    special_prefix: int = CTC_SPECIAL_PREFIX_LEN,
+) -> torch.Tensor:
+    """VarLen WWM-MLM loss using standalone local `mlm_proj` (zero `model.state_dict()` pollution)."""
+    t_ids = batch["token_ids"].to(device, dtype=torch.int32)
+    t_msk = batch["attn_mask"].to(device, dtype=torch.float32)
+    eg = batch["eg_ids"].to(device, dtype=torch.int32)
+    ts20 = batch["tok_side20"].to(device, dtype=torch.float32)
+    eligible = (t_msk > 0.5) & (t_ids >= int(special_prefix))
+    if not bool(eligible.any()):
+        eligible = (t_msk > 0.5) & (t_ids > 0)
+    rand = torch.rand_like(t_msk)
+    m_pos = eligible & (rand < float(mask_prob))
+    if not bool(m_pos.any()) and bool(eligible.any()):
+        first_idx = eligible.float().argmax(dim=-1)
+        row_ok = eligible.any(dim=-1)
+        m_pos[torch.arange(t_ids.shape[0], device=device)[row_ok], first_idx[row_ok]] = True
+    masked_ids = torch.where(m_pos, torch.full_like(t_ids, int(mask_token_id)), t_ids)
+    out = model.forward_text(masked_ids, t_msk, eg, ts20, return_features=True)
+    h_sel = out["h_last"][m_pos].float()
+    if h_sel.shape[0] == 0:
+        return out["logit_ai_3"].sum() * 0.0
+    proj_e = mlm_proj(h_sel).float()
+    emb_w = model.b1_text.word_emb_a.weight.float()
+    logits = F.linear(proj_e, emb_w)
+    targets = t_ids[m_pos].long().clamp(0, int(emb_w.shape[0]) - 1)
+    return F.cross_entropy(logits, targets)
 
 
 def _compute_omni_loss_v500(
@@ -1519,6 +1701,7 @@ def fit_up_disjoint_meta_v500(
     x37_fit: Optional[torch.Tensor] = None,
     m6_fit: Optional[torch.Tensor] = None,
     y_av_fit: Optional[torch.Tensor] = None,
+    av_up_ids: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     """5-fold UP-disjoint fit across all 3 isolated `OmniMetaV500Head` heads with `Q11` 0.0-delta fallback."""
     model.meta_head.set_identity_fallback()
@@ -1534,9 +1717,10 @@ def fit_up_disjoint_meta_v500(
     else:
         model.meta_head.meta_t_promo.set_identity_fallback()
         res_promo = {"adopted": False, "fallback_zero_used": True, "drift0": 0.0, "reason": "no_promo_oof"}
-    if z_av_fit is not None and x37_fit is not None and m6_fit is not None and y_av_fit is not None:
+    if z_av_fit is not None and x37_fit is not None and m6_fit is not None and y_av_fit is not None and z_av_fit.numel() > 0:
+        av_ups = av_up_ids if (av_up_ids is not None and len(av_up_ids) == int(z_av_fit.shape[0])) else up_ids
         res_av = _fit_single_meta_head(
-            model.meta_head.meta_av, z_av_fit, x37_fit, m6_fit, y_av_fit, up_ids,
+            model.meta_head.meta_av, z_av_fit, x37_fit, m6_fit, y_av_fit, av_ups,
             n_folds=n_folds, min_gain=min_gain,
         )
     else:
@@ -1733,70 +1917,204 @@ def _run_lardo_and_guarded_qat(
     }
 
 
-def _make_smoke_or_real_data(args: argparse.Namespace, cfg: V500OmniConfig, batch_size: int) -> Tuple[List[Dict[str, torch.Tensor]], List[Dict[str, torch.Tensor]], List[str]]:
-    if args.smoke_test or args.shards_dir is None or not Path(args.shards_dir).is_dir():
+def _attach_lora_if_present_in_sd(model: MeguvizOmniV500Model, sd: Mapping[str, Any]) -> int:
+    """Auto-attach unfolded Block-3 `Omni-LoRA` before `load_state_dict(..., strict=True)` (#621 §2)."""
+    for k, v in sd.items():
+        if ".lora_a" in k and hasattr(v, "shape") and len(v.shape) == 2:
+            r = int(v.shape[0])
+            return model.attach_omni_lora(rank=r, alpha=float(2 * r), freeze_base=True)
+    return 0
+
+
+class _CyclicLoaderV500:
+    """Streaming infinite cyclic iterator over a PyTorch `DataLoader` (zero single-batch pinning)."""
+
+    def __init__(self, loader: DataLoader):
+        self.loader = loader
+        self._it: Optional[Iterator[Dict[str, Any]]] = None
+
+    def next_batch(self) -> Dict[str, Any]:
+        if self._it is None:
+            self._it = iter(self.loader)
+        try:
+            return next(self._it)
+        except StopIteration:
+            self._it = iter(self.loader)
+            return next(self._it)
+
+
+def _build_real_or_smoke_bundle(
+    args: argparse.Namespace,
+    cfg: V500OmniConfig,
+    batch_size: int,
+) -> Dict[str, Any]:
+    """Construct streaming train + independent `cal_fit` loaders (zero `cal_cert` access!)."""
+    tok_obj = _load_v500_tokenizer(args.vocab_path) if (args.vocab_path and Path(args.vocab_path).is_file()) else None
+    clm_obj = _load_v500_charlm(args.charlm_path) if (args.charlm_path and Path(args.charlm_path).is_file()) else None
+
+    if args.smoke_test:
         n_items = max(batch_size * 2, 4)
-        ds_t = SyntheticTextSmokeDatasetV500(n_items, max_len=16 if args.smoke_test else 128)
-        t_batches = [
-            collate_text_v500([ds_t[i] for i in range(0, min(batch_size, n_items))]),
-            collate_text_v500([ds_t[i] for i in range(min(batch_size, n_items - 1), n_items)]),
-        ]
-        # Guarantee required text labels & smoke-sized ID bounds
-        for bi, tb in enumerate(t_batches):
+        ds_t = SyntheticTextSmokeDatasetV500(n_items, max_len=16)
+        t_batches: List[Dict[str, Any]] = []
+        for s0 in (0, min(batch_size, n_items - 1)):
+            items = [ds_t[i] for i in range(s0, min(s0 + batch_size, n_items))]
+            tb = collate_text_v500(items)
             bs = int(tb["token_ids"].shape[0])
-            if args.smoke_test:
-                t_raw = tb["token_ids"].to(torch.int32)
-                tb["token_ids"] = torch.where(t_raw == 0, t_raw, (t_raw.remainder(cfg.vocab_size - 1) + 1)).to(torch.int32)
-                e_raw = tb["eg_ids"].to(torch.int32)
-                tb["eg_ids"] = torch.where(e_raw == 0, e_raw, (e_raw.remainder(cfg.engram_prime_mod) + 1)).to(torch.int32)
+            t_raw = tb["token_ids"].to(torch.int32)
+            tb["token_ids"] = torch.where(t_raw == 0, t_raw, (t_raw.remainder(cfg.vocab_size - 1) + 1)).to(torch.int32)
+            e_raw = tb["eg_ids"].to(torch.int32)
+            tb["eg_ids"] = torch.where(e_raw == 0, e_raw, (e_raw.remainder(cfg.engram_prime_mod) + 1)).to(torch.int32)
             if "y_ai" not in tb:
                 tb["y_ai"] = torch.tensor([i % 3 for i in range(bs)], dtype=torch.long)
             if "y_pr" not in tb:
-                tb["y_pr"] = torch.tensor([(i + bi) % 3 for i in range(bs)], dtype=torch.long)
+                tb["y_pr"] = torch.tensor([i % 3 for i in range(bs)], dtype=torch.long)
             if "is_q3" not in tb:
-                tb["is_q3"] = torch.tensor([1.0 if (i == 0 and bi == 1) else 0.0 for i in range(bs)], dtype=torch.float32)
+                tb["is_q3"] = torch.tensor([1.0 if (i == 0 and s0 > 0) else 0.0 for i in range(bs)], dtype=torch.float32)
+            t_batches.append(tb)
 
-        win_sec = 8 if args.smoke_test else 60
-        max_f = 2 if args.smoke_test else 6
+        win_sec = 8
+        max_f = 2
         ds_o = SyntheticOmniSmokeDatasetV500(n_items, win_sec=win_sec, max_vis_frames=max_f)
-        o_batches = []
+        o_batches: List[Dict[str, Any]] = []
         for s0 in (0, min(batch_size, n_items - 1)):
             items = [ds_o[i] for i in range(s0, min(s0 + batch_size, n_items))]
             if not items:
                 continue
             ob = collate_omni_v500(items)
-            if args.smoke_test:
-                ob["mel"] = torch.randn((len(items), 64, cfg.n_mels), dtype=torch.float32)
-                ob["vis_images"] = torch.randn((len(items), max_f, 3, 64, 64), dtype=torch.float32)
-                p_raw = ob["page_input_ids"].to(torch.int32)
-                ob["page_input_ids"] = torch.where(p_raw == 0, p_raw, (p_raw.remainder(cfg.vocab_size - 1) + 1)).to(torch.int32)
-                pe_raw = ob["page_engram_ids"].to(torch.int32)
-                ob["page_engram_ids"] = torch.where(pe_raw == 0, pe_raw, (pe_raw.remainder(cfg.engram_prime_mod) + 1)).to(torch.int32)
+            ob["mel"] = torch.randn((len(items), 64, cfg.n_mels), dtype=torch.float32)
+            ob["vis_images"] = torch.randn((len(items), max_f, 3, 64, 64), dtype=torch.float32)
+            p_raw = ob["page_input_ids"].to(torch.int32)
+            ob["page_input_ids"] = torch.where(p_raw == 0, p_raw, (p_raw.remainder(cfg.vocab_size - 1) + 1)).to(torch.int32)
+            pe_raw = ob["page_engram_ids"].to(torch.int32)
+            ob["page_engram_ids"] = torch.where(pe_raw == 0, pe_raw, (pe_raw.remainder(cfg.engram_prime_mod) + 1)).to(torch.int32)
             o_batches.append(ob)
+
         sample_texts = [
             "今天分享一个超好用的开源工具，大家可以在评论区交流讨论。",
             "这视频节奏太好了，[doge] 看完直接关注了！",
             "关于模型量化误差分析，这里给出三个关键实验结论。",
             "欢迎一键三连支持一下UP主，下期继续更新进阶教程！",
         ]
-        return t_batches, o_batches, sample_texts
+        return {
+            "t_train_cyc": _CyclicLoaderV500(DataLoader(t_batches, batch_size=None, shuffle=False)),
+            "t_cal_eval": t_batches,
+            "t_cf_cyc": None,
+            "o_train_cyc": _CyclicLoaderV500(DataLoader(o_batches, batch_size=None, shuffle=False)),
+            "o_cal_eval": o_batches,
+            "cal_text_recs": [],
+            "cal_omni_recs": [],
+            "sample_texts": sample_texts,
+            "tok": tok_obj,
+            "charlm": clm_obj,
+            "text_max_len": 16,
+            "n_train_text": n_items,
+            "n_cal_text": n_items,
+            "n_train_omni": n_items,
+            "n_cal_omni": n_items,
+        }
 
-    # Production shard-backed loaders
-    recs: List[Dict[str, Any]] = []
+    # Production shard-backed & real `v320` streaming loaders (strictly `train` + `cal_fit` ONLY!)
+    if tok_obj is None:
+        raise ValueError(
+            "Non-smoke execution requires valid --vocab-path (bili_zero_unk_wp_v500_12k.json); "
+            "refusing silent all-zero tokenization / fake E1 degrade (#640 §3)."
+        )
+    if clm_obj is None:
+        raise ValueError(
+            "Non-smoke execution requires valid --charlm-path (charlm_v500.bin); "
+            "refusing silent CharLM bypass (#640 §3)."
+        )
+    nw = max(0, int(args.num_workers))
+    sp: Dict[str, Any] = {}
     if args.splits_json and Path(args.splits_json).is_file():
-        sp = json.loads(Path(args.splits_json).read_text(encoding="utf-8"))
-        recs = list(sp.get("train", []))
-    if not recs:
-        raise ValueError("No training records found in --splits-json for non-smoke run")
-    text_recs = [r for r in recs if "text" in r] or [{"text": "占位样本", "y_ai": 0, "y_pr": 0}]
-    ds_t_real = TextCommentDatasetV500(text_recs, max_len=512)
-    dl_t = DataLoader(ds_t_real, batch_size=batch_size, shuffle=True, num_workers=0, collate_fn=collate_text_v500)
-    t_batches = [next(iter(dl_t))]
-    ds_o_real = OmniWindowDatasetV500([args.shards_dir], recs, win_sec=60, max_vis_frames=16)
-    dl_o = DataLoader(ds_o_real, batch_size=max(1, batch_size // 4), shuffle=True, num_workers=0, collate_fn=collate_omni_v500)
-    o_batches = [next(iter(dl_o))]
-    sample_texts = [str(r.get("text", "")) for r in text_recs[:64] if r.get("text")]
-    return t_batches, o_batches, sample_texts
+        sp = load_splits_json_v500(args.splits_json)
+    train_vids = list(sp.get("train_vid", sp.get("train", [])))
+    cal_fit_vids = list(sp.get("cal_fit_v5", sp.get("cal_fit", [])))
+
+    # Real text JSONL / JSONL.GZ splits (strictly `cal_role="fit"`, NEVER `"cert"`!)
+    text_train_recs: List[Dict[str, Any]] = []
+    text_cal_recs: List[Dict[str, Any]] = []
+    if args.text_train_jsonl and Path(args.text_train_jsonl).is_file():
+        text_train_recs = load_v320_jsonl_gz(args.text_train_jsonl)
+    else:
+        text_train_recs = [r for r in train_vids if isinstance(r, dict) and r.get("text")]
+    if args.text_cal_jsonl and Path(args.text_cal_jsonl).is_file():
+        text_cal_recs = load_v320_jsonl_gz(args.text_cal_jsonl, cal_role="fit")
+    else:
+        text_cal_recs = [r for r in cal_fit_vids if isinstance(r, dict) and r.get("text")]
+    if not text_train_recs:
+        raise ValueError("No text training records found (provide --text-train-jsonl or text rows in --splits-json).")
+
+    ds_t_tr = TextCommentDatasetV500(
+        text_train_recs, max_len=cfg.max_len, engram_prime_mod=cfg.engram_prime_mod,
+        tokenizer_path=args.vocab_path, charlm_path=args.charlm_path,
+    )
+    dl_t_tr = DataLoader(ds_t_tr, batch_size=batch_size, shuffle=True, num_workers=nw, collate_fn=collate_text_v500, drop_last=False)
+
+    if not text_cal_recs:
+        raise ValueError(
+            "Non-smoke execution requires independent cal_fit text records (--text-cal-jsonl with cal_role='fit' "
+            "or cal_fit_v5 text rows); refusing in-sample train fallback."
+        )
+    ds_t_ca = TextCommentDatasetV500(
+        text_cal_recs, max_len=cfg.max_len, engram_prime_mod=cfg.engram_prime_mod,
+        tokenizer_path=args.vocab_path, charlm_path=args.charlm_path,
+    )
+    t_cal_eval_loader = DataLoader(ds_t_ca, batch_size=batch_size, shuffle=False, num_workers=nw, collate_fn=collate_text_v500)
+
+    t_cf_cyc: Optional[_CyclicLoaderV500] = None
+    if args.text_cf_jsonl and Path(args.text_cf_jsonl).is_file():
+        cf_recs = load_v320_jsonl_gz(args.text_cf_jsonl)
+        if cf_recs:
+            ds_cf = TextCommentDatasetV500(
+                cf_recs, max_len=cfg.max_len, engram_prime_mod=cfg.engram_prime_mod,
+                tokenizer_path=args.vocab_path, charlm_path=args.charlm_path,
+            )
+            t_cf_cyc = _CyclicLoaderV500(DataLoader(ds_cf, batch_size=max(1, batch_size // 2), shuffle=True, num_workers=nw, collate_fn=collate_text_v500))
+
+    # Real video-audio shard loaders (`cal_fit_v5` kept strictly independent!)
+    omni_bs = max(1, batch_size // 4)
+    if args.shards_dir and Path(args.shards_dir).is_dir() and train_vids:
+        ds_o_tr = OmniWindowDatasetV500(
+            [args.shards_dir], train_vids, win_sec=60, max_vis_frames=16, training=True,
+            tokenizer_path=args.vocab_path, charlm_path=args.charlm_path,
+            video_meta_backfill_path=args.video_meta_backfill,
+            engram_prime_mod=cfg.engram_prime_mod,
+        )
+        dl_o_tr = DataLoader(ds_o_tr, batch_size=omni_bs, shuffle=True, num_workers=nw, collate_fn=collate_omni_v500)
+        if not cal_fit_vids:
+            raise ValueError(
+                "Non-smoke execution requires independent cal_fit_v5 video records in --splits-json; "
+                "refusing in-sample train fallback."
+            )
+        ds_o_ca = OmniWindowDatasetV500(
+            [args.shards_dir], cal_fit_vids, win_sec=60, max_vis_frames=16, training=False,
+            tokenizer_path=args.vocab_path, charlm_path=args.charlm_path,
+            video_meta_backfill_path=args.video_meta_backfill,
+            engram_prime_mod=cfg.engram_prime_mod,
+        )
+        o_cal_eval_loader = DataLoader(ds_o_ca, batch_size=omni_bs, shuffle=False, num_workers=nw, collate_fn=collate_omni_v500)
+    else:
+        raise ValueError("Non-smoke execution requires valid --shards-dir and train_vid records in --splits-json.")
+
+    sample_texts = [str(r.get("text", "")) for r in text_train_recs[:64] if r.get("text")]
+    return {
+        "t_train_cyc": _CyclicLoaderV500(dl_t_tr),
+        "t_cal_eval": t_cal_eval_loader,
+        "t_cf_cyc": t_cf_cyc,
+        "o_train_cyc": _CyclicLoaderV500(dl_o_tr),
+        "o_cal_eval": o_cal_eval_loader,
+        "cal_text_recs": text_cal_recs,
+        "cal_omni_recs": cal_fit_vids,
+        "sample_texts": sample_texts,
+        "tok": tok_obj,
+        "charlm": clm_obj,
+        "text_max_len": cfg.max_len,
+        "n_train_text": len(text_train_recs),
+        "n_cal_text": len(text_cal_recs),
+        "n_train_omni": len(train_vids),
+        "n_cal_omni": len(cal_fit_vids),
+    }
 
 
 def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1839,6 +2157,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     if args.init_ckpt and Path(args.init_ckpt).is_file():
         ck = torch.load(str(args.init_ckpt), map_location="cpu", weights_only=True)
         sd = ck.get("state_dict", ck.get("model_state", ck)) if isinstance(ck, dict) else ck
+        _attach_lora_if_present_in_sd(model, sd)
         model.load_state_dict(sd, strict=False)
         _invalidate_model_caches(model)
     elif (not args.smoke_test) and (not args.resume) and (stages_to_run[0] != "stage0-pretrain"):
@@ -1849,6 +2168,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         if chosen_handoff.is_file():
             ck = torch.load(str(chosen_handoff), map_location="cpu", weights_only=True)
             sd = ck.get("state_dict", ck.get("model_state", ck)) if isinstance(ck, dict) else ck
+            _attach_lora_if_present_in_sd(model, sd)
             model.load_state_dict(sd, strict=True)
             _invalidate_model_caches(model)
             receipt["auto_loaded_handoff"] = str(chosen_handoff)
@@ -1862,17 +2182,37 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     amp_dtype = torch.float16 if bool(hw.get("requires_grad_scaler", False)) else torch.bfloat16
     use_amp = bool(device.type == "cuda" and hw.get("precision") in ("bf16", "fp16"))
 
-    t_batches, o_batches, sample_texts = _make_smoke_or_real_data(args, cfg, micro_bs)
+    data_b = _build_real_or_smoke_bundle(args, cfg, micro_bs)
+    t_train_cyc: _CyclicLoaderV500 = data_b["t_train_cyc"]
+    t_cal_eval = data_b["t_cal_eval"]
+    t_cf_cyc: Optional[_CyclicLoaderV500] = data_b["t_cf_cyc"]
+    o_train_cyc: _CyclicLoaderV500 = data_b["o_train_cyc"]
+    o_cal_eval = data_b["o_cal_eval"]
+    cal_text_recs: List[Dict[str, Any]] = data_b["cal_text_recs"]
+    cal_omni_recs: List[Dict[str, Any]] = data_b["cal_omni_recs"]
+    sample_texts: List[str] = data_b["sample_texts"]
+    tok_obj = data_b["tok"]
+    clm_obj = data_b["charlm"]
+    text_max_len: int = int(data_b["text_max_len"])
+    receipt["data_counts"] = {
+        "n_train_text": int(data_b["n_train_text"]),
+        "n_cal_text": int(data_b["n_cal_text"]),
+        "n_train_omni": int(data_b["n_train_omni"]),
+        "n_cal_omni": int(data_b["n_cal_omni"]),
+    }
     mel_ext = GpuLogMelSpecAugExtractorV500(n_mels=cfg.n_mels).to(device)
     teacher_reader = TeacherCacheReaderV500(
         cache_dir=Path(args.teacher_cache_dir) if args.teacher_cache_dir else None,
         mock=bool(args.smoke_test or args.mock_teachers),
+        max_han_id=cfg.cjk_vocab_end,
+        cfg=cfg,
     )
     gen = torch.Generator(device=device).manual_seed(args.seed)
 
-    spine_sha = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"))
+    spine_sha = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",))
     block234_sha = _state_dict_prefix_sha256(model, ("b2_aud", "b3_omni_tmp", "b4_vis"))
     e1_rng = random.Random(args.seed + 101)
+    eval_every = max(1, int(args.eval_every)) if not args.smoke_test else 1
 
     if args.resume:
         restored = ckpt_mgr.load_latest(model)
@@ -1888,29 +2228,33 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
     for st_name in stages_to_run:
         if st_name == "stage0-pretrain":
+            mmbert_info: Optional[Dict[str, Any]] = None
+            if args.mmbert_dir and Path(args.mmbert_dir).is_dir():
+                mmbert_info = model.init_from_mmbert_small(args.mmbert_dir)
+                _invalidate_model_caches(model)
             e1_rate = _e1_non_identity_rate(sample_texts, lambda s: _apply_e1_text_aug_v500(s, e1_rng))
             assert e1_rate >= 0.85, f"Q7 E1 non-identity rate {e1_rate:.3f} < 0.85"
             freeze_prefixes(model, (), ("b0_r0", "b1_text"))
+            # Standalone local WWM-MLM projection head (NEVER attached to model per #621 §1)
+            mlm_proj = nn.Linear(cfg.dim, cfg.emb_dim, bias=False).to(device)
             opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=args.lr, weight_decay=0.01)
+            opt.add_param_group({"params": list(mlm_proj.parameters()), "lr": args.lr, "base_lr": args.lr, "weight_decay": 0.0})
             wsd = WsdLrScheduleV500(args.lr, args.lr * 0.05, max(1, n_steps // 4), max(1, n_steps // 2), max(1, n_steps // 4))
             model.train()
-            last_m: Dict[str, float] = {}
+            mlm_proj.train()
+            last_mlm = 0.0
             for s in range(1, n_steps + 1):
                 _set_optimizer_lr_ratio(opt, wsd.lr_at(s) / max(args.lr, 1e-12))
                 opt.zero_grad(set_to_none=True)
-                tb = t_batches[(s - 1) % len(t_batches)]
+                tb = t_train_cyc.next_batch()
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                    out = model.forward_text(
-                        tb["token_ids"].to(device, dtype=torch.int32),
-                        tb["attn_mask"].to(device, dtype=torch.float32),
-                        tb["eg_ids"].to(device, dtype=torch.int32),
-                        tb["tok_side20"].to(device, dtype=torch.float32),
-                    )
-                    loss, last_m = _compute_text_loss_v500(out, tb, pauc_w=0.0, e1_w=0.0)
+                    loss = _compute_wwm_mlm_loss_v500(model, mlm_proj, tb, device)
                 (scaler.scale(loss) if scaler else loss).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
+                last_mlm = float(loss.detach().item())
+            spine_sha = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",))
             ckpt_mgr.save_async(model, opt, {"step": n_steps, "branch_id": "plateau", "spine_sha256": spine_sha, "min_save_step": min_save_step}, sync=args.smoke_test)
-            receipt["stages"][st_name] = {"e1_non_id_rate": round(e1_rate, 4), "opt": opt_info, "metrics": last_m}
+            receipt["stages"][st_name] = {"e1_non_id_rate": round(e1_rate, 4), "mmbert_init": mmbert_info, "opt": opt_info, "wwm_mlm_loss": round(last_mlm, 6)}
 
         elif st_name == "m1-text":
             freeze_prefixes(model, (), ("b0_r0", "b1_text"))
@@ -1920,120 +2264,224 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             best_step = 0
             pauc_bank_buf: List[torch.Tensor] = []
             model.train()
+            last_m_t: Dict[str, float] = {}
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
-                tb = t_batches[(s - 1) % len(t_batches)]
+                tb = t_train_cyc.next_batch()
                 t_ids = tb["token_ids"].to(device, dtype=torch.int32)
                 t_msk = tb["attn_mask"].to(device, dtype=torch.float32)
                 eg = tb["eg_ids"].to(device, dtype=torch.int32)
                 ts20 = tb["tok_side20"].to(device, dtype=torch.float32)
+                e_ids, e_msk, e_eg, e_ts20 = _apply_real_e1_batch_v500(
+                    tb, tok=tok_obj, charlm=clm_obj, max_len=text_max_len,
+                    engram_prime_mod=cfg.engram_prime_mod, rng=e1_rng, device=device,
+                )
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                     out = model.forward_text(t_ids, t_msk, eg, ts20)
-                    out_e1 = model.forward_text(t_ids, t_msk, eg, torch.clamp(ts20 + 0.01, -5.0, 5.0))
+                    out_e1 = model.forward_text(e_ids, e_msk, e_eg, e_ts20)
                     bank_t = torch.cat(pauc_bank_buf, dim=0) if pauc_bank_buf else None
-                    loss, m_t = _compute_text_loss_v500(out, tb, pauc_bank=bank_t, pauc_w=0.15, e1_out=out_e1, e1_w=0.20)
+                    loss, last_m_t = _compute_text_loss_v500(out, tb, pauc_bank=bank_t, pauc_w=0.15, e1_out=out_e1, e1_w=0.20)
+                    if t_cf_cyc is not None:
+                        cb = t_cf_cyc.next_batch()
+                        cf_out = model.forward_text(
+                            cb["token_ids"].to(device, dtype=torch.int32),
+                            cb["attn_mask"].to(device, dtype=torch.float32),
+                            cb["eg_ids"].to(device, dtype=torch.int32),
+                            cb["tok_side20"].to(device, dtype=torch.float32),
+                        )
+                        cf_y = (cb["y_ai"].to(device) > 0).float()
+                        cf_sgn = torch.where(cf_y > 0.5, torch.ones_like(cf_y), -torch.ones_like(cf_y))
+                        loss = loss + 0.15 * F.softplus(0.5 - cf_sgn * cf_out["z_ai"].float()).mean()
                 (scaler.scale(loss) if scaler else loss).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler, qat_spans=qat_spans)
-                # Update L1-compliant `hu_nonq3`-only bank
+                # Update L1-compliant `hu_nonq3`-only bank (exclude `has_ai == 0` / `y_ai < 0`!)
                 with torch.no_grad():
-                    y_bin = (tb["y_ai"].to(device) > 0).float()
+                    y_ai_b = tb["y_ai"].to(device)
+                    has_ai_b = tb.get("has_ai", (y_ai_b >= 0).float()).to(device)
+                    y_bin = (y_ai_b > 0).float()
                     is_q3 = tb.get("is_q3", torch.zeros_like(y_bin)).to(device)
-                    hn_m = (y_bin < 0.5) & (is_q3 < 0.5)
+                    is_hu = tb.get("is_hu_clean", (y_ai_b == 0).float()).to(device)
+                    hn_m = (has_ai_b > 0.5) & (y_bin < 0.5) & (is_q3 < 0.5) & (is_hu > 0.5)
                     if bool(hn_m.any()):
                         pauc_bank_buf.append(out["z_ai"][hn_m].detach())
                         if len(pauc_bank_buf) > 16:
                             pauc_bank_buf.pop(0)
-                if s >= min_save_step:
-                    cur_sel = _eval_text_fit_sel(model, t_batches, device)
+                if s >= min_save_step and (s % eval_every == 0 or s == n_steps):
+                    cur_sel = _eval_text_fit_sel(model, t_cal_eval, device)
                     if cur_sel > best_sel:
                         best_sel = cur_sel
                         best_step = s
                         snap_pool.save_into(0, model, tag="m1_best", step=s, score=cur_sel)
             if snap_pool.valid_indices():
                 snap_pool.save_into(1, model, tag="m1_tail", step=n_steps, score=best_sel)
-                snap_pool.apply_soup(model, [(0, 0.6), (1, 0.4)])
+                snap_pool.apply_soup(model, [(0, 0.6), (1, 0.4)], only_trainable=True)
             qat_rep = _run_lardo_and_guarded_qat(
                 model, stage_name="m1", prefix_scope=("b0_r0", "b1_text"),
-                eval_fn=lambda: _eval_text_fit_sel(model, t_batches, device),
-                step_fn=lambda _st: _text_single_step(model, opt, t_batches[0], device, amp_dtype, use_amp, scaler),
+                eval_fn=lambda: _eval_text_fit_sel(model, t_cal_eval, device),
+                step_fn=lambda _st: _text_single_step(model, opt, t_train_cyc.next_batch(), device, amp_dtype, use_amp, scaler),
                 qat_steps=n_qat, work_dir=work_dir,
             )
-            spine_sha = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"))
-            receipt["stages"][st_name] = {"best_step": best_step, "best_sel": round(best_sel, 6), "opt": opt_info, "qat": qat_rep, "spine_sha256": spine_sha}
+            # Fit FP64 shrinkage-ZCA strictly on word_emb_a[8:cjk_end] BEFORE sealing spine_sha256!
+            zca_info = model.fit_and_set_shrinkage_zca(shrinkage_lambda=0.05)
+            spine_sha = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",))
+            receipt["stages"][st_name] = {
+                "best_step": best_step, "best_sel": round(best_sel, 6), "opt": opt_info,
+                "qat": qat_rep, "zca": zca_info, "metrics": last_m_t, "spine_sha256": spine_sha,
+            }
 
         elif st_name == "m2a-audio":
-            assert _state_dict_prefix_sha256(model, ("b0_r0", "b1_text")) == spine_sha, "spine_sha256 drifted before M2a!"
+            assert _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",)) == spine_sha, "spine_sha256 drifted before M2a!"
             freeze_prefixes(model, ("b0_r0", "b1_text"), ("b2_aud",))
+            # Standalone local 512-d audio alignment projection (outside model per #621 §1 / #635 §4)
+            aut_proj = nn.Linear(cfg.dim, 512, bias=False).to(device)
             opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.8, weight_decay=0.01)
+            opt.add_param_group({"params": list(aut_proj.parameters()), "lr": args.lr * 0.8, "base_lr": args.lr * 0.8, "weight_decay": 0.0})
             plan_m2a = plan_single_gpu_teacher_execution_v500(
                 96.0 if device.type == "cuda" else 16.0,
                 12 if device.type == "cuda" else 0,
                 0,
             )
             model.train()
-            last_kl = 0.0
+            aut_proj.train()
+            last_kl, last_aut, last_vad = 0.0, 0.0, 0.0
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
-                ob = o_batches[(s - 1) % len(o_batches)]
+                ob = o_train_cyc.next_batch()
                 mel = _mel_from_omni_batch(ob, mel_ext, device, stage=st_name, training=True, generator=gen)
-                wb = _move_omni_batch_for_model(ob, device)
-                wb["mel"] = mel
+                mel_mask_in: Optional[torch.Tensor] = None
+                if "mel_mask" in ob and isinstance(ob["mel_mask"], torch.Tensor):
+                    mm_raw = ob["mel_mask"].to(device, dtype=torch.float32)
+                    t_mel = int(mel.shape[1])
+                    if mm_raw.shape[1] == t_mel:
+                        mel_mask_in = mm_raw
+                    elif mm_raw.shape[1] > t_mel:
+                        mel_mask_in = F.adaptive_max_pool1d(mm_raw.unsqueeze(1), t_mel).squeeze(1)
+                    else:
+                        mel_mask_in = F.pad(mm_raw, (0, t_mel - int(mm_raw.shape[1])), value=0.0)
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                    out = model.forward_omni(wb, is_live=False)
-                ctc_logits = out["ctc_logits_12hz"].float()
+                    ao = model.forward_audio(mel, mel_mask=mel_mask_in)
+                ctc_logits = ao["ctc_logits_12hz"].float()
+                vad_logits = ao["vad_logits_12hz"].float()
+                aud_tok = ao["aud_tok"].float()
                 B_a, T12, V_stu = int(ctc_logits.shape[0]), int(ctc_logits.shape[1]), int(ctc_logits.shape[2])
-                tb_c = teacher_reader.fetch_batch([f"w{i}" for i in range(B_a)], t12=T12, device=device)
+                if mel_mask_in is not None and int(mel_mask_in.shape[1]) >= 8:
+                    m12_pool = F.avg_pool1d(mel_mask_in.unsqueeze(1), kernel_size=8, stride=8).squeeze(1)
+                    if int(m12_pool.shape[1]) < T12:
+                        m12_pool = F.pad(m12_pool, (0, T12 - int(m12_pool.shape[1])), value=0.0)
+                    mask_12hz = (m12_pool[:, :T12] > 0.5).float()
+                else:
+                    mask_12hz = torch.ones((B_a, T12), device=device, dtype=torch.float32)
+                w_ids = (
+                    [f"w{i}" for i in range(B_a)]
+                    if (args.smoke_test or "window_id" not in ob)
+                    else [str(x) for x in ob["window_id"]]
+                )
+                tb_c = teacher_reader.fetch_batch(w_ids, t12=T12, device=device)
                 top14_ids = tb_c["ctc_top14_ids"][:, :T12, :].to(device, dtype=torch.long)
                 blank_slot = V_stu - 1
                 rem_slot = V_stu
                 if V_stu != CTC_STUDENT_LOGITS:
                     top14_ids = top14_ids.remainder(max(1, blank_slot))
-                # Strict FP32 xlogy RB-KL outside BF16 autocast (#535 §3!)
+                # 1. Strict FP32 xlogy RB-KL outside BF16 autocast, masked by valid audio frames (#535 §3 / #635 §2!)
                 loss_kl = soft_ctc_rb_kl_fp32(
                     ctc_logits,
                     top14_ids,
                     tb_c["ctc_buckets17_p"][:, :T12, :].to(device, dtype=torch.float32),
-                    torch.ones((B_a, T12), device=device, dtype=torch.float32),
+                    mask_12hz,
                     tb_c["w_ctc_gate"].to(device, dtype=torch.float32),
                     blank_idx=blank_slot,
                     rem_idx=rem_slot,
                 )
-                (scaler.scale(loss_kl) if scaler else loss_kl).backward()
+                # 2. 512-d Qwen3-ASR `aut_feat` cosine + L1 alignment (masked by `mask_12hz`)
+                m12_den = mask_12hz.sum().clamp_min(1.0)
+                aut_tgt = tb_c["aut_feat"][:, :T12, :].to(device, dtype=torch.float32)
+                aud_up = F.interpolate(aud_tok.transpose(1, 2), size=T12, mode="linear", align_corners=False).transpose(1, 2)
+                aut_pred = aut_proj(aud_up).float()
+                aut_cos_t = 1.0 - F.cosine_similarity(aut_pred, aut_tgt, dim=-1)
+                aut_l1_t = F.smooth_l1_loss(aut_pred, aut_tgt, reduction="none").mean(dim=-1)
+                loss_aut = ((aut_cos_t + 0.25 * aut_l1_t) * mask_12hz).sum() / m12_den
+                # 3. 3-class FireRedVAD `vad_probs3` FP32 xlogy KL (masked by `mask_12hz`)
+                vad_tgt = tb_c["vad_probs3"][:, :T12, :].to(device, dtype=torch.float32)
+                vad_kl_t = _fp32_xlogy_kl(vad_tgt, F.log_softmax(vad_logits, dim=-1))
+                loss_vad = (vad_kl_t * mask_12hz).sum() / m12_den
+                loss_m2a = loss_kl + 0.50 * loss_aut + 0.35 * loss_vad
+                (scaler.scale(loss_m2a) if scaler else loss_m2a).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
                 last_kl = float(loss_kl.detach().item())
-            receipt["stages"][st_name] = {"soft_ctc_rb_kl": round(last_kl, 6), "opt": opt_info, "plan_tp": plan_m2a["tp"], "dead_init": _check_dead_init_v500(model, ("b2_aud",))}
+                last_aut = float(loss_aut.detach().item())
+                last_vad = float(loss_vad.detach().item())
+            receipt["stages"][st_name] = {
+                "soft_ctc_rb_kl": round(last_kl, 6), "aut_loss": round(last_aut, 6), "vad_kl": round(last_vad, 6),
+                "opt": opt_info, "plan_tp": plan_m2a["tp"], "dead_init": _check_dead_init_v500(model, ("b2_aud",)),
+            }
 
         elif st_name == "m2b-vision":
             freeze_prefixes(model, ("b0_r0", "b1_text", "b2_aud"), ("b4_vis",))
-            vis_teacher = OnlineDualVisionTeacherV500(device=device, mock=bool(args.smoke_test or args.mock_teachers))
+            vis_teacher = OnlineDualVisionTeacherV500(
+                device=device,
+                radio_path=args.radio_v4_dir if args.radio_v4_dir else None,
+                siglip2_path=args.siglip2_dir if args.siglip2_dir else None,
+                mock=bool(args.smoke_test or args.mock_teachers),
+            )
+            # Standalone local channel-last iREPA 1152-d projectors (outside model per #621 §1 / #624 §1)
+            irepa_radio_proj = nn.Linear(cfg.dim, 1152, bias=False).to(device)
+            irepa_siglip_proj = nn.Linear(cfg.dim, 1152, bias=False).to(device)
             opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.8, weight_decay=0.01)
+            opt.add_param_group({
+                "params": list(irepa_radio_proj.parameters()) + list(irepa_siglip_proj.parameters()),
+                "lr": args.lr * 0.8, "base_lr": args.lr * 0.8, "weight_decay": 0.0,
+            })
             model.train()
-            last_loss = 0.0
+            irepa_radio_proj.train()
+            irepa_siglip_proj.train()
+            last_loss, last_svvp = 0.0, 0.0
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
-                ob = o_batches[(s - 1) % len(o_batches)]
+                ob = o_train_cyc.next_batch()
                 frames = ob["vis_images"].to(device, dtype=torch.float32)
                 Bv, Fv, Cv, Hv, Wv = frames.shape
                 flat = frames.reshape(Bv * Fv, Cv, Hv, Wv)
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                     v_out = model.forward_vision(flat)
-                vt = v_out["vis_tok"].float()
-                if args.smoke_test or args.mock_teachers:
-                    tgt = vt.detach() * 0.95
-                    loss_v = F.smooth_l1_loss(vt, tgt)
+                fmap = v_out["fused_map"].float()  # [Bv*Fv, D, Hf, Wf]
+                fmap_hwc = fmap.permute(0, 2, 3, 1)
+                stu_r = irepa_radio_proj(fmap_hwc).float()
+                stu_s = irepa_siglip_proj(fmap_hwc).float()
+                t_out = vis_teacher.forward_targets(flat, (Hv, Wv))
+                tr_sp = t_out["radio_spatial"].to(device, dtype=torch.float32)
+                ts_sp = t_out["siglip_spatial"].to(device, dtype=torch.float32)
+                if stu_r.shape[1:3] != tr_sp.shape[1:3]:
+                    stu_r = F.interpolate(stu_r.permute(0, 3, 1, 2), size=tuple(tr_sp.shape[1:3]), mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
+                    stu_s = F.interpolate(stu_s.permute(0, 3, 1, 2), size=tuple(ts_sp.shape[1:3]), mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
+                loss_v = compute_irepa_spatial_loss_v500(stu_r, tr_sp, stu_s, ts_sp)
+                # S-SVVP head orthogonality reg: ||P_k P_k^T - I||_F^2 across OCR heads
+                p_han = v_out["ocr_p_han"].float()
+                if p_han.ndim == 4 and p_han.shape[2] >= 2:
+                    p_n = F.normalize(p_han, dim=-1)
+                    gram = torch.matmul(p_n, p_n.transpose(-1, -2))
+                    eye = torch.eye(gram.shape[-1], device=device, dtype=torch.float32)
+                    l_svvp = ((gram - eye) ** 2).mean()
                 else:
-                    t_out = vis_teacher.forward_targets(flat, (Hv, Wv))
-                    loss_v = compute_irepa_spatial_loss_v500(
-                        vt.reshape(Bv * Fv, -1, 1, vt.shape[-1]), t_out["radio_spatial"],
-                        vt.reshape(Bv * Fv, -1, 1, vt.shape[-1]), t_out["siglip_spatial"],
-                    )
-                (scaler.scale(loss_v) if scaler else loss_v).backward()
+                    l_svvp = loss_v.new_tensor(0.0)
+                loss_tot = loss_v + 0.05 * l_svvp
+                # V1-320 <- V2-384.detach() multi-resolution self-distillation (non-smoke)
+                if (not args.smoke_test) and Hv >= 64 and Wv >= 64:
+                    lo_hw = (max(32, (Hv * 5 // 6) // 32 * 32), max(32, (Wv * 5 // 6) // 32 * 32))
+                    flat_lo = F.interpolate(flat, size=lo_hw, mode="bilinear", align_corners=False)
+                    with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                        v_lo = model.forward_vision(flat_lo)["vis_tok"].float()
+                    v_hi = v_out["vis_tok"].float().detach()
+                    if v_lo.shape == v_hi.shape:
+                        loss_tot = loss_tot + 0.25 * F.smooth_l1_loss(v_lo, v_hi)
+                (scaler.scale(loss_tot) if scaler else loss_tot).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
                 last_loss = float(loss_v.detach().item())
+                last_svvp = float(l_svvp.detach().item())
             # Mandatory two-stage FP32 QARepVGG BN-fold under NVIDIA_TF32_OVERRIDE=0
             with _tf32_disabled_scope():
                 model.eval()
-                f_chk = o_batches[0]["vis_images"][:1, :1].to(device, dtype=torch.float32).reshape(1, 3, *o_batches[0]["vis_images"].shape[-2:])
+                sample_ob = next(iter(o_cal_eval))
+                f_chk = sample_ob["vis_images"][:1, :1].to(device, dtype=torch.float32).reshape(1, 3, *sample_ob["vis_images"].shape[-2:])
                 with torch.no_grad():
                     v_pre = model.forward_vision(f_chk)["vis_tok"].float()
                 model.reparameterize_inplace()
@@ -2043,52 +2491,125 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 fold_diff = float((v_pre - v_post).abs().max().item())
                 n_bn = sum(1 for mod in model.b4_vis.modules() if isinstance(mod, nn.BatchNorm2d))
                 assert fold_diff < 1e-5 and n_bn == 0, f"QARepVGG fold failed: diff={fold_diff}, n_bn={n_bn}"
-            receipt["stages"][st_name] = {"loss": round(last_loss, 6), "bn_fold_diff": round(fold_diff, 8), "residual_bn": n_bn, "opt": opt_info, "dead_init": _check_dead_init_v500(model, ("b4_vis",))}
+            receipt["stages"][st_name] = {
+                "irepa_loss": round(last_loss, 6), "svvp_ortho": round(last_svvp, 6),
+                "bn_fold_diff": round(fold_diff, 8), "residual_bn": n_bn,
+                "opt": opt_info, "dead_init": _check_dead_init_v500(model, ("b4_vis",)),
+            }
 
         elif st_name == "m3a-omni":
-            assert _state_dict_prefix_sha256(model, ("b0_r0", "b1_text")) == spine_sha, "spine_sha256 drifted before M3a!"
+            assert _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",)) == spine_sha, "spine_sha256 drifted before M3a!"
+            # Snapshot pure-text baseline output BEFORE attaching Block-3 Omni-LoRA
+            chk_tb = next(iter(t_cal_eval))
+            model.eval()
+            with torch.no_grad():
+                ref_txt_z = model.forward_text(
+                    chk_tb["token_ids"][:1].to(device, dtype=torch.int32),
+                    chk_tb["attn_mask"][:1].to(device, dtype=torch.float32),
+                    chk_tb["eg_ids"][:1].to(device, dtype=torch.int32),
+                    chk_tb["tok_side20"][:1].to(device, dtype=torch.float32),
+                )["z_ai"].detach().cpu().float().contiguous()
             n_lora = model.attach_omni_lora(rank=4 if args.smoke_test else 16, alpha=8.0 if args.smoke_test else 32.0, freeze_base=True)
             freeze_prefixes(model, ("b0_r0", "b1_text", "b5_sys2"), ("b2_aud", "b3_omni_tmp", "b4_vis"))
-            # Ensure attached LoRA params on b1_text stay trainable
             for n, p in model.named_parameters():
-                if "lora_" in n:
+                if ".lora_" in n:
                     p.requires_grad_(True)
+            # Standalone local CoT 256-d projector (outside model per #621 §1)
+            cot_proj = nn.Linear(cfg.dim, 256, bias=False).to(device)
             opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.5, weight_decay=0.01)
+            opt.add_param_group({"params": list(cot_proj.parameters()), "lr": args.lr * 0.5, "base_lr": args.lr * 0.5, "weight_decay": 0.0})
+            m3a_best_sel = float("-inf")
+            m3a_best_step = 0
+            snap_m3a = PreallocatedSnapshotPoolV500(model, max_slots=2)
             model.train()
+            cot_proj.train()
             last_m_o: Dict[str, float] = {}
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
-                ob = o_batches[(s - 1) % len(o_batches)]
+                ob = o_train_cyc.next_batch()
                 wb = _move_omni_batch_for_model(ob, device)
                 wb["mel"] = _mel_from_omni_batch(ob, mel_ext, device, stage=st_name, training=True, generator=gen)
                 is_live = (s % 5 == 0)
+                B_o = int(wb["mel"].shape[0])
+                w_ids = (
+                    [f"w{i}" for i in range(B_o)]
+                    if (args.smoke_test or "window_id" not in ob)
+                    else [str(x) for x in ob["window_id"]]
+                )
+                tb_m3 = teacher_reader.fetch_batch(w_ids, t12=max(1, int(wb["mel"].shape[1]) // 8), device=device)
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                     out = model.forward_omni(wb, is_live=is_live)
                     loss, last_m_o = _compute_omni_loss_v500(out, wb, pauc_w=0.12)
+                    # M3 CBM-14 soft teacher distillation
+                    if "cbm14_logits" in out and "cbm14_teacher_logits" in tb_m3:
+                        cbm_t = torch.sigmoid(tb_m3["cbm14_teacher_logits"].to(device, dtype=torch.float32))
+                        l_cbm_kd = F.binary_cross_entropy_with_logits(out["cbm14_logits"].float(), cbm_t)
+                        loss = loss + 0.30 * l_cbm_kd
+                        last_m_o["l_cbm_kd"] = float(l_cbm_kd.detach().item())
+                    # M3 CoT 256-d cosine distillation (masked by `cot_valid_mask`)
+                    if "cot_slots_m4" in out and "cot_valid_mask" in tb_m3:
+                        c_pred = cot_proj(out["cot_slots_m4"].float().mean(dim=1))
+                        c_msk = tb_m3["cot_valid_mask"].to(device, dtype=torch.float32)
+                        c_loss = loss.new_tensor(0.0)
+                        c_cnt = loss.new_tensor(0.0)
+                        for ci, ck in enumerate(("cot_emb_vl", "cot_emb_omni", "cot_emb_gemma")):
+                            if ck in tb_m3 and c_msk.shape[-1] > ci:
+                                cm_i = c_msk[:, ci].clamp(0.0, 1.0)
+                                c_tgt = tb_m3[ck].to(device, dtype=torch.float32)
+                                c_loss = c_loss + ((1.0 - F.cosine_similarity(c_pred, c_tgt, dim=-1)) * cm_i).sum()
+                                c_cnt = c_cnt + cm_i.sum()
+                        l_cot = c_loss / c_cnt.clamp_min(1.0)
+                        loss = loss + 0.25 * l_cot
+                        last_m_o["l_cot"] = float(l_cot.detach().item())
                 (scaler.scale(loss) if scaler else loss).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
-            model.fold_lora_weff_inplace()
+                if s >= min_save_step and (s % eval_every == 0 or s == n_steps):
+                    cur_o_sel = _eval_omni_fit_sel(model, o_cal_eval, device)
+                    if cur_o_sel > m3a_best_sel:
+                        m3a_best_sel = cur_o_sel
+                        m3a_best_step = s
+                        snap_m3a.save_into(0, model, tag="m3a_best", step=s, score=cur_o_sel)
+            if snap_m3a.valid_indices():
+                snap_m3a.save_into(1, model, tag="m3a_tail", step=n_steps, score=m3a_best_sel)
+                snap_m3a.apply_soup(model, [(0, 0.6), (1, 0.4)], only_trainable=True)
+            # DO NOT fold b1_text Omni-LoRA into W_base! Keep Block-3 LoRA pure & unfolded (#607/#613).
             _invalidate_model_caches(model)
-            receipt["stages"][st_name] = {"n_lora_layers": n_lora, "metrics": last_m_o, "opt": opt_info, "dead_init": _check_dead_init_v500(model, ("b3_omni_tmp",))}
+            assert _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",)) == spine_sha, "M3a mutated pure Block-1 W_base!"
+            model.eval()
+            with torch.no_grad():
+                post_txt_z = model.forward_text(
+                    chk_tb["token_ids"][:1].to(device, dtype=torch.int32),
+                    chk_tb["attn_mask"][:1].to(device, dtype=torch.float32),
+                    chk_tb["eg_ids"][:1].to(device, dtype=torch.int32),
+                    chk_tb["tok_side20"][:1].to(device, dtype=torch.float32),
+                )["z_ai"].detach().cpu().float().contiguous()
+            lora_txt_xor = int(np.bitwise_xor(ref_txt_z.view(torch.int32).numpy(), post_txt_z.view(torch.int32).numpy()).max())
+            assert lora_txt_xor == 0, f"M3a Omni-LoRA drifted pure forward_text: xor={lora_txt_xor}"
+            receipt["stages"][st_name] = {
+                "n_lora_layers": n_lora, "best_step": m3a_best_step, "best_sel": round(m3a_best_sel, 6),
+                "lora_text_u32_xor": lora_txt_xor, "metrics": last_m_o, "opt": opt_info,
+                "dead_init": _check_dead_init_v500(model, ("b3_omni_tmp",)),
+            }
 
         elif st_name == "m4a-lardo-qat":
             freeze_prefixes(model, ("b0_r0", "b1_text", "b5_sys2"), ("b2_aud", "b3_omni_tmp", "b4_vis"))
+            for n, p in model.named_parameters():
+                if ".lora_" in n:
+                    p.requires_grad_(True)
             opt, _ = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.25, weight_decay=0.01)
             qat_rep = _run_lardo_and_guarded_qat(
                 model, stage_name="m4a", prefix_scope=("b2_aud", "b3_omni_tmp", "b4_vis"),
-                eval_fn=lambda: _eval_omni_fit_sel(model, o_batches, device),
-                step_fn=lambda _st: _omni_single_step(model, opt, o_batches[0], mel_ext, device, amp_dtype, use_amp, scaler, gen),
+                eval_fn=lambda: _eval_omni_fit_sel(model, o_cal_eval, device),
+                step_fn=lambda _st: _omni_single_step(model, opt, o_train_cyc.next_batch(), mel_ext, device, amp_dtype, use_amp, scaler, gen),
                 qat_steps=n_qat, work_dir=work_dir,
             )
             block234_sha = _state_dict_prefix_sha256(model, ("b2_aud", "b3_omni_tmp", "b4_vis"))
-            w8_p = 0
-            w8c_p = 0
-            w8c_rows = 0
-            fp16_p = 0
-            f32_p = 0
+            w8_p, w8c_p, w8c_rows, fp16_p, f32_p = 0, 0, 0, 0, 0
             for pname, p in model.named_parameters():
                 n = int(p.numel())
-                if p.ndim == 2 and (p.shape[1] % 64 == 0) and n >= 4096:
+                if ".lora_" in pname:
+                    fp16_p += n
+                elif p.ndim == 2 and (p.shape[1] % 64 == 0) and n >= 4096:
                     w8_p += n
                 elif p.ndim >= 2 and n >= 4096:
                     w8c_p += n
@@ -2109,7 +2630,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
         elif st_name == "m3b-sys2":
             # Strictly 100% FP16 VOD-only b5_sys2 trained on frozen quantized b0..b4!
-            pre_spine = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"))
+            pre_spine = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",))
             pre_b234 = _state_dict_prefix_sha256(model, ("b2_aud", "b3_omni_tmp", "b4_vis"))
             freeze_prefixes(model, ("b0_r0", "b1_text", "b2_aud", "b3_omni_tmp", "b4_vis"), ("b5_sys2",))
             opt, opt_info = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.5, weight_decay=0.01)
@@ -2117,7 +2638,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             last_sys2 = 0.0
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
-                ob = o_batches[(s - 1) % len(o_batches)]
+                ob = o_train_cyc.next_batch()
                 wb = _move_omni_batch_for_model(ob, device)
                 wb["mel"] = _mel_from_omni_batch(ob, mel_ext, device, stage=st_name, training=False)
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
@@ -2128,54 +2649,133 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 (scaler.scale(loss_s2) if scaler else loss_s2).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
                 last_sys2 = float(loss_s2.detach().item())
-            assert _state_dict_prefix_sha256(model, ("b0_r0", "b1_text")) == pre_spine, "M3b mutated frozen spine!"
+            assert _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",)) == pre_spine, "M3b mutated frozen spine!"
             assert _state_dict_prefix_sha256(model, ("b2_aud", "b3_omni_tmp", "b4_vis")) == pre_b234, "M3b mutated frozen b2..b4!"
             oof_written: Optional[str] = None
+            n_q3_clean: int = 0
+            omni_meta_match_rate: float = 0.0
             if not args.smoke_test:
                 model.eval()
-                oof_z_list: List[np.ndarray] = []
-                oof_y_list: List[np.ndarray] = []
-                oof_zq3_list: List[float] = []
-                oof_tq3_list: List[str] = []
-                oof_up_list: List[int] = []
+                # 1. Text `cal_fit` OOF (NEVER mixes AV `promo_logit` into text `z_q3`!)
+                t_z_ai_l, t_y_ai_l, t_z_pr_l, t_y_pr_l = [], [], [], []
+                t_zq3_l, t_tq3_l, t_up_l = [], [], []
                 with torch.no_grad():
-                    for ob_i, ob in enumerate(o_batches):
+                    for tb in t_cal_eval:
+                        out_t = model.forward_text(
+                            tb["token_ids"].to(device, dtype=torch.int32),
+                            tb["attn_mask"].to(device, dtype=torch.float32),
+                            tb["eg_ids"].to(device, dtype=torch.int32),
+                            tb["tok_side20"].to(device, dtype=torch.float32),
+                        )
+                        zai = out_t["z_ai"].float().detach().cpu().numpy().reshape(-1)
+                        zpr = out_t["z_pr"].float().detach().cpu().numpy().reshape(-1)
+                        yai = (tb["y_ai"].detach().cpu().numpy().reshape(-1) > 0).astype(np.float64)
+                        ypr = (tb["y_pr"].detach().cpu().numpy().reshape(-1) > 0).astype(np.float64)
+                        is_q3_b = tb.get("is_q3", torch.zeros(zai.size)).detach().cpu().numpy().reshape(-1)
+                        raw_l = tb.get("raw_text", [""] * zai.size)
+                        t_z_ai_l.append(zai)
+                        t_y_ai_l.append(yai)
+                        t_z_pr_l.append(zpr)
+                        t_y_pr_l.append(ypr)
+                        for ri in range(zai.size):
+                            t_up_l.append(-1)
+                            if float(is_q3_b[ri]) > 0.5 and float(yai[ri]) < 0.5:
+                                t_zq3_l.append(float(zai[ri]))
+                                t_tq3_l.append(str(raw_l[ri]))
+                zf_arr = np.concatenate(t_z_ai_l) if t_z_ai_l else np.zeros((0,), dtype=np.float64)
+                yf_arr = np.concatenate(t_y_ai_l) if t_y_ai_l else np.zeros((0,), dtype=np.float64)
+                zp_arr = np.concatenate(t_z_pr_l) if t_z_pr_l else np.zeros((0,), dtype=np.float64)
+                yp_arr = np.concatenate(t_y_pr_l) if t_y_pr_l else np.zeros((0,), dtype=np.float64)
+                if zf_arr.size != len(cal_text_recs):
+                    raise ValueError(f"m3b text OOF size mismatch: got {zf_arr.size} vs len(cal_text_recs)={len(cal_text_recs)}")
+                t_meta_recs = list(cal_text_recs)
+                mt_feats = extract_meta_features_v500(t_meta_recs, head="all") if zf_arr.size > 0 else {}
+                # Use real deterministic up_ids ONLY (leave -1 when absent -> triggers Q11 identity fallback, #634 §3)
+                for ri, rr in enumerate(t_meta_recs):
+                    if isinstance(rr, dict) and rr.get("up_hmac16"):
+                        t_up_l[ri] = int(str(rr["up_hmac16"])[:8], 16) & 0x7FFFFFFF
+                    elif isinstance(rr, dict) and rr.get("up_mid") is not None:
+                        t_up_l[ri] = int(rr["up_mid"]) & 0x7FFFFFFF
+                    elif isinstance(rr, dict) and rr.get("up_id") is not None:
+                        t_up_l[ri] = int(rr["up_id"]) & 0x7FFFFFFF
+
+                # 2. Independent Video `cal_fit_v5` OOF for `meta_av` (aligned by `window_id` / `bvid`, real `up_mid`!)
+                omni_rec_by_key: Dict[str, Dict[str, Any]] = {}
+                for rr in cal_omni_recs:
+                    if not isinstance(rr, dict):
+                        continue
+                    for rk in ("window_id", "bvid", "video_id"):
+                        rv = rr.get(rk)
+                        if rv:
+                            omni_rec_by_key[str(rv)] = rr
+                av_z_l, av_y_l, av_up_l = [], [], []
+                o_meta_recs: List[Dict[str, Any]] = []
+                omni_meta_matched = 0
+                omni_meta_total = 0
+                with torch.no_grad():
+                    for ob in o_cal_eval:
                         wb = _move_omni_batch_for_model(ob, device)
                         wb["mel"] = _mel_from_omni_batch(ob, mel_ext, device, stage=st_name, training=False)
                         out_o = model.forward_omni(wb, is_live=False, run_sys2=True)
-                        z_v = (out_o["promo_logit_1hz"].float().amax(dim=-1) + out_o["z_sys2_delta"].float().squeeze(-1)).detach().cpu().numpy()
-                        y_v = wb["promo_y"].float().amax(dim=-1).detach().cpu().numpy()
-                        oof_z_list.append(z_v.reshape(-1))
-                        oof_y_list.append((y_v.reshape(-1) > 0.5).astype(np.float64))
-                        for ri in range(z_v.shape[0]):
-                            uid = int(ob["up_id"][ri].item()) if ("up_id" in ob and isinstance(ob["up_id"], torch.Tensor)) else (ob_i * 100 + ri)
-                            oof_up_list.append(uid)
-                            if float(y_v[ri]) < 0.5:
-                                oof_zq3_list.append(float(z_v[ri]))
-                                oof_tq3_list.append(sample_texts[(ob_i + ri) % len(sample_texts)] if sample_texts else f"neg_{ob_i}_{ri}")
-                zf_arr = np.concatenate(oof_z_list) if oof_z_list else np.zeros((0,), dtype=np.float64)
-                yf_arr = np.concatenate(oof_y_list) if oof_y_list else np.zeros((0,), dtype=np.float64)
-                if zf_arr.size > 0 and len(oof_zq3_list) > 0:
+                        z_v = (out_o["promo_logit_1hz"].float().amax(dim=-1) + out_o["z_sys2_delta"].float().squeeze(-1)).detach().cpu().numpy().reshape(-1)
+                        y_v = (wb["promo_y"].float().amax(dim=-1).detach().cpu().numpy().reshape(-1) > 0.5).astype(np.float64)
+                        av_z_l.append(z_v)
+                        av_y_l.append(y_v)
+                        w_ids_o = ob.get("window_id", [])
+                        up_ten = ob["up_mid"] if ("up_mid" in ob and isinstance(ob["up_mid"], torch.Tensor)) else (
+                            ob["up_id"] if ("up_id" in ob and isinstance(ob["up_id"], torch.Tensor)) else None
+                        )
+                        for ri in range(z_v.size):
+                            uid = int(up_ten[ri].item()) if up_ten is not None else -1
+                            av_up_l.append(uid)
+                            wid_s = str(w_ids_o[ri]) if ri < len(w_ids_o) else ""
+                            base_vid = re.sub(r"_(?:t|w)\d+$", "", wid_s)
+                            matched_rec = omni_rec_by_key.get(wid_s) or omni_rec_by_key.get(base_vid)
+                            omni_meta_total += 1
+                            if matched_rec is not None:
+                                omni_meta_matched += 1
+                                o_meta_recs.append(matched_rec)
+                            else:
+                                o_meta_recs.append({})
+                omni_meta_match_rate = float(omni_meta_matched) / float(max(1, omni_meta_total))
+                if (not args.smoke_test) and omni_meta_total > 0 and omni_meta_matched == 0:
+                    raise ValueError(
+                        f"m3b-sys2: 0/{omni_meta_total} video OOF windows matched cal_omni_recs for meta_av features "
+                        "(refusing silent all-zero fallback!)."
+                    )
+                za_arr = np.concatenate(av_z_l) if av_z_l else np.zeros((0,), dtype=np.float64)
+                ya_arr = np.concatenate(av_y_l) if av_y_l else np.zeros((0,), dtype=np.float64)
+                mo_feats = extract_meta_features_v500(o_meta_recs, head="av") if za_arr.size > 0 else {}
+
+                n_q3_clean = int(len(t_zq3_l))
+                if zf_arr.size == 0 or n_q3_clean == 0:
+                    if not args.smoke_test:
+                        raise ValueError(
+                            f"m3b-sys2: cannot emit calib_oof_v500.npz (zf_arr.size={zf_arr.size}, n_q3_clean={len(t_zq3_l)}). "
+                            "Non-smoke calibration requires non-empty text cal_fit OOF and clean Q3 rows."
+                        )
+                else:
                     oof_p = work_dir / "calib_oof_v500.npz"
                     tmp_oof = oof_p.with_name(oof_p.stem + f".{os.getpid()}.tmp.npz")
                     with open(tmp_oof, "wb") as f_oof:
                         np.savez(
                             f_oof,
-                            z_q3=np.asarray(oof_zq3_list, dtype=np.float64),
-                            texts_q3=np.asarray(oof_tq3_list),
+                            z_q3=np.asarray(t_zq3_l, dtype=np.float64),
+                            texts_q3=np.asarray(t_tq3_l),
                             z_fit=zf_arr,
                             y_fit=yf_arr,
-                            meta_x48_fit=np.zeros((zf_arr.size, 48), dtype=np.float32),
-                            meta_m7_fit=np.zeros((zf_arr.size, 7), dtype=np.float32),
-                            z_promo_fit=zf_arr,
-                            y_promo_fit=yf_arr,
-                            meta_x20_fit=np.zeros((zf_arr.size, 20), dtype=np.float32),
-                            meta_m5_fit=np.zeros((zf_arr.size, 5), dtype=np.float32),
-                            z_av_fit=zf_arr,
-                            y_av_fit=yf_arr,
-                            meta_x37_fit=np.zeros((zf_arr.size, 37), dtype=np.float32),
-                            meta_m6_fit=np.zeros((zf_arr.size, 6), dtype=np.float32),
-                            up_ids=np.asarray(oof_up_list, dtype=np.int64),
+                            meta_x48_fit=mt_feats["meta_x48"].numpy().astype(np.float32),
+                            meta_m7_fit=mt_feats["meta_m7"].numpy().astype(np.float32),
+                            z_promo_fit=zp_arr,
+                            y_promo_fit=yp_arr,
+                            meta_x20_fit=mt_feats["meta_x20"].numpy().astype(np.float32),
+                            meta_m5_fit=mt_feats["meta_m5"].numpy().astype(np.float32),
+                            z_av_fit=za_arr,
+                            y_av_fit=ya_arr,
+                            meta_x37_fit=(mo_feats["meta_x37"].numpy().astype(np.float32) if "meta_x37" in mo_feats else np.zeros((0, 37), dtype=np.float32)),
+                            meta_m6_fit=(mo_feats["meta_m6"].numpy().astype(np.float32) if "meta_m6" in mo_feats else np.zeros((0, 6), dtype=np.float32)),
+                            up_ids=np.asarray(t_up_l, dtype=np.int64),
+                            av_up_ids=np.asarray(av_up_l, dtype=np.int64),
                         )
                         f_oof.flush()
                         os.fsync(f_oof.fileno())
@@ -2186,6 +2786,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 "opt": opt_info,
                 "frozen_hashes_intact": True,
                 "calib_oof_npz": oof_written,
+                "n_q3_clean": n_q3_clean,
+                "omni_meta_match_rate": round(omni_meta_match_rate, 6),
             }
 
         elif st_name == "m4b-calib-meta":
@@ -2223,6 +2825,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     x37_t = torch.rand((128, 37), dtype=torch.float32)
                     m6_t = torch.ones((128, 6), dtype=torch.float32)
                     up_ids_m = [i % 10 for i in range(128)]
+                    av_up_ids_m = up_ids_m
                 else:
                     auto_oof = work_dir / "calib_oof_v500.npz"
                     oof_src = Path(args.calib_oof_npz) if args.calib_oof_npz else auto_oof
@@ -2239,6 +2842,10 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     x48_t = torch.from_numpy(np.asarray(oof_npz["meta_x48_fit"], dtype=np.float32))
                     m7_t = torch.from_numpy(np.asarray(oof_npz["meta_m7_fit"], dtype=np.float32))
                     up_ids_m = np.asarray(oof_npz["up_ids"], dtype=np.int64).tolist()
+                    av_up_ids_m: Optional[List[int]] = (
+                        np.asarray(oof_npz["av_up_ids"], dtype=np.int64).tolist()
+                        if "av_up_ids" in oof_npz.files else None
+                    )
                     if all(k in oof_npz.files for k in ("z_promo_fit", "meta_x20_fit", "meta_m5_fit", "y_promo_fit")):
                         zp_t = torch.from_numpy(np.asarray(oof_npz["z_promo_fit"], dtype=np.float32))
                         x20_t = torch.from_numpy(np.asarray(oof_npz["meta_x20_fit"], dtype=np.float32))
@@ -2256,8 +2863,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 evt = fit_q3_dedup_evt_threshold(z_q3, t_q3, max_q3_fpr=0.008, bonferroni_m=1 if args.smoke_test else 4)
                 # 2. CV-checked Plateau 3-Zone monotonic calibration on unified z_bin (`L5/L9`: p(-3) < 0.018)
                 cal = fit_plateau_3zone_calibrator(zf, yf, z_thr=evt["z_thr"], z_bin_offset=math.log(2.0))
-                # 3. Exact inductive Venn-Abers K=256 FP32 IVAP LUT (`3,072 B`, zero FP16 LUT)
-                ivap = fit_host_fp32_ivap_lut_v500(zf, yf)
+                # 3. Exact inductive Venn-Abers K=256 FP32 IVAP LUT (`3,072 B`, zero FP16 LUT, unified `z_bin = z_ai + ln(2)`)
+                ivap = fit_host_fp32_ivap_lut_v500(zf + math.log(2.0), yf)
                 ivap_raw = ivap.pack_bytes()
                 ivap_sha = _sha256_bytes(ivap_raw)
                 # 4. 5-Fold UP-disjoint 3-head `OmniMetaV500Head` w/ `wd=0`, 100% refit & `Q11` exact 0.0-delta fallback
@@ -2282,6 +2889,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     x37_fit=x37_t,
                     m6_fit=m6_t,
                     y_av_fit=ya_t,
+                    av_up_ids=av_up_ids_m,
                 )
                 meta_triad_bytes = cpu_model.meta_head.pack_triad_bytes()
                 meta_cls = cpu_model.meta_head.__class__
@@ -2323,11 +2931,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     "cal_3zone": cal,
                     "cal": cal,
                     "z_bin_convention": "z_ai + ln(2)",
+                    "ivap_space": "z_bin",
                     "ivap_f32_bytes": len(ivap_raw),
                     "ivap_f32_sha256": ivap_sha,
                     "ivap_knots_sha256": ivap_sha,
                     "ivap_f32_b64": base64.b64encode(ivap_raw).decode("ascii"),
-                    "ivap": {"bytes": len(ivap_raw), "sha256": ivap_sha},
+                    "ivap": {"bytes": len(ivap_raw), "sha256": ivap_sha, "space": "z_bin"},
                     "meta_head": meta_res,
                     "meta": meta_res,
                     "meta_triad_sha256": _sha256_bytes(meta_triad_bytes),
@@ -2340,9 +2949,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     json.dumps({k: bundle_manifest[k] for k in ("evt", "cal_3zone", "ivap_f32_sha256", "meta_triad_sha256")}, sort_keys=True).encode("utf-8")
                 )
                 # 6. Export 18-file bootable bundle carrying full calibrated manifest + explicit triad + fresh-ORT verify
+                if not args.smoke_test:
+                    if (not args.vocab_path) or (not Path(args.vocab_path).is_file()):
+                        raise ValueError("Non-smoke m4b-calib-meta requires real --vocab-path (never ship stub vocab!).")
+                    if (not args.charlm_path) or (not Path(args.charlm_path).is_file()):
+                        raise ValueError("Non-smoke m4b-calib-meta requires real --charlm-path (never ship stub charlm!).")
                 out_bundle_dir = Path(args.out_dir) if args.out_dir else (work_dir / "release_pack_v500")
                 exp_rep = export_v500_bootable_bundle(
                     cpu_model, out_bundle_dir, manifest=bundle_manifest,
+                    charlm_path=args.charlm_path, vocab_path=args.vocab_path,
                     meta_triad_bytes=meta_triad_bytes, verify_rehydrate=True,
                 )
                 model.to(device)
@@ -2438,6 +3053,18 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--splits-json", type=Path, default=None)
     ap.add_argument("--teacher-cache-dir", type=Path, default=None)
     ap.add_argument("--calib-oof-npz", type=Path, default=None, help="Real cal_fit OOF NPZ (required for non-smoke m4b-calib-meta)")
+    ap.add_argument("--text-train-jsonl", type=Path, default=None, help="Real v320 text training JSONL/JSONL.GZ")
+    ap.add_argument("--text-cal-jsonl", type=Path, default=None, help="Real v320 text cal JSONL/JSONL.GZ (loaded with cal_role='fit')")
+    ap.add_argument("--text-cf-jsonl", type=Path, default=None, help="Optional counterfactual text JSONL/JSONL.GZ")
+    ap.add_argument("--text-meta-jsonl", type=Path, default=None, help="Optional text Meta sidecar JSONL/JSONL.GZ")
+    ap.add_argument("--vocab-path", type=Path, default=None, help="Real bili_zero_unk_wp_v500_12k.json")
+    ap.add_argument("--charlm-path", type=Path, default=None, help="Real charlm_v500.bin")
+    ap.add_argument("--video-meta-backfill", type=Path, default=None, help="Real v500_all_video_metadata_backfill.jsonl.gz")
+    ap.add_argument("--mmbert-dir", type=Path, default=None, help="Offline jhu-clsp/mmBERT-small directory")
+    ap.add_argument("--radio-v4-dir", type=Path, default=None, help="Offline C-RADIOv4 weights directory")
+    ap.add_argument("--siglip2-dir", type=Path, default=None, help="Offline SigLIP2 weights directory")
+    ap.add_argument("--eval-every", type=int, default=500)
+    ap.add_argument("--num-workers", type=int, default=0)
     ap.add_argument("--init-ckpt", type=Path, default=None)
     ap.add_argument("--min-save-step", type=int, default=200)
     ap.add_argument("--steps", type=int, default=1600)

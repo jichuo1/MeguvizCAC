@@ -59,6 +59,7 @@ from .v500_omni_spec import (
     CODEC_ID_TO_NAME,
     CODEC_NAME_TO_ID,
     CTC_BLANK_IDX,
+    CTC_SPECIAL_PREFIX_LEN,
     CTC_STUDENT_LOGITS,
     FORBIDDEN_ONNX_OPS_V500,
     FP16_LN_EPS_SUBLN,
@@ -116,6 +117,33 @@ def _left_zero_pad_3d(x_3d: torch.Tensor, pad_l: int) -> torch.Tensor:
 def _canon_zero(x: torch.Tensor) -> torch.Tensor:
     """Turn IEEE-754 negative zero into positive zero without branch/select ops."""
     return x + 0.0
+
+
+MMBERT_12L_SRC_INDICES: Tuple[int, ...] = (0, 2, 3, 4, 6, 7, 9, 12, 15, 18, 20, 21)
+
+
+def _build_ctc_prefix_mask(cjk_end: int) -> torch.Tensor:
+    """Additive mask suppressing special prefix slots [0..CTC_SPECIAL_PREFIX_LEN-1]."""
+    pm = torch.zeros(int(cjk_end), dtype=torch.float32)
+    if int(cjk_end) > CTC_SPECIAL_PREFIX_LEN:
+        pm[:CTC_SPECIAL_PREFIX_LEN] = FP16_MASK_NEG
+    return pm
+
+
+def _whiten_tie_emb(
+    tie_word_emb: torch.Tensor,
+    cjk_end: int,
+    zca_w: torch.Tensor,
+    zca_mu: torch.Tensor,
+    zca_inv_norm: torch.Tensor,
+    zca_active: torch.Tensor,
+) -> torch.Tensor:
+    """Apply optional Shrinkage-ZCA whitening on tie_word_emb[:cjk_end] (identity when inactive)."""
+    e_raw = tie_word_emb[:cjk_end].float()
+    if float(zca_active.item()) > 0.5 and zca_w.shape[0] == e_raw.shape[1] and zca_inv_norm.shape[0] >= cjk_end:
+        ew = torch.matmul(e_raw - zca_mu.float().unsqueeze(0), zca_w.float().transpose(0, 1))
+        return ew * zca_inv_norm[:cjk_end].float().unsqueeze(-1)
+    return F.normalize(e_raw, dim=-1, eps=1e-6)
 
 
 def _fake_quant_w8(w: torch.Tensor, codec: str, gs: int = 64) -> torch.Tensor:
@@ -244,6 +272,7 @@ class QLoraLinearV500(nn.Module):
         else:
             nn.init.normal_(self.weight, mean=0.0, std=1.0 / math.sqrt(max(1, self.in_features)))
         # Optional TensorLeap native LoRA bridge slots (populated by attach_lora)
+        self.lora_enabled: bool = False
         self.lora_a: Optional[nn.Parameter] = None
         self.lora_b: Optional[nn.Parameter] = None
         self.lora_scale: float = 1.0
@@ -298,19 +327,29 @@ class QLoraLinearV500(nn.Module):
         self.w_eff = None
         return True
 
-    def effective_weight(self, dtype: torch.dtype) -> torch.Tensor:
+    def effective_weight(self, dtype: torch.dtype, *, use_lora: Optional[bool] = None) -> torch.Tensor:
         w = _fake_quant_w8(self.weight, self.quant_mode, self.gs) if self.qat_active else self.weight
-        if self.lora_a is not None and self.lora_b is not None:
-            wb_f = w.float() if self.qat_active else _dequant_w8_no_grad(w, self.quant_mode, self.gs)
-            if not self.base_frozen:
+        apply_lora = self.lora_enabled if use_lora is None else bool(use_lora)
+        if apply_lora and self.lora_a is not None and self.lora_b is not None:
+            if torch.onnx.is_in_onnx_export():
                 wb_f = w.float()
+            elif self.qat_active or (not self.base_frozen):
+                wb_f = w.float()
+            else:
+                wb_f = _dequant_w8_no_grad(w, self.quant_mode, self.gs)
             w_eff = wb_f + self.lora_scale * torch.matmul(self.lora_b.float(), self.lora_a.float())
             return w_eff.to(dtype)
         return w if w.dtype == dtype else w.to(dtype)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = self.effective_weight(x.dtype)
+    def forward(self, x: torch.Tensor, *, use_lora: Optional[bool] = None) -> torch.Tensor:
+        apply_lora = self.lora_enabled if use_lora is None else bool(use_lora)
         b = None if self.bias is None else (self.bias if self.bias.dtype == x.dtype else self.bias.to(x.dtype))
+        if torch.onnx.is_in_onnx_export() and apply_lora and self.lora_a is not None and self.lora_b is not None:
+            w_b = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            la = self.lora_a if self.lora_a.dtype == x.dtype else self.lora_a.to(x.dtype)
+            lb = self.lora_b if self.lora_b.dtype == x.dtype else self.lora_b.to(x.dtype)
+            return F.linear(x, w_b, b) + F.linear(F.linear(x, la), lb) * self.lora_scale
+        w = self.effective_weight(x.dtype, use_lora=use_lora)
         return F.linear(x, w, b)
 
 
@@ -735,11 +774,29 @@ class PreLnTransformerBlockV500(nn.Module):
     def g1_gate(self) -> HeadwiseGateV500:
         return self.headwise_gate
 
-    def _causal_canon(self, x: torch.Tensor, w_2d: torch.Tensor, m_tok: torch.Tensor) -> torch.Tensor:
+    def _causal_canon(
+        self,
+        x: torch.Tensor,
+        w_2d: torch.Tensor,
+        m_tok: torch.Tensor,
+        seg_lens: Optional[Tuple[int, ...]] = None,
+    ) -> torch.Tensor:
         xm = x * m_tok
-        padded = _left_zero_pad_3d(xm.transpose(1, 2), self.canon_k - 1)
         w = w_2d.unsqueeze(1).to(xm.dtype)
-        y = F.conv1d(padded, w, bias=None, stride=1, padding=0, groups=self.dim).transpose(1, 2)
+        if seg_lens is not None and len(seg_lens) > 1:
+            parts: List[torch.Tensor] = []
+            cur = 0
+            for sl in seg_lens:
+                end = cur + int(sl)
+                if end > cur:
+                    seg = xm[:, cur:end, :]
+                    pad_s = _left_zero_pad_3d(seg.transpose(1, 2), self.canon_k - 1)
+                    parts.append(F.conv1d(pad_s, w, bias=None, stride=1, padding=0, groups=self.dim).transpose(1, 2))
+                cur = end
+            y = torch.cat(parts, dim=1) if len(parts) > 1 else parts[0]
+        else:
+            padded = _left_zero_pad_3d(xm.transpose(1, 2), self.canon_k - 1)
+            y = F.conv1d(padded, w, bias=None, stride=1, padding=0, groups=self.dim).transpose(1, 2)
         return x + y * m_tok
 
     def forward(
@@ -752,14 +809,16 @@ class PreLnTransformerBlockV500(nn.Module):
         *,
         v_anchor: Optional[torch.Tensor] = None,
         k_null: Optional[torch.Tensor] = None,
+        use_lora: bool = False,
+        seg_lens: Optional[Tuple[int, ...]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         B, L, _ = x.shape
         Bi, Li = (int(B), int(L)) if torch.onnx.is_in_onnx_export() else (B, L)
-        x_a = self._causal_canon(x, self.conv_pre_attn, m_tok) if self.conv_pre_attn is not None else x
+        x_a = self._causal_canon(x, self.conv_pre_attn, m_tok, seg_lens=seg_lens) if self.conv_pre_attn is not None else x
         h1 = self.ln1(x_a) * m_tok
-        q = self.q_proj(h1).reshape(Bi, Li, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(h1).reshape(Bi, Li, self.n_kv_heads, self.head_dim).transpose(1, 2)
-        v_raw = self.v_proj(h1).reshape(Bi, Li, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        q = self.q_proj(h1, use_lora=use_lora).reshape(Bi, Li, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h1, use_lora=use_lora).reshape(Bi, Li, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v_raw = self.v_proj(h1, use_lora=use_lora).reshape(Bi, Li, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
         q = _apply_rope_4d(q, cos, sin)
         k = _apply_rope_4d(k, cos, sin)
@@ -782,12 +841,12 @@ class PreLnTransformerBlockV500(nn.Module):
         ao = _sdpa_gqa_4d(q, k_use, v_use, attn_bias=attn_bias, n_kv_heads=self.n_kv_heads)
         gate = self.headwise_gate(h1).transpose(1, 2).unsqueeze(-1)  # [B, H, L, 1]
         ao = (ao * gate).transpose(1, 2).reshape(Bi, Li, self.dim)
-        x = (x + self.o_proj(self.attn_sub_ln(ao))) * m_tok
+        x = (x + self.o_proj(self.attn_sub_ln(ao), use_lora=use_lora)) * m_tok
 
-        x_f = self._causal_canon(x, self.conv_pre_ffn, m_tok) if self.conv_pre_ffn is not None else x
+        x_f = self._causal_canon(x, self.conv_pre_ffn, m_tok, seg_lens=seg_lens) if self.conv_pre_ffn is not None else x
         h2 = self.ln2(x_f) * m_tok
-        ffn_h = self.act(self.ffn_up(h2))
-        x = (x + self.ffn_down(self.ffn_sub_ln(ffn_h))) * m_tok
+        ffn_h = self.act(self.ffn_up(h2, use_lora=use_lora))
+        x = (x + self.ffn_down(self.ffn_sub_ln(ffn_h), use_lora=use_lora)) * m_tok
         return x, v_raw
 
 
@@ -863,7 +922,8 @@ class PreLnMmBertBackboneV500(nn.Module):
         self.pr_holo = HoloBlock2DofV500(self.dim // 2)
 
         hd = self.dim // int(cfg.text_n_heads)
-        cos_t, sin_t = _build_rope_tables(cfg.max_pos, hd, cfg.rope_theta)
+        rope_len = max(int(cfg.max_pos), 3072)
+        cos_t, sin_t = _build_rope_tables(rope_len, hd, cfg.rope_theta)
         self.register_buffer("rope_cos", cos_t, persistent=False)
         self.register_buffer("rope_sin", sin_t, persistent=False)
 
@@ -883,6 +943,56 @@ class PreLnMmBertBackboneV500(nn.Module):
             x = (x + self.engram_ref[0](x, eg_ids, attn_mask)) * m_tok
         return x
 
+    def _has_attached_lora(self) -> bool:
+        for blk in self.blocks:
+            for nm in ("q_proj", "k_proj", "v_proj", "o_proj", "ffn_up", "ffn_down"):
+                sub = getattr(blk, nm, None)
+                if isinstance(sub, QLoraLinearV500) and sub.lora_a is not None and sub.lora_b is not None:
+                    return True
+        return False
+
+    def set_omni_lora_enabled(self, enabled: bool) -> int:
+        n_set = 0
+        flag = bool(enabled)
+        for blk in self.blocks[self.tier1_layers :]:
+            for nm in ("q_proj", "k_proj", "v_proj", "o_proj", "ffn_up", "ffn_down"):
+                sub = getattr(blk, nm, None)
+                if isinstance(sub, QLoraLinearV500):
+                    sub.lora_enabled = flag
+                    n_set += 1
+        return n_set
+
+    def _make_base_only_proxy(self) -> Any:
+        class _BaseLinProxy:
+            def __init__(self, mod: QLoraLinearV500) -> None:
+                self.weight = mod.weight
+                self.bias = mod.bias
+                self.quant_mode = mod.quant_mode
+                self.qat_active = mod.qat_active
+                self.gs = mod.gs
+                self.base_frozen = False
+                self.lora_a = None
+                self.lora_b = None
+                self.w_base_deq_f32 = None
+                self.w_eff_f32 = None
+                self.w_eff = None
+
+        class _BaseBlkProxy:
+            def __init__(self, blk: PreLnTransformerBlockV500) -> None:
+                for nm in ("q_proj", "k_proj", "v_proj", "o_proj", "ffn_up", "ffn_down"):
+                    sub = getattr(blk, nm)
+                    setattr(self, nm, _BaseLinProxy(sub) if isinstance(sub, QLoraLinearV500) else sub)
+                for nm in ("ln1", "ln2", "attn_sub_ln", "ffn_sub_ln", "q_norm", "k_norm", "conv_pre_attn", "conv_pre_ffn", "headwise_gate", "vres_logit"):
+                    setattr(self, nm, getattr(blk, nm, None))
+
+        class _BaseBbProxy:
+            def __init__(self, bb: "PreLnMmBertBackboneV500") -> None:
+                self.blocks = [_BaseBlkProxy(b) for b in bb.blocks]
+                self.skip_layers = bb.skip_layers
+                self.tier1_layers = bb.tier1_layers
+
+        return _BaseBbProxy(self)
+
     def forward_blocks(
         self,
         x: torch.Tensor,
@@ -892,18 +1002,21 @@ class PreLnMmBertBackboneV500(nn.Module):
         bwd_start_layer: int = 0,
         base_frozen: bool = False,
         recompute_ffn_up: bool = False,
+        use_lora: bool = False,
     ) -> Tuple[torch.Tensor, List[torch.Tensor], Optional[torch.Tensor]]:
         tl_mode = self._tensorleap_mode if mode == "auto" else str(mode)
         if (
             tl_mode != "off"
+            and (not use_lora)
             and x.is_cuda
             and not torch.onnx.is_in_onnx_export()
             and not torch.jit.is_tracing()
             and self.dim == 384
             and self.n_layers == 12
         ):
+            tl_target: Any = self._make_base_only_proxy() if self._has_attached_lora() else self
             tl_res = _tl.run_tensorleap_preln_backbone(
-                self,
+                tl_target,
                 x,
                 attn_mask,
                 mode=tl_mode,
@@ -938,7 +1051,7 @@ class PreLnMmBertBackboneV500(nn.Module):
                 bias_i = base_bias + swa_bad
             else:
                 bias_i = base_bias
-            h, v_raw = blk(h, m_tok, bias_i, cos, sin, v_anchor=v_anc)
+            h, v_raw = blk(h, m_tok, bias_i, cos, sin, v_anchor=v_anc, use_lora=use_lora)
             v_cache[i] = v_raw
             if i == t1_idx:
                 h_t1 = h
@@ -946,6 +1059,56 @@ class PreLnMmBertBackboneV500(nn.Module):
                 skip_toks.append(h)
         h_last = self.final_norm(h) * m_tok
         return h_last, skip_toks, h_t1
+
+    def forward_upper_l6_l11(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor,
+        *,
+        pos_ticks: Optional[torch.Tensor] = None,
+        is_live: bool = False,
+        use_lora: bool = True,
+        rope_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Execute upper L6..L11 layers with isolated Omni-LoRA & time-based causality."""
+        B, L, _ = x.shape
+        dt = x.dtype
+        m_tok = attn_mask.to(dt).unsqueeze(-1)
+        base_bias = (1.0 - attn_mask.to(dt)).unsqueeze(1).unsqueeze(2) * FP16_MASK_NEG
+        if is_live:
+            if pos_ticks is not None:
+                pt = pos_ticks.to(torch.float32)
+                live_bad = (pt.unsqueeze(1) > pt.unsqueeze(2)).to(dt).unsqueeze(1) * FP16_MASK_NEG
+                base_bias = base_bias + live_bad
+            else:
+                idx = torch.arange(L, device=x.device)
+                live_bad = (idx.unsqueeze(0) > idx.unsqueeze(1)).to(dt).unsqueeze(0).unsqueeze(0) * FP16_MASK_NEG
+                base_bias = base_bias + live_bad
+
+        if pos_ticks is not None:
+            rope_max = int(self.rope_cos.shape[2]) - 1
+            p_idx = pos_ticks.to(torch.int32).clamp(0, rope_max)
+            c_base = F.embedding(p_idx, self.rope_cos[0, 0]).unsqueeze(1).to(dt)
+            s_base = F.embedding(p_idx, self.rope_sin[0, 0]).unsqueeze(1).to(dt)
+        else:
+            c_base = self.rope_cos[:, :, :L, :].to(dt)
+            s_base = self.rope_sin[:, :, :L, :].to(dt)
+        if rope_mask is not None:
+            rm = rope_mask.to(dt).view(B, 1, L, 1)
+            cos = 1.0 + rm * (c_base - 1.0)
+            sin = rm * s_base
+        else:
+            cos, sin = c_base, s_base
+
+        # Self-contained upper seam: L6 has no anchor from L0..L5; produces anchor for L7..L11
+        h = x * m_tok
+        v_cache: Dict[int, torch.Tensor] = {}
+        for i in range(self.tier1_layers, self.n_layers):
+            blk = self.blocks[i]
+            v_anc = v_cache.get(blk.vres_anchor) if (blk.vres_anchor is not None and blk.vres_anchor >= self.tier1_layers) else None
+            h, v_raw = blk(h, m_tok, base_bias, cos, sin, v_anchor=v_anc, use_lora=use_lora)
+            v_cache[i] = v_raw
+        return self.final_norm(h) * m_tok
 
     def forward_page_l05(
         self,
@@ -974,7 +1137,7 @@ class PreLnMmBertBackboneV500(nn.Module):
                 bias_i = bias + swa_bad
             else:
                 bias_i = bias
-            h, v_raw = blk(h, m_tok, bias_i, cos, sin, v_anchor=v_anc)
+            h, v_raw = blk(h, m_tok, bias_i, cos, sin, v_anchor=v_anc, use_lora=False)
             v_cache[i] = v_raw
         return h
 
@@ -1150,6 +1313,12 @@ class ZipS16DualAudioV500(nn.Module):
         self.register_buffer("rope_cos", cos_a, persistent=False)
         self.register_buffer("rope_sin", sin_a, persistent=False)
         self.register_buffer("t_idx_buf", torch.arange(1024, dtype=torch.float32), persistent=False)
+        emb_d = int(cfg.emb_dim)
+        self.register_buffer("zca_w", torch.eye(emb_d, dtype=torch.float32))
+        self.register_buffer("zca_mu", torch.zeros(emb_d, dtype=torch.float32))
+        self.register_buffer("zca_inv_norm_white", torch.ones(self.cjk_end, dtype=torch.float32))
+        self.register_buffer("zca_active", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("ctc_prefix_mask", _build_ctc_prefix_mask(self.cjk_end), persistent=False)
 
     def _causal_sub(self, x: torch.Tensor, dw: QConv1dV500, pw: QConv1dV500) -> torch.Tensor:
         xp = _left_zero_pad_3d(x, 2)
@@ -1174,10 +1343,11 @@ class ZipS16DualAudioV500(nn.Module):
         z_bot = self.ctc_bot(x12)
         if tie_word_emb is not None and tie_word_emb.shape[0] >= self.cjk_end:
             zn = F.normalize(z_bot.float(), dim=-1, eps=1e-6)
-            en = F.normalize(tie_word_emb[: self.cjk_end].float(), dim=-1, eps=1e-6)
+            en = _whiten_tie_emb(tie_word_emb, self.cjk_end, self.zca_w, self.zca_mu, self.zca_inv_norm_white, self.zca_active)
             han_logits = (torch.matmul(zn, en.transpose(0, 1)) * 5.0).to(x12.dtype)
         else:
             han_logits = self.ctc_han_proj(z_bot)
+        han_logits = han_logits + self.ctc_prefix_mask.to(han_logits.dtype)
         blk_logits = self.ctc_blank_proj(x12)
         ctc_logits_12hz = torch.cat([han_logits, blk_logits], dim=-1)  # [B, T12, cjk_end + 1]
         vad_logits_12hz = self.vad_head(x12)
@@ -1429,6 +1599,12 @@ class FastViTHDDeepS3V6(nn.Module):
         self.pre_l6_vis = QLoraLinearV500(self.out_dim, self.out_dim, bias=False, quant_mode="w8_cout", init_mode="zero")
         # Pure PRE-fusion Vision CBM tap (R00..R01, zero Audio/Page crosstalk!)
         self.pre_cbm_vis2 = QLoraLinearV500(self.out_dim, 2, bias=True, quant_mode="fp16")
+        emb_d = int(cfg.emb_dim)
+        self.register_buffer("zca_w", torch.eye(emb_d, dtype=torch.float32))
+        self.register_buffer("zca_mu", torch.zeros(emb_d, dtype=torch.float32))
+        self.register_buffer("zca_inv_norm_white", torch.ones(self.cjk_end, dtype=torch.float32))
+        self.register_buffer("zca_active", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("ocr_prefix_mask", _build_ctc_prefix_mask(self.cjk_end), persistent=False)
 
     def reparameterize_inplace(self) -> int:
         n_folded = 0
@@ -1482,18 +1658,20 @@ class FastViTHDDeepS3V6(nn.Module):
         vis_q = q0 + self.qb_o(ao.transpose(1, 2).reshape(Bv, self.k_q, self.out_dim))
         vis_q = vis_q + self.qb_ffn2(F.silu(self.qb_ffn1(self.qb_ln(vis_q))))
 
-        # S-SVVP ordered OCR projection bound to L2-normed word_emb_a[:cjk_end]
+        # S-SVVP ordered OCR projection bound to L2-normed / ZCA-whitened word_emb_a[:cjk_end]
         emb_d = self.ocr_proj.out_features // self.h_ocr
         ocr_h = self.ocr_proj(vis_q).reshape(Bv, self.k_q, self.h_ocr, emb_d)
         if tie_word_emb is not None and tie_word_emb.shape[0] >= self.cjk_end:
             hn = F.normalize(ocr_h.float(), dim=-1, eps=1e-6)
-            en = F.normalize(tie_word_emb[: self.cjk_end].float(), dim=-1, eps=1e-6)
+            en = _whiten_tie_emb(tie_word_emb, self.cjk_end, self.zca_w, self.zca_mu, self.zca_inv_norm_white, self.zca_active)
             sim = (torch.matmul(hn, en.transpose(0, 1)) / max(self.tau, 0.1)).clamp(-5.0, 5.0)
+            sim = sim + self.ocr_prefix_mask.to(sim.dtype)
             p_han = F.softmax(sim, dim=-1)
             blk = torch.sigmoid(self.ocr_blank(vis_q).float()).unsqueeze(-1)
             has_text = 1.0 - blk
             e_ord = (torch.matmul(p_han, en) * has_text).to(vis_q.dtype)
         else:
+            p_han = torch.zeros((Bv, self.k_q, self.h_ocr, self.cjk_end), dtype=vis_q.dtype, device=vis_q.device)
             e_ord = ocr_h
         vis_tok = vis_q + self.pre_l6_vis(self.w_ord(e_ord.reshape(Bv, self.k_q, self.h_ocr * emb_d)))
         vis_pool = vis_tok.mean(dim=1)
@@ -1502,6 +1680,8 @@ class FastViTHDDeepS3V6(nn.Module):
             "vis_tok": vis_tok,       # [Bv, K, out_dim]
             "feat_roi": feat_roi,     # [Bv, Hh*Wh, out_dim]
             "cbm_vis2": _canon_zero(cbm_vis2),
+            "fused_map": fused,       # [Bv, out_dim, H/16, W/16]
+            "ocr_p_han": p_han,       # [Bv, K, H_ocr, cjk_end]
         }
 
 
@@ -1582,11 +1762,11 @@ class OmniFusion2L384V500(nn.Module):
         pad_block = (1.0 - tok_mask.to(dtype)).unsqueeze(1) * FP16_MASK_NEG
         bias = bias + pad_block
         if is_live:
-            q_is_av = ((mod_id == 0) | (mod_id == 1)).to(dtype).unsqueeze(2)
-            k_is_av = ((mod_id == 0) | (mod_id == 1)).to(dtype).unsqueeze(1)
+            q_non_cot = (mod_id != 3).to(dtype).unsqueeze(2)
+            k_non_cot = (mod_id != 3).to(dtype).unsqueeze(1)
             future = (tok_pos.unsqueeze(1) > tok_pos.unsqueeze(2)).to(dtype)
-            # In Live (0,0), A/V queries cannot peek future A/V keys!
-            bias = bias + (q_is_av * k_is_av * future) * FP16_MASK_NEG
+            # In Live (0,0), non-CoT queries (incl. PageText at t=0) cannot peek future keys!
+            bias = bias + (q_non_cot * k_non_cot * future) * FP16_MASK_NEG
         return bias.unsqueeze(1)  # [B, 1, S, S]
 
     def forward(
@@ -1608,14 +1788,16 @@ class OmniFusion2L384V500(nn.Module):
         base_frozen: bool = False,
         recompute_ffn_up: bool = False,
         out_sec: int = 60,
+        pre_page_h6: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         B = aud_tok.shape[0]
         dt = aud_tok.dtype
         dev = aud_tok.device
 
         # Strictly pre-fusion PageText CBM tap (R04 >= 0.0, R05 >= -0.50/-0.15, 0 Where!)
+        p_cbm_src = page_h6 if pre_page_h6 is None else pre_page_h6
         pm = page_mask.to(dt).unsqueeze(-1)
-        page_pool = (page_h6 * pm).sum(dim=1) / pm.sum(dim=1).clamp_min(1.0)
+        page_pool = (p_cbm_src * pm).sum(dim=1) / pm.sum(dim=1).clamp_min(1.0)
         p_raw = self.pre_cbm_page2(page_pool)
         r04 = F.relu(p_raw[:, 0:1])
         r05_base = p_raw[:, 1:2].clamp_min(-0.50)
@@ -1706,10 +1888,15 @@ class OmniFusion2L384V500(nn.Module):
             z_sink = torch.zeros((B, 1, S, 1), dtype=dt, device=dev)
             attn_bias_sink = torch.cat([z_sink, attn_bias], dim=-1)
             h = x
+            seg_l = (
+                (int(Na), int(Nv), int(Np), int(self.cot_m))
+                if torch.onnx.is_in_onnx_export()
+                else (Na, Nv, Np, self.cot_m)
+            )
             v_cache: Dict[int, torch.Tensor] = {}
             for i, blk in enumerate(self.blocks):
                 v_anc = v_cache.get(blk.vres_anchor) if blk.vres_anchor is not None else None
-                h, v_raw = blk(h, m_u, attn_bias_sink, cos, sin, v_anchor=v_anc, k_null=self.k_null)
+                h, v_raw = blk(h, m_u, attn_bias_sink, cos, sin, v_anchor=v_anc, k_null=self.k_null, seg_lens=seg_l)
                 v_cache[i] = v_raw
             h_out = self.final_norm(h) * m_u
             del idx_pos
@@ -2106,9 +2293,142 @@ class MeguvizOmniV500Model(nn.Module):
         self.invalidate_eval_caches()
         return n_attached
 
-    def fold_lora_weff_inplace(self) -> int:
+    def set_omni_lora_enabled(self, enabled: bool) -> int:
+        return self.b1_text.set_omni_lora_enabled(enabled)
+
+    def fit_and_set_shrinkage_zca(self, shrinkage_lambda: float = 0.05) -> Dict[str, Any]:
+        """Fit FP64 Shrinkage-ZCA on word_emb_a[8:cjk_end] and install on Audio/Vision tie heads."""
+        cjk_end = int(self.cfg.cjk_vocab_end)
+        start = CTC_SPECIAL_PREFIX_LEN if cjk_end > CTC_SPECIAL_PREFIX_LEN else 0
+        w_all = self.b1_text.word_emb_a.weight.detach().to(torch.float64)
+        e_fit = w_all[start:cjk_end]
+        mu = e_fit.mean(dim=0)
+        ec = e_fit - mu.unsqueeze(0)
+        cov = torch.matmul(ec.T, ec) / float(max(1, ec.shape[0] - 1))
+        lam = min(max(float(shrinkage_lambda), 1e-6), 1.0)
+        d = cov.shape[0]
+        avg_var = (torch.trace(cov) / float(max(1, d))).clamp_min(1e-8)
+        cov_s = (1.0 - lam) * cov + lam * avg_var * torch.eye(d, device=cov.device, dtype=torch.float64)
+        evals, evecs = torch.linalg.eigh(cov_s)
+        evals = evals.clamp_min(1e-8)
+        zca_w = torch.matmul(evecs * torch.rsqrt(evals).unsqueeze(0), evecs.T)
+        ew = torch.matmul(w_all[:cjk_end] - mu.unsqueeze(0), zca_w.T)
+        inv_norm = torch.rsqrt((ew * ew).sum(dim=-1).clamp_min(1e-8))
+        if start > 0:
+            inv_norm[:start] = 0.0
+        zw32 = zca_w.to(torch.float32)
+        mu32 = mu.to(torch.float32)
+        in32 = inv_norm.to(torch.float32)
+        with torch.no_grad():
+            self.b1_text.zca_w.copy_(zw32.to(self.b1_text.zca_w.device))
+            self.b1_text.zca_mu.copy_(mu32.to(self.b1_text.zca_mu.device))
+            self.b1_text.zca_inv_norm_white.copy_(in32.to(self.b1_text.zca_inv_norm_white.device))
+            for sub in (self.b2_aud, self.b4_vis):
+                sub.zca_w.copy_(zw32.to(sub.zca_w.device))
+                sub.zca_mu.copy_(mu32.to(sub.zca_mu.device))
+                sub.zca_inv_norm_white.copy_(in32.to(sub.zca_inv_norm_white.device))
+                sub.zca_active.fill_(1.0)
+        return {
+            "cjk_end": cjk_end,
+            "start": start,
+            "shrinkage_lambda": lam,
+            "eig_min": float(evals.min().item()),
+            "eig_max": float(evals.max().item()),
+        }
+
+    def init_from_mmbert_small(self, mmbert_dir: Union[str, Path]) -> Dict[str, Any]:
+        """Copy monotonic 12-layer weights from offline jhu-clsp/mmBERT-small (0 SVD on Wq/Wk)."""
+        root = Path(mmbert_dir)
+        if not root.exists():
+            raise FileNotFoundError(f"Offline mmBERT-small dir not found: {root}")
+        sd: Dict[str, torch.Tensor] = {}
+        sf_files = sorted(root.glob("*.safetensors"))
+        if sf_files:
+            from safetensors.torch import load_file
+            for sf in sf_files:
+                sd.update(load_file(str(sf), device="cpu"))
+        else:
+            pt_files = sorted(root.glob("*.bin")) + sorted(root.glob("*.pt"))
+            if not pt_files:
+                raise FileNotFoundError(f"No .safetensors or .bin checkpoint found under {root}")
+            for pf in pt_files:
+                obj = torch.load(str(pf), map_location="cpu", weights_only=True)
+                if isinstance(obj, Mapping):
+                    sd.update({str(k): v for k, v in obj.items() if isinstance(v, torch.Tensor)})
+
+        def _find_key(*cands: str) -> Optional[torch.Tensor]:
+            for ck in cands:
+                if ck in sd:
+                    return sd[ck]
+            return None
+
+        if self.b1_text.n_layers != 12:
+            raise ValueError(f"init_from_mmbert_small requires 12 text layers, got {self.b1_text.n_layers}")
+        dim = self.b1_text.dim
+        ffn_dim = self.b1_text.blocks[0].ffn_dim
+        n_copied = 0
+        pairs: List[Tuple[int, int]] = []
+        with torch.no_grad():
+            for dst_i, src_i in enumerate(MMBERT_12L_SRC_INDICES):
+                p_list = (
+                    f"layers.{src_i}.",
+                    f"model.layers.{src_i}.",
+                    f"encoder.layers.{src_i}.",
+                    f"model.encoder.layers.{src_i}.",
+                )
+                wqkv = _find_key(*(f"{p}attn.Wqkv.weight" for p in p_list))
+                wo = _find_key(*(f"{p}attn.Wo.weight" for p in p_list))
+                ln1_w = _find_key(*(f"{p}attn_norm.weight" for p in p_list))
+                ln2_w = _find_key(*(f"{p}mlp_norm.weight" for p in p_list))
+                wi = _find_key(*(f"{p}mlp.Wi.weight" for p in p_list))
+                wdown = _find_key(*(f"{p}mlp.Wo.weight" for p in p_list))
+                if wqkv is None or wo is None or wi is None or wdown is None:
+                    raise KeyError(f"Missing ModernBERT weights for source layer {src_i} in {root}")
+                if tuple(wqkv.shape) != (3 * dim, dim) or tuple(wo.shape) != (dim, dim):
+                    raise ValueError(f"Dim mismatch at mmBERT layer {src_i}: Wqkv={tuple(wqkv.shape)}, Wo={tuple(wo.shape)}, expected dim={dim}")
+                if tuple(wi.shape) != (2 * ffn_dim, dim) or tuple(wdown.shape) != (dim, ffn_dim):
+                    raise ValueError(f"FFN mismatch at mmBERT layer {src_i}: Wi={tuple(wi.shape)}, Wo={tuple(wdown.shape)}, expected ({2*ffn_dim},{dim})/({dim},{ffn_dim})")
+                blk = self.b1_text.blocks[dst_i]
+                q_w, k_w, v_w = torch.chunk(wqkv.float(), 3, dim=0)
+                blk.q_proj.weight.copy_(q_w.to(blk.q_proj.weight.dtype))
+                blk.k_proj.weight.copy_(k_w.to(blk.k_proj.weight.dtype))
+                blk.v_proj.weight.copy_(v_w.to(blk.v_proj.weight.dtype))
+                blk.o_proj.weight.copy_(wo.float().to(blk.o_proj.weight.dtype))
+                n_copied += 4
+                if dst_i > 0 and ln1_w is not None and isinstance(blk.ln1, NoBiasLayerNormV500):
+                    if tuple(ln1_w.shape) != (dim,):
+                        raise ValueError(f"attn_norm dim mismatch at layer {src_i}: {tuple(ln1_w.shape)}")
+                    blk.ln1.weight.copy_(ln1_w.float().to(blk.ln1.weight.dtype))
+                    n_copied += 1
+                if ln2_w is not None:
+                    if tuple(ln2_w.shape) != (dim,):
+                        raise ValueError(f"mlp_norm dim mismatch at layer {src_i}: {tuple(ln2_w.shape)}")
+                    blk.ln2.weight.copy_(ln2_w.float().to(blk.ln2.weight.dtype))
+                    n_copied += 1
+                # HF ModernBertMLP uses 1:1 [h_act, h_lin] order — copy directly!
+                blk.ffn_up.weight.copy_(wi.float().to(blk.ffn_up.weight.dtype))
+                blk.ffn_down.weight.copy_(wdown.float().to(blk.ffn_down.weight.dtype))
+                n_copied += 2
+                pairs.append((dst_i, src_i))
+            fn_w = _find_key(
+                "final_norm.weight",
+                "model.final_norm.weight",
+                "encoder.final_norm.weight",
+                "model.encoder.final_norm.weight",
+            )
+            if fn_w is not None and tuple(fn_w.shape) == (dim,):
+                self.b1_text.final_norm.weight.copy_(fn_w.float().to(self.b1_text.final_norm.weight.dtype))
+                n_copied += 1
+        self.invalidate_eval_caches()
+        return {"mmbert_dir": str(root), "layers_mapped": pairs, "n_copied": n_copied}
+
+    def fold_lora_weff_inplace(self, *, include_b1_text: bool = False) -> int:
+        """Fold non-b1_text LoRA deltas; keep b1_text Omni-LoRA unfolded in Block 3 by default."""
+        b1_ids = set(id(m) for m in self.b1_text.modules()) if (not include_b1_text) else set()
         n_folded = 0
         for mod in self.modules():
+            if id(mod) in b1_ids:
+                continue
             if isinstance(mod, QLoraLinearV500) and mod.fold_lora_inplace():
                 n_folded += 1
         self.invalidate_eval_caches()
@@ -2153,7 +2473,7 @@ class MeguvizOmniV500Model(nn.Module):
     ) -> Dict[str, torch.Tensor]:
         z_r0_ai, z_r0_pr = self.b0_r0["r0"](token_ids, attn_mask)  # type: ignore[operator]
         x = self.b1_text._embed_tokens(token_ids, attn_mask, eg_ids, tok_side20)
-        h_last, skip_toks, h_t1 = self.b1_text.forward_blocks(x, attn_mask, mode=mode)
+        h_last, skip_toks, h_t1 = self.b1_text.forward_blocks(x, attn_mask, mode=mode, use_lora=False)
         out = self.b1_text.forward_readouts(h_last, attn_mask, temperature=temperature)
         out["z_r0"] = _canon_zero(z_r0_ai)
         out["z_r0_pr"] = _canon_zero(z_r0_pr)
@@ -2271,14 +2591,33 @@ class MeguvizOmniV500Model(nn.Module):
             out_sec = int(batch["promo_y"].shape[1])
         else:
             out_sec = 60 if self.cfg.dim == 384 else 8
+        # Split-Depth L6..L11 joint pass with isolated Omni-LoRA (pure text untouched!)
+        Np = page_h6.shape[1]
+        m_a_u = aud_out["aud_tok"] + self.b3_omni_tmp.mod_emb[0].to(dt).view(1, 1, -1)
+        m_v_u = vis_tok + self.b3_omni_tmp.mod_emb[1].to(dt).view(1, 1, -1)
+        m_p_u = page_h6 + self.b3_omni_tmp.mod_emb[2].to(dt).view(1, 1, -1)
+        x_u = torch.cat([m_a_u, m_v_u, m_p_u], dim=1)
+        mask_u = torch.cat([aud_out["aud_mask"].to(dt), vis_mask.to(dt), p_mask.to(dt)], dim=1)
+        pos_u = torch.cat([aud_pos, vis_pos, torch.zeros((B, Np), dtype=torch.float32, device=dev)], dim=1)
+        rm_u = torch.cat([
+            torch.ones((B, Na + Nv), dtype=dt, device=dev),
+            torch.zeros((B, Np), dtype=dt, device=dev),
+        ], dim=1)
+        h12_u = self.b1_text.forward_upper_l6_l11(
+            x_u, mask_u, pos_ticks=pos_u, is_live=live, use_lora=True, rope_mask=rm_u
+        )
+        aud_h12 = h12_u[:, :Na, :]
+        vis_h12 = h12_u[:, Na : Na + Nv, :]
+        page_h12 = h12_u[:, Na + Nv :, :]
+
         fus_out = self.b3_omni_tmp(
-            aud_out["aud_tok"],
+            aud_h12,
             aud_out["aud_mask"],
             aud_pos,
-            vis_tok,
+            vis_h12,
             vis_mask,
             vis_pos,
-            page_h6,
+            page_h12,
             p_mask,
             cbm_vis2,
             aud_out["cbm_aud2"],
@@ -2288,6 +2627,7 @@ class MeguvizOmniV500Model(nn.Module):
             base_frozen=base_frozen,
             recompute_ffn_up=recompute_ffn_up,
             out_sec=out_sec,
+            pre_page_h6=page_h6,
         )
 
         # System-2 VOD-only ROI delta (strictly 0.0 when Live or disabled!)
@@ -2344,7 +2684,7 @@ class _TextExportWrap(nn.Module):
         tok_side20: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.b1._embed_tokens(token_ids, attn_mask, eg_ids, tok_side20)
-        h_last, _, _ = self.b1.forward_blocks(x, attn_mask, mode="off")
+        h_last, _, _ = self.b1.forward_blocks(x, attn_mask, mode="off", use_lora=False)
         out = self.b1.forward_readouts(h_last, attn_mask)
         return out["logit_ai_3"], out["logit_pr_3"], out["z_ai"], out["z_pr"]
 
@@ -2372,6 +2712,7 @@ class _VisExportWrap(nn.Module):
 class _OmniTempExportWrap(nn.Module):
     def __init__(self, m: MeguvizOmniV500Model) -> None:
         super().__init__()
+        self.b1_upper = m.b1_text
         self.b3 = m.b3_omni_tmp
 
     def forward(
@@ -2387,9 +2728,31 @@ class _OmniTempExportWrap(nn.Module):
         cbm_vis2: torch.Tensor,
         cbm_aud2: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        dt = aud_tok.dtype
+        Na = int(aud_tok.shape[1]) if torch.onnx.is_in_onnx_export() else aud_tok.shape[1]
+        Nv = int(vis_tok.shape[1]) if torch.onnx.is_in_onnx_export() else vis_tok.shape[1]
+        Np = int(page_h6.shape[1]) if torch.onnx.is_in_onnx_export() else page_h6.shape[1]
+        m_a_u = aud_tok + self.b3.mod_emb[0].to(dt).view(1, 1, -1)
+        m_v_u = vis_tok + self.b3.mod_emb[1].to(dt).view(1, 1, -1)
+        m_p_u = page_h6 + self.b3.mod_emb[2].to(dt).view(1, 1, -1)
+        x_u = torch.cat([m_a_u, m_v_u, m_p_u], dim=1)
+        mask_u = torch.cat([aud_mask.to(dt), vis_mask.to(dt), page_mask.to(dt)], dim=1)
+        pos_u = torch.cat([aud_pos, vis_pos, page_mask.to(torch.float32) * 0.0], dim=1)
+        rm_u = torch.cat([
+            torch.ones_like(aud_mask, dtype=dt),
+            torch.ones_like(vis_mask, dtype=dt),
+            torch.zeros_like(page_mask, dtype=dt),
+        ], dim=1)
+        h12_u = self.b1_upper.forward_upper_l6_l11(
+            x_u, mask_u, pos_ticks=pos_u, is_live=True, use_lora=True, rope_mask=rm_u
+        )
+        aud_h12 = h12_u[:, :Na, :]
+        vis_h12 = h12_u[:, Na : Na + Nv, :]
+        page_h12 = h12_u[:, Na + Nv : Na + Nv + Np, :]
         out = self.b3(
-            aud_tok, aud_mask, aud_pos, vis_tok, vis_mask, vis_pos,
-            page_h6, page_mask, cbm_vis2, cbm_aud2, is_live=True, mode="off", out_sec=8,
+            aud_h12, aud_mask, aud_pos, vis_h12, vis_mask, vis_pos,
+            page_h12, page_mask, cbm_vis2, cbm_aud2,
+            is_live=True, mode="off", out_sec=8, pre_page_h6=page_h6,
         )
         return out["promo_logit_1hz"], out["core_logit_1hz"], out["cbm14_pre_6"], out["cbm14_logits"]
 
@@ -2460,6 +2823,7 @@ _WRAPPER_TO_MGVZ_PREFIXES: Tuple[Tuple[str, str], ...] = (
     ("r0.", "b0_r0.r0."),
     ("engram.", "b0_r0.engram."),
     ("b1.", "b1_text."),
+    ("b1_upper.", "b1_text."),
     ("b2.", "b2_aud."),
     ("b3.", "b3_omni_tmp."),
     ("b4.", "b4_vis."),
@@ -2607,8 +2971,15 @@ def rehydrate_v500_onnx(
         excl_tokens = (
             "headwise_gate", "g1", "engram", "cbm", "meta", "holo",
             "sub_ln", "cls", "head", "dw", "sys2", "b5", "ctc_", "vad_", "roi_proj",
+            "lora_a", "lora_b",
         )
-        excl = [n.name for n in model_proto.graph.node if any(tok in n.name.lower() for tok in excl_tokens)]
+        inp_excl_tokens = ("lora_a", "lora_b", "engram", "cbm", "meta", "holo", "headwise_gate", "g1")
+        excl_base = [
+            n.name for n in model_proto.graph.node
+            if any(tok in n.name.lower() for tok in excl_tokens)
+            or any(tok in inp.lower() for inp in n.input for tok in inp_excl_tokens)
+        ]
+        excl = list(dict.fromkeys(excl_base + [f"{nm}_MatMul" for nm in excl_base]))
         quantize_dynamic(
             str(tmp_fp32),
             str(dst),
@@ -2655,7 +3026,7 @@ def export_v500_bootable_bundle(
     work_dir = Path(tempfile.mkdtemp(prefix="v500_export_"))
 
     cpu_model: MeguvizOmniV500Model = _tl.prepare_model_for_cpu_onnx_export(model)  # type: ignore[assignment]
-    cpu_model.fold_lora_weff_inplace()
+    cpu_model.fold_lora_weff_inplace(include_b1_text=False)
     cpu_model.reparameterize_inplace()
     cpu_model.zero_engram_row0_and_grads()
     cfg = cpu_model.cfg
@@ -2788,6 +3159,10 @@ def export_v500_bootable_bundle(
         _rm, r_tensors = unpack_mgvz12a_v21(mgvz_path, return_torch=True)
         m2 = MeguvizOmniV500Model(cfg).eval()
         m2.reparameterize_inplace()
+        lora_k = next((k for k in r_tensors if k.startswith("b1_text.") and k.endswith(".lora_a")), None)
+        if lora_k is not None:
+            r_in = int(r_tensors[lora_k].shape[0])
+            m2.attach_omni_lora(rank=r_in, alpha=float(cfg.lora_alpha), freeze_base=True)
         m2.load_state_dict(r_tensors, strict=False)
         m2.eval()
         with torch.no_grad():
@@ -2795,6 +3170,28 @@ def export_v500_bootable_bundle(
         p1_diff = max(float(np.max(np.abs(p.numpy() - o))) for p, o in zip(pt2_out, ort_out))
         if p1_diff >= 1e-4:
             raise ValueError(f"Rehydrated ORT PT2 mismatch: {p1_diff:.3e}")
+        # Also verify omni_temp (split-depth L6..L11 + unfolded Block-3 Omni-LoRA)
+        o_out_path = rehydrate_v500_onnx(
+            work_dir / "v500_omni_temp_fp32.skel.onnx",
+            mgvz_path,
+            work_dir / "v500_bind_map.bin",
+            target_mode="fp32",
+            out_path=work_dir / "v500_omni_temp_rehyd.onnx",
+        )
+        o_inp = (
+            torch.randn(1, Na, cfg.dim), torch.ones(1, Na), torch.arange(Na, dtype=torch.float32).unsqueeze(0) * 16.0,
+            torch.randn(1, Nv, cfg.dim), torch.ones(1, Nv), torch.zeros(1, Nv),
+            torch.randn(1, Np, cfg.dim), torch.ones(1, Np),
+            torch.zeros(1, 2), torch.zeros(1, 2),
+        )
+        o_names = ("aud_tok", "aud_mask", "aud_pos", "vis_tok", "vis_mask", "vis_pos", "page_h6", "page_mask", "cbm_vis2", "cbm_aud2")
+        sess_o = ort.InferenceSession(str(o_out_path), providers=["CPUExecutionProvider"])
+        ort_o = sess_o.run(None, {k: v.numpy() for k, v in zip(o_names, o_inp)})
+        with torch.no_grad():
+            pt2_o = _OmniTempExportWrap(m2)(*o_inp)
+        omni_p1_diff = max(float(np.max(np.abs(p.numpy() - o))) for p, o in zip(pt2_o, ort_o))
+        if omni_p1_diff >= 1e-4:
+            raise ValueError(f"Rehydrated omni_temp ORT PT2 mismatch: {omni_p1_diff:.3e}")
         rehyd_ok = True
 
     import shutil
@@ -2931,10 +3328,45 @@ def _run_smoke_test() -> int:
     zf0 = m.meta_head.forward_ai(z_grid.detach(), x48, m7)
     assert torch.equal(zf0, z_grid.detach()), "Q11 identity fallback failed!"
 
-    # 7. Native LoRA attach -> fold + 18-file bootable ZIP export + ORT rehydrate check
+    # 7. Isolated Omni-LoRA proof (pure text u32_xor === 0 while omni changes!) + unfolded Block-3 export
     n_lora = m.attach_omni_lora(rank=4, alpha=8.0, freeze_base=True)
     assert n_lora > 0
-    m.fold_lora_weff_inplace()
+    with torch.no_grad():
+        t_pre_l = m.forward_text(t_ids, t_msk, eg_ids, ts20)["logit_ai_3"]
+        o_pre_l = m.forward_omni(batch, is_live=True)["promo_logit_1hz"]
+        for blk in m.b1_text.blocks[m.b1_text.tier1_layers :]:
+            for nm in ("q_proj", "k_proj", "v_proj", "o_proj", "ffn_up", "ffn_down"):
+                sub = getattr(blk, nm)
+                if sub.lora_a is not None and sub.lora_b is not None:
+                    sub.lora_a.add_(0.25)
+                    sub.lora_b.add_(5.0)
+        t_post_l = m.forward_text(t_ids, t_msk, eg_ids, ts20)["logit_ai_3"]
+        o_post_l = m.forward_omni(batch, is_live=True)["promo_logit_1hz"]
+    lora_text_xor = int(np.bitwise_xor(t_pre_l.numpy().view(np.uint32), t_post_l.numpy().view(np.uint32)).max())
+    lora_omni_diff = float((o_pre_l - o_post_l).abs().max().item())
+    assert lora_text_xor == 0, f"Omni-LoRA leaked into pure text! xor={lora_text_xor}"
+    assert lora_omni_diff > 1e-3, f"Omni-LoRA inactive on forward_omni! diff={lora_omni_diff}"
+    # Verify default fold_lora_weff_inplace() preserves b1_text Omni-LoRA unfolded in Block 3
+    assert m.fold_lora_weff_inplace() == 0, "b1_text Omni-LoRA must remain unfolded!"
+    assert any(k.endswith(".lora_a") and infer_block_id(k) == 3 for k in m.state_dict()), "LoRA must route to Block 3!"
+    # Re-scale perturbed LoRA to small realistic delta for FP16/ORT export test
+    with torch.no_grad():
+        for blk in m.b1_text.blocks[m.b1_text.tier1_layers :]:
+            for nm in ("q_proj", "k_proj", "v_proj", "o_proj", "ffn_up", "ffn_down"):
+                sub = getattr(blk, nm)
+                if sub.lora_a is not None and sub.lora_b is not None:
+                    sub.lora_a.mul_(0.05)
+                    sub.lora_b.mul_(0.005)
+    # 7b. Shrinkage-ZCA + [0..7] prefix mask + b4_vis fused_map/ocr_p_han check
+    zca_rep = m.fit_and_set_shrinkage_zca(0.05)
+    assert float(m.b2_aud.zca_inv_norm_white[:CTC_SPECIAL_PREFIX_LEN].abs().max().item()) == 0.0
+    with torch.no_grad():
+        a_zca = m.forward_audio(mel)
+        v_zca = m.forward_vision(frames[:1, :1].reshape(1, 3, 64, 64))
+    assert float(a_zca["ctc_logits_12hz"][..., :CTC_SPECIAL_PREFIX_LEN].max().item()) < -5000.0, "CTC [0..7] not masked!"
+    assert float(v_zca["ocr_p_han"][..., :CTC_SPECIAL_PREFIX_LEN].max().item()) < 1e-6, "OCR [0..7] not masked!"
+    assert "fused_map" in v_zca and v_zca["fused_map"].ndim == 4, "Missing b4_vis fused_map!"
+    assert zca_rep["start"] == CTC_SPECIAL_PREFIX_LEN
     # 8. opt2_full() 1-frame FastViTHDDeepS3V6 sanity (qb_heads + FP16 activation bound!)
     with torch.no_grad():
         v_opt2 = FastViTHDDeepS3V6(V500OmniConfig.opt2_full()).eval()
@@ -2949,6 +3381,8 @@ def _run_smoke_test() -> int:
         "f6_u32_xor": u32_f6,
         "pre_vis_u32_xor": u32_vis,
         "pre_page_u32_xor": u32_page,
+        "lora_text_xor": lora_text_xor,
+        "lora_omni_diff": round(lora_omni_diff, 4),
         "bn_fold_diff": round(bn_diff, 8),
         "meta_min_dz": round(min_dz, 6),
         "n_dw_no_decay": len(dw_ids),

@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import enum
+import gzip
 import hashlib
 import json
 import math
@@ -38,7 +39,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import torch
@@ -72,6 +73,11 @@ from .v500_omni_spec import (
     pool_ctc_2to1_weights,
     soft_ctc_rb_kl_fp32,
 )
+
+try:
+    from .v500_omni_spec import CTC_SPECIAL_PREFIX_LEN  # type: ignore[attr-defined]
+except ImportError:
+    CTC_SPECIAL_PREFIX_LEN = 8
 
 try:
     from . import v500_firewall_and_data as _v500_data  # type: ignore[attr-defined]
@@ -834,9 +840,50 @@ def verify_qwen3_asr_window_cfg(aud_cfg: Any) -> Tuple[int, int]:
     return n_win, int(getattr(aud_cfg, "n_window_infer"))
 
 
-def load_firered_dict_to_han_map(dict_path: Path, han_vocab_5376: Sequence[str]) -> np.ndarray:
-    """String-keyed `dict.txt -> [0..5375 | 5376=blank | -1=p_rem]` map (never slices `[:5376]`!)."""
-    char_to_v5: Dict[str, int] = {str(ch): idx for idx, ch in enumerate(han_vocab_5376[:V_CTC_HAN])}
+def load_han_vocab_5376_from_tokenizer_json(
+    vocab_path: Union[str, Path],
+    *,
+    expected_len: int = V_CTC_HAN,
+) -> List[str]:
+    """Read exact ordered `[0..5375]` tokens from real `bili_zero_unk_wp_v500_12k.json`."""
+    vp = Path(vocab_path)
+    if not vp.is_file():
+        raise FileNotFoundError(f"Tokenizer vocab JSON not found: {vp}")
+    obj = json.loads(vp.read_text(encoding="utf-8"))
+    raw_vocab = obj.get("model", {}).get("vocab") if isinstance(obj, Mapping) and isinstance(obj.get("model"), Mapping) else None
+    if raw_vocab is None and isinstance(obj, Mapping):
+        raw_vocab = obj.get("vocab")
+    if isinstance(raw_vocab, Mapping):
+        ordered_pairs = sorted(((int(idx), str(tok)) for tok, idx in raw_vocab.items()), key=lambda kv: kv[0])
+        if len(ordered_pairs) < expected_len:
+            raise ValueError(f"Tokenizer vocab has {len(ordered_pairs)} tokens < required {expected_len}")
+        vocab_list = [""] * expected_len
+        for idx, tok in ordered_pairs:
+            if 0 <= idx < expected_len:
+                vocab_list[idx] = tok
+        if any(t == "" for t in vocab_list):
+            raise ValueError(f"Tokenizer vocab missing contiguous IDs in 0..{expected_len - 1}")
+        return vocab_list
+    if isinstance(raw_vocab, list):
+        if len(raw_vocab) < expected_len:
+            raise ValueError(f"Tokenizer vocab list has {len(raw_vocab)} tokens < required {expected_len}")
+        return [str(t) for t in raw_vocab[:expected_len]]
+    raise ValueError(f"Unsupported tokenizer JSON schema in {vp}")
+
+
+def load_firered_dict_to_han_map(
+    dict_path: Path,
+    han_vocab_5376: Sequence[str],
+    *,
+    special_prefix_len: int = CTC_SPECIAL_PREFIX_LEN,
+) -> np.ndarray:
+    """String-keyed `dict.txt -> [8..5375 | 5376=blank | -1=p_rem]` map (never slices `[:5376]` or collides `[0..7]`)."""
+    pref = max(0, int(special_prefix_len))
+    char_to_v5: Dict[str, int] = {
+        str(ch): idx
+        for idx, ch in enumerate(han_vocab_5376[:V_CTC_HAN])
+        if idx >= pref and len(str(ch)) == 1
+    }
     rows: List[Tuple[int, str]] = []
     with Path(dict_path).open("r", encoding="utf-8") as f:
         for line in f:
@@ -1266,17 +1313,59 @@ class OnlineDualVisionTeacherV500:
         *,
         radio_id: str = PINNED_VISION_TEACHER_IDS["radio_v4"],
         siglip2_id: str = PINNED_VISION_TEACHER_IDS["siglip2"],
+        radio_path: Optional[Union[str, Path]] = None,
+        siglip2_path: Optional[Union[str, Path]] = None,
         mock: bool = False,
     ):
         self.device = device if device is not None else torch.device("cpu")
         self.radio_id = str(radio_id)
         self.siglip2_id = str(siglip2_id)
+        self.radio_path = Path(radio_path) if radio_path is not None else (
+            Path(os.environ["RADIO_V4_DIR"]) if os.environ.get("RADIO_V4_DIR") else None
+        )
+        self.siglip2_path = Path(siglip2_path) if siglip2_path is not None else (
+            Path(os.environ["SIGLIP2_DIR"]) if os.environ.get("SIGLIP2_DIR") else None
+        )
         self.mock = bool(mock)
         self.out_dim = 1152
         self.disk_cache_gb = 0.0
         self.tf32_override_off = True
+        self._radio_model: Optional[nn.Module] = None
+        self._siglip_model: Optional[nn.Module] = None
+        self._clip_mean = torch.tensor([0.48145466, 0.4578275, 0.40821073], dtype=torch.float32).view(1, 3, 1, 1)
+        self._clip_std = torch.tensor([0.26862954, 0.26130258, 0.27577711], dtype=torch.float32).view(1, 3, 1, 1)
         if not self.mock:
-            raise RuntimeError("Online timm/SigLIP2 weights load only on offline cloud GPU; pass mock=True locally")
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
+            self._load_real_teachers()
+
+    def _load_real_teachers(self) -> None:
+        import timm  # type: ignore[import-not-found]
+        from transformers import AutoModel  # type: ignore[import-not-found]
+
+        dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        if self.radio_path is not None and self.radio_path.is_file() and str(self.radio_path).lower().endswith(".safetensors"):
+            from safetensors.torch import load_file  # type: ignore[import-not-found]
+            rm = timm.create_model("naflexvit_so400m_patch16_radio_v4.c_radio", pretrained=False)
+            rm.load_state_dict(load_file(str(self.radio_path), device="cpu"), strict=False)
+        elif self.radio_path is not None and self.radio_path.is_dir():
+            rm = timm.create_model(self.radio_id, pretrained=False)
+            st_cands = sorted(self.radio_path.glob("*.safetensors"))
+            if not st_cands:
+                raise FileNotFoundError(f"No .safetensors found in radio_path={self.radio_path}")
+            from safetensors.torch import load_file  # type: ignore[import-not-found]
+            merged_sd: Dict[str, torch.Tensor] = {}
+            for st_f in st_cands:
+                merged_sd.update(load_file(str(st_f), device="cpu"))
+            rm.load_state_dict(merged_sd, strict=False)
+        else:
+            rm = timm.create_model(self.radio_id, pretrained=True)
+        self._radio_model = rm.to(device=self.device, dtype=dtype).eval()
+
+        sig_src = str(self.siglip2_path) if (self.siglip2_path is not None and self.siglip2_path.exists()) else self.siglip2_id
+        sm_full = AutoModel.from_pretrained(sig_src, local_files_only=True, torch_dtype=dtype)
+        self._siglip_model = (getattr(sm_full, "vision_model", sm_full)).to(device=self.device, dtype=dtype).eval()
 
     @torch.no_grad()
     def forward_targets(self, raw_rgb_bchw: torch.Tensor, bucket_hw: Tuple[int, int]) -> Dict[str, torch.Tensor]:
@@ -1301,7 +1390,46 @@ class OnlineDualVisionTeacherV500:
                 "siglip_spatial": siglip_sp.view(bv, hp, wp, self.out_dim).to(device=self.device),
                 "siglip_pooled": siglip_pool.to(device=self.device),
             }
-        raise RuntimeError("Unreachable outside cloud GPU")
+
+        assert self._radio_model is not None and self._siglip_model is not None
+        dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        x = raw_rgb_bchw.to(device=self.device, dtype=torch.float32)
+        if float(x.max().item()) > 1.5:
+            x = x / 255.0
+        x = x.clamp(0.0, 1.0)
+        if int(x.shape[-2]) != h or int(x.shape[-1]) != w:
+            x = F.interpolate(x, size=(h, w), mode="bilinear", align_corners=False)
+
+        cm = self._clip_mean.to(device=self.device)
+        cs = self._clip_std.to(device=self.device)
+        x_radio = ((x - cm) / cs).to(dtype=dtype)
+        rf = self._radio_model.forward_features(x_radio) if hasattr(self._radio_model, "forward_features") else self._radio_model(x_radio)
+        if isinstance(rf, (tuple, list)):
+            rf = rf[0]
+        if rf.ndim == 3 and int(rf.shape[1]) >= hp * wp + 10:
+            radio_sp = strip_radio_prefix_and_clip(rf, n_prefix=10, clip_mult=3.0)[:, : hp * wp, :]
+        elif rf.ndim == 3 and int(rf.shape[1]) >= hp * wp:
+            n_pref = int(rf.shape[1]) - hp * wp
+            radio_sp = strip_radio_prefix_and_clip(rf, n_prefix=n_pref, clip_mult=3.0) if n_pref > 0 else rf
+        else:
+            radio_sp = F.adaptive_avg_pool2d(rf.float(), (hp, wp)).flatten(2).transpose(1, 2)
+
+        x_sig = (x * 2.0 - 1.0).to(dtype=dtype)
+        so = self._siglip_model(pixel_values=x_sig)
+        s_hs = so.last_hidden_state if hasattr(so, "last_hidden_state") else so[0]
+        if int(s_hs.shape[1]) > hp * wp:
+            s_hs = s_hs[:, -hp * wp :, :]
+        elif int(s_hs.shape[1]) < hp * wp:
+            s_hs = F.interpolate(s_hs.float().transpose(1, 2), size=hp * wp, mode="linear", align_corners=False).transpose(1, 2)
+        s_pool = getattr(so, "pooler_output", None)
+        if s_pool is None:
+            s_pool = s_hs.float().mean(dim=1)
+        s_pool = F.normalize(s_pool.float(), dim=-1)
+        return {
+            "radio_spatial": radio_sp.float().view(bv, hp, wp, -1).to(device=self.device),
+            "siglip_spatial": s_hs.float().view(bv, hp, wp, -1).to(device=self.device),
+            "siglip_pooled": s_pool.to(device=self.device),
+        }
 
 
 class PpOcrV6ExtractorV500:
@@ -2346,15 +2474,73 @@ def _check_runtime_packages_for_mode(mode: str) -> List[str]:
 
 
 def _load_split_records(splits_json: Path) -> List[Dict[str, Any]]:
-    raw = json.loads(Path(splits_json).read_text(encoding="utf-8"))
+    p = Path(splits_json)
+    if _v500_data is not None and hasattr(_v500_data, "load_splits_json_v500"):
+        loaded = _v500_data.load_splits_json_v500(p)
+        if isinstance(loaded, Mapping):
+            for key in ("train_vid", "train", "records", "train_records", "items"):
+                val = loaded.get(key)
+                if isinstance(val, list):
+                    return [dict(r) for r in val if isinstance(r, Mapping)]
+        if isinstance(loaded, list):
+            return [dict(r) for r in loaded if isinstance(r, Mapping)]
+    if p.name.lower().endswith(".gz"):
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            raw = json.load(f)
+    else:
+        raw = json.loads(p.read_text(encoding="utf-8"))
     if isinstance(raw, list):
-        return [r for r in raw if isinstance(r, Mapping)]
+        return [dict(r) for r in raw if isinstance(r, Mapping)]
     if isinstance(raw, Mapping):
-        for key in ("records", "train", "train_records", "items"):
+        for key in ("train_vid", "train", "records", "train_records", "items"):
             val = raw.get(key)
             if isinstance(val, list):
-                return [r for r in val if isinstance(r, Mapping)]
+                return [dict(r) for r in val if isinstance(r, Mapping)]
     return []
+
+
+def _load_video_meta_backfill_map(path: Optional[Union[str, Path]]) -> Dict[str, Dict[str, Any]]:
+    if path is None:
+        return {}
+    bp = Path(path)
+    if not bp.is_file():
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    opener = gzip.open if bp.name.lower().endswith(".gz") else open
+    with opener(bp, "rt", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except Exception:
+                continue
+            bvid = str(rec.get("bvid") or rec.get("video_id") or "")
+            if bvid:
+                vm = rec.get("vshot_meta")
+                if isinstance(vm, str):
+                    try:
+                        vm = json.loads(vm)
+                    except Exception:
+                        vm = None
+                out[bvid] = vm if isinstance(vm, dict) else rec
+    return out
+
+
+def _project_semantic_emb_256(vec: np.ndarray, *, seed: int = 50051) -> np.ndarray:
+    """Deterministically project a real semantic teacher embedding to L2-norm `256-d`."""
+    v = np.asarray(vec, dtype=np.float64).reshape(-1)
+    if v.size == 256:
+        out = v.copy()
+    else:
+        rng = np.random.default_rng(int(seed) + v.size)
+        g = rng.standard_normal((v.size, 256))
+        q, _ = np.linalg.qr(g, mode="reduced")
+        out = v @ q
+    out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    nrm = float(np.linalg.norm(out))
+    return (out / max(nrm, 1e-8)).astype(np.float32)
 
 
 def _execute_offline_mode_shards(
@@ -2364,6 +2550,12 @@ def _execute_offline_mode_shards(
     splits_json: Path,
     out_dir: Path,
     hw: Mapping[str, Any],
+    *,
+    vocab_path: Optional[str] = None,
+    video_meta_backfill: Optional[str] = None,
+    cot_embedder_path: Optional[str] = None,
+    vad_model_path: Optional[str] = None,
+    firered_encoder_module: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run real offline shard extraction when weights, shards, splits & runtime packages exist."""
     if _v500_data is None:
@@ -2372,6 +2564,7 @@ def _execute_offline_mode_shards(
     if not records:
         return {"status": "no_split_records", "n_written": 0}
     out_dir.mkdir(parents=True, exist_ok=True)
+    backfill_map = _load_video_meta_backfill_map(video_meta_backfill)
     tar_idx = _v500_data.TarShardIndexV500([shards_dir], max_open_fds=16)
     avail = set(tar_idx.keys()) if hasattr(tar_idx, "keys") else set()
     matched: List[Dict[str, Any]] = []
@@ -2383,7 +2576,8 @@ def _execute_offline_mode_shards(
             continue
         matched.append(dict(r))
     if not matched:
-        tar_idx.close() if hasattr(tar_idx, "close") else None
+        if hasattr(tar_idx, "close"):
+            tar_idx.close()
         return {"status": "no_matched_windows", "n_written": 0}
 
     ws = SequentialTeacherWorkspaceV500(out_dir)
@@ -2394,71 +2588,189 @@ def _execute_offline_mode_shards(
     def _extract_fn(mdir: Path, _env: Dict[str, str]) -> Dict[str, Any]:
         nonlocal n_written
         if mode == "m2a-qwen3asr":
-            from transformers import AutoModel  # type: ignore[import-not-found]
+            if not hasattr(tar_idx, "read_audio_16k"):
+                raise RuntimeError("TarShardIndexV500.read_audio_16k is required for m2a-qwen3asr")
+            from transformers import AutoModel, AutoProcessor  # type: ignore[import-not-found]
+            proc = AutoProcessor.from_pretrained(str(mdir), local_files_only=True)
             tea_m = AutoModel.from_pretrained(str(mdir), local_files_only=True, torch_dtype=torch.bfloat16)
             if hasattr(tea_m, "config") and hasattr(tea_m.config, "audio_config"):
                 verify_qwen3_asr_window_cfg(tea_m.config.audio_config)
             device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
             tea_m.to(device).eval()
-            pca = VariancePreservingPcaCodecV500(in_dim=2048, out_dim=512)
-            for rec in matched:
+
+            # Real optional VAD ONNX session (zero pickle!) or clean-room CedBaseLocalV500 fallback
+            vad_sess = None
+            if vad_model_path and Path(vad_model_path).is_file() and str(vad_model_path).lower().endswith(".onnx"):
+                import onnxruntime as ort  # type: ignore[import-not-found]
+                vad_sess = ort.InferenceSession(str(vad_model_path), providers=["CPUExecutionProvider"])
+            ced_local = CedBaseLocalV500().to(device).eval()
+
+            # Pass 1: bounded streaming calibration reservoir (`<= 256` windows -> `< 200 MB` RAM, NO full-corpus list!)
+            reservoir_rows: List[np.ndarray] = []
+            d_in_seen = 0
+            n_res_wins = min(256, len(matched))
+            for rec in matched[:n_res_wins]:
                 wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
-                safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
-                wav_np = tar_idx.read_audio_16k(wid) if hasattr(tar_idx, "read_audio_16k") else np.zeros((AUDIO_SAMPLE_RATE * 60,), dtype=np.float32)
-                wav_t = torch.from_numpy(np.asarray(wav_np, dtype=np.float32)).unsqueeze(0).to(device)
+                bvid = str(rec.get("bvid") or wid)
+                cid = int(rec.get("cid") or 0)
+                wav_np = np.asarray(tar_idx.read_audio_16k(bvid, cid=cid), dtype=np.float32)
+                inputs = proc(audios=wav_np, sampling_rate=AUDIO_SAMPLE_RATE, return_tensors="pt")
+                inputs = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
                 with torch.no_grad():
-                    out_h = tea_m(wav_t)
+                    out_h = tea_m(**inputs)
                     hs = out_h.last_hidden_state if hasattr(out_h, "last_hidden_state") else out_h[0]
                     hs_12 = F.interpolate(hs.float().transpose(1, 2), size=750, mode="linear", align_corners=False).transpose(1, 2)[0]
-                    d_in = int(hs_12.shape[-1])
-                    if d_in >= 512:
-                        aut_f16 = hs_12[:, :512].cpu().numpy().astype(np.float16)
-                    else:
-                        aut_f16 = F.pad(hs_12, (0, 512 - d_in)).cpu().numpy().astype(np.float16)
-                energy = np.abs(np.asarray(wav_np, dtype=np.float32)).reshape(-1)
-                n_pad = max(0, 750 * 1280 - energy.size)
-                e12 = np.pad(energy[: 750 * 1280], (0, n_pad)).reshape(750, 1280).mean(axis=1)
-                p_sp = np.clip((e12 * 10.0), 0.05, 0.98).astype(np.float32)
-                vad_p = np.stack([p_sp, np.full_like(p_sp, 0.02), np.maximum(0.0, 0.98 - p_sp)], axis=-1)
-                vad_p /= np.maximum(vad_p.sum(axis=-1, keepdims=True), 1e-6)
+                    hs_np = hs_12.cpu().numpy().astype(np.float32)
+                d_in_seen = int(hs_np.shape[-1])
+                reservoir_rows.append(hs_np[::12])
+                del hs_np, wav_np
+            if not reservoir_rows:
+                return {"n_written": 0, "pca_dim": 512, "vad_mode": "none"}
+            pca = VariancePreservingPcaCodecV500(in_dim=d_in_seen, out_dim=512)
+            pca_stats = pca.fit(np.concatenate(reservoir_rows, axis=0))
+            reservoir_rows.clear()
+            np.savez(out_dir / "aut_pca512_codec.npz", mean=pca.mean, proj=pca.proj, scale=pca.scale)
+
+            # Pass 2: O(1) host-RAM streaming extraction (1 window in memory at a time!)
+            vad_mode = "firered_vad_onnx" if vad_sess is not None else "ced_local_fallback"
+            for rec in matched:
+                wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
+                bvid = str(rec.get("bvid") or wid)
+                cid = int(rec.get("cid") or 0)
+                safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
+                wav_np = np.asarray(tar_idx.read_audio_16k(bvid, cid=cid), dtype=np.float32)
+                inputs = proc(audios=wav_np, sampling_rate=AUDIO_SAMPLE_RATE, return_tensors="pt")
+                inputs = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
+                with torch.no_grad():
+                    out_h = tea_m(**inputs)
+                    hs = out_h.last_hidden_state if hasattr(out_h, "last_hidden_state") else out_h[0]
+                    hs_12 = F.interpolate(hs.float().transpose(1, 2), size=750, mode="linear", align_corners=False).transpose(1, 2)[0]
+                    hs_np = hs_12.cpu().numpy().astype(np.float32)
+                aut_i8 = pca.encode_int8(hs_np)
+                aut_f16 = pca.decode_float32(aut_i8).astype(np.float16)
+                if vad_sess is not None:
+                    v_in_name = vad_sess.get_inputs()[0].name
+                    v_raw = np.asarray(vad_sess.run(None, {v_in_name: wav_np[None, :]})[0], dtype=np.float32)
+                    if v_raw.ndim == 3:
+                        v_raw = v_raw[0]
+                    v_t = F.interpolate(torch.from_numpy(v_raw).transpose(0, 1).unsqueeze(0), size=750, mode="linear", align_corners=False)[0].transpose(0, 1)
+                    vad_p = F.softmax(v_t, dim=-1).numpy().astype(np.float32)
+                else:
+                    n_pad = max(0, 750 * 1280 - wav_np.size)
+                    frames_w = np.pad(wav_np[: 750 * 1280], (0, n_pad)).reshape(750, 1280)
+                    rms_e = np.sqrt(np.mean(frames_w * frames_w, axis=1) + 1e-8)
+                    mel_in = torch.from_numpy(np.broadcast_to(rms_e[:, None], (750, 80)).copy()).unsqueeze(0).to(device)
+                    with torch.no_grad():
+                        ced_p = F.softmax(ced_local(mel_in), dim=-1)[0].cpu().numpy()
+                    p_sp = np.clip(rms_e * 8.0, 0.05, 0.95).astype(np.float32)
+                    p_sg = np.full_like(p_sp, float(np.clip(ced_p[1] if ced_p.size > 1 else 0.05, 0.01, 0.4)))
+                    p_mu = np.maximum(0.01, 1.0 - p_sp - p_sg)
+                    vad_p = np.stack([p_sp, p_sg, p_mu], axis=-1)
+                    vad_p /= np.maximum(vad_p.sum(axis=-1, keepdims=True), 1e-6)
                 NvmeTeacherShardStoreV500.write_shard(
                     out_dir / f"{safe_key}.mvzt",
-                    {"aut_feat": aut_f16, "vad_probs3": vad_p.astype(np.float32)},
+                    {"aut_feat": aut_f16, "aut_pca512_i8": aut_i8, "vad_probs3": vad_p.astype(np.float32)},
                     t12=750,
                 )
                 n_written += 1
-            return {"n_written": n_written, "pca_dim": pca.out_dim}
+                del hs_np, wav_np
+            return {"n_written": n_written, "pca_dim": pca.out_dim, "pca_stats": pca_stats, "vad_mode": vad_mode}
 
         if mode == "m2a-firered":
             if not str(mdir).lower().endswith(".safetensors"):
                 raise ValueError(f"m2a-firered requires converted .safetensors weights only (got {mdir})")
+            if not hasattr(tar_idx, "read_audio_16k"):
+                raise RuntimeError("TarShardIndexV500.read_audio_16k is required for m2a-firered")
             from safetensors.torch import load_file  # type: ignore[import-not-found]
             sd = load_file(str(mdir), device="cpu")
             if "ctc.ctc_lo.weight" not in sd:
                 raise KeyError("Converted FireRedASR2-AED .safetensors missing ctc.ctc_lo.weight")
+            v_tea = int(sd["ctc.ctc_lo.weight"].shape[0])
             dict_p = mdir.parent / "dict.txt"
-            ctc_w = sd["ctc.ctc_lo.weight"].float()
-            v_tea = int(ctc_w.shape[0])
-            tok_map = torch.arange(v_tea, dtype=torch.long)
-            tok_map = torch.where(tok_map < V_CTC_HAN, tok_map, torch.full_like(tok_map, -1))
-            if dict_p.exists():
-                vocab_stub = [chr(0x4E00 + i) for i in range(V_CTC_HAN)]
-                tok_map = torch.from_numpy(load_firered_dict_to_han_map(dict_p, vocab_stub)[:v_tea]).long()
+            if not dict_p.is_file():
+                raise FileNotFoundError(f"FireRedASR2-AED dict.txt not found beside weights: {dict_p}")
+            vp_eff = Path(vocab_path) if vocab_path else Path("data/v500_prepared/bili_zero_unk_wp_v500_12k.json")
+            han_vocab = load_han_vocab_5376_from_tokenizer_json(vp_eff)
+            tok_map = torch.from_numpy(load_firered_dict_to_han_map(dict_p, han_vocab)[:v_tea]).long()
+            if int(tok_map.shape[0]) < v_tea:
+                tok_map = F.pad(tok_map, (0, v_tea - int(tok_map.shape[0])), value=-1)
+
+            # Resolve real FireRedASR2 encoder runtime (explicit hook or built-in fireredasr2/fireredasr fallback; ZERO fake zeros!)
+            import importlib
+            enc_runner: Optional[Callable[[np.ndarray], torch.Tensor]] = None
+            if firered_encoder_module:
+                mod_name, _, fn_name = str(firered_encoder_module).partition(":")
+                mod = importlib.import_module(mod_name)
+                factory = getattr(mod, fn_name or "build_firered_ctc_encoder")
+                enc_runner = factory(mdir, sd)
+            else:
+                ctc_w = sd["ctc.ctc_lo.weight"].float()
+                ctc_b = sd["ctc.ctc_lo.bias"].float() if "ctc.ctc_lo.bias" in sd else None
+                fr_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+                fr_mod = None
+                for pkg_name in ("fireredasr2.models.fireredasr_aed", "fireredasr.models.fireredasr_aed"):
+                    try:
+                        fr_pkg = importlib.import_module(pkg_name)
+                        if hasattr(fr_pkg, "FireRedAsrAed"):
+                            cfg_obj = getattr(fr_pkg, "FireRedAsrAedConfig", None)
+                            fr_mod = fr_pkg.FireRedAsrAed(cfg_obj()) if cfg_obj is not None else fr_pkg.FireRedAsrAed()
+                            fr_mod.load_state_dict(sd, strict=False)
+                            fr_mod.to(fr_dev).eval()
+                            break
+                    except Exception:
+                        continue
+                if fr_mod is None and (mdir.parent / "config.json").is_file():
+                    try:
+                        from transformers import AutoModel as _FRAutoModel  # type: ignore[import-not-found]
+                        fr_mod = _FRAutoModel.from_pretrained(str(mdir.parent), local_files_only=True)
+                        fr_mod.load_state_dict(sd, strict=False)
+                        fr_mod.to(fr_dev).eval()
+                    except Exception:
+                        fr_mod = None
+                if fr_mod is None:
+                    raise RuntimeError(
+                        "Real FireRedASR2-AED encoder forward runtime is required for non-mock m2a-firered; "
+                        "install fireredasr2/fireredasr in .venv_firered OR stage HF config.json OR pass --firered-encoder-module pkg.mod:build_fn."
+                    )
+                ctc_w_d = ctc_w.to(fr_dev)
+                ctc_b_d = ctc_b.to(fr_dev) if ctc_b is not None else None
+                def _builtin_fr_runner(seg_wav: np.ndarray) -> torch.Tensor:
+                    wt = torch.from_numpy(np.asarray(seg_wav, dtype=np.float32)).unsqueeze(0).to(fr_dev)
+                    wlen = torch.tensor([int(wt.shape[1])], dtype=torch.long, device=fr_dev)
+                    with torch.no_grad():
+                        enc_out = fr_mod.encoder(wt, wlen)
+                        hs = enc_out[0] if isinstance(enc_out, (tuple, list)) else enc_out
+                        return F.linear(hs.float(), ctc_w_d, ctc_b_d)[0].cpu()
+                enc_runner = _builtin_fr_runner
+
             for rec in matched:
                 wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
+                bvid = str(rec.get("bvid") or wid)
+                cid = int(rec.get("cid") or 0)
                 safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
-                wav_np = tar_idx.read_audio_16k(wid) if hasattr(tar_idx, "read_audio_16k") else np.zeros((AUDIO_SAMPLE_RATE * 60,), dtype=np.float32)
-                e_a = np.zeros((35 * 25, v_tea), dtype=np.float32)
-                e_b = np.zeros((35 * 25, v_tea), dtype=np.float32)
-                e_a[:, min(CTC_BLANK_IDX, v_tea - 1)] = 3.0
-                e_b[:, min(CTC_BLANK_IDX, v_tea - 1)] = 3.0
-                p12_a = F.softmax(torch.from_numpy(e_a) / 1.05, dim=-1)[::2]
-                p12_b = F.softmax(torch.from_numpy(e_b) / 1.05, dim=-1)[::2]
-                stitched = stitch_firered_35s_overlap_12hz(p12_a, p12_b)[:750]
+                wav_np = np.asarray(tar_idx.read_audio_16k(bvid, cid=cid), dtype=np.float32)
+                n_a = int(M2A_SEG_A_SEC[1] * AUDIO_SAMPLE_RATE)
+                n_b0 = int(M2A_SEG_B_SEC[0] * AUDIO_SAMPLE_RATE)
+                n_b1 = int(M2A_SEG_B_SEC[1] * AUDIO_SAMPLE_RATE)
+                seg_a = np.pad(wav_np[:n_a], (0, max(0, n_a - wav_np[:n_a].size)))
+                seg_b_raw = wav_np[n_b0:n_b1]
+                seg_b = np.pad(seg_b_raw, (0, max(0, (n_b1 - n_b0) - seg_b_raw.size)))
+                logits_a = enc_runner(seg_a).detach().float()
+                logits_b = enc_runner(seg_b).detach().float()
+                p25_a = shift_ctc_probs_minus_60ms(F.softmax(logits_a / 1.05, dim=-1))
+                p25_b = shift_ctc_probs_minus_60ms(F.softmax(logits_b / 1.05, dim=-1))
+
+                def _pool_2to1(p25: torch.Tensor) -> torch.Tensor:
+                    tp = max(1, p25.shape[0] // 2)
+                    pe = p25[: tp * 2].view(tp, 2, -1)
+                    wp = pool_ctc_2to1_weights(pe[:, :, min(CTC_BLANK_IDX, v_tea - 1)]).unsqueeze(-1)
+                    return (pe * wp).sum(dim=1) / wp.sum(dim=1).clamp_min(1e-8)
+
+                stitched = stitch_firered_35s_overlap_12hz(_pool_2to1(p25_a), _pool_2to1(p25_b))[:750]
                 baked = bake_offline_ctc_17buckets_v500(
                     stitched, tok_map, tau_t=1.05, input_hz=12.5,
                     already_probs=True, apply_minus_60ms_shift=False,
-                    audio_idx_sha256=hashlib.sha256(np.asarray(wav_np, dtype=np.float32).tobytes()[:4096]).hexdigest(),
+                    audio_idx_sha256=hashlib.sha256(wav_np.tobytes()[:4096]).hexdigest(),
                 )
                 NvmeTeacherShardStoreV500.write_shard(
                     out_dir / f"{safe_key}.mvzt",
@@ -2473,14 +2785,44 @@ def _execute_offline_mode_shards(
             return {"n_written": n_written, "ctc_weight_rows": v_tea}
 
         if mode == "m0-ocr":
+            if not hasattr(tar_idx, "read_native_frames"):
+                raise RuntimeError("TarShardIndexV500.read_native_frames is required for m0-ocr")
             try:
                 from rapidocr import RapidOCR  # type: ignore[import-not-found]
+                is_rapid_v3 = True
             except ImportError:
                 from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-            ocr_eng = RapidOCR()
+                is_rapid_v3 = False
+            ocr_root = mdir if mdir.is_dir() else mdir.parent
+            det_cands = sorted(ocr_root.rglob("*det*.onnx"))
+            rec_cands = sorted(ocr_root.rglob("*rec*.onnx"))
+            cls_cands = sorted(ocr_root.rglob("*cls*.onnx"))
+            if is_rapid_v3 and (det_cands or rec_cands):
+                r_params: Dict[str, Any] = {}
+                if det_cands:
+                    r_params["Det.model_path"] = str(det_cands[0])
+                if rec_cands:
+                    r_params["Rec.model_path"] = str(rec_cands[0])
+                if cls_cands:
+                    r_params["Cls.model_path"] = str(cls_cands[0])
+                ocr_eng = RapidOCR(params=r_params)
+            elif (not is_rapid_v3) and (det_cands or rec_cands):
+                r_kw: Dict[str, Any] = {}
+                if det_cands:
+                    r_kw["det_model_path"] = str(det_cands[0])
+                if rec_cands:
+                    r_kw["rec_model_path"] = str(rec_cands[0])
+                if cls_cands:
+                    r_kw["cls_model_path"] = str(cls_cands[0])
+                ocr_eng = RapidOCR(**r_kw)
+            else:
+                ocr_eng = RapidOCR()
             for rec in matched:
                 wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
-                frames = tar_idx.read_native_frames(wid) if hasattr(tar_idx, "read_native_frames") else []
+                bvid = str(rec.get("bvid") or wid)
+                cid = int(rec.get("cid") or 0)
+                vm = rec.get("vshot_meta") or backfill_map.get(bvid)
+                frames = tar_idx.read_native_frames(bvid, cid=cid, vshot_meta=vm, max_frames=16)
                 for fr in frames:
                     arr = np.asarray(fr)
                     if arr.ndim != 3 or int(arr.shape[0]) < 180:
@@ -2488,8 +2830,26 @@ def _execute_offline_mode_shards(
                     res = ocr_eng(arr)
                     items = res[0] if isinstance(res, tuple) else getattr(res, "txts", None)
                     for it in items or ():
-                        txt = str(it[1] if isinstance(it, (list, tuple)) and len(it) >= 2 else it)
-                        ocr_lines_out.append({"window_id": wid, "text_scrubbed": scrub_pii_text_v500(txt)})
+                        h_box = 12
+                        txt = ""
+                        if isinstance(it, (list, tuple)) and len(it) >= 2:
+                            box = it[0]
+                            txt = str(it[1])
+                            try:
+                                ys = [float(pt[1]) for pt in box]
+                                h_box = int(round(max(ys) - min(ys)))
+                            except Exception:
+                                h_box = 12
+                        else:
+                            txt = str(it)
+                        if h_box < 10:
+                            continue
+                        ocr_lines_out.append({
+                            "window_id": wid,
+                            "h_box": h_box,
+                            "is_hard_ctc": bool(h_box >= 12),
+                            "text_scrubbed": scrub_pii_text_v500(txt),
+                        })
                 n_written += 1
             jsonl_p = out_dir / "ocr_lines.jsonl"
             tmp_j = jsonl_p.with_suffix(".jsonl.tmp")
@@ -2498,7 +2858,19 @@ def _execute_offline_mode_shards(
             return {"n_written": n_written, "n_lines": len(ocr_lines_out)}
 
         # M3 CoT trio (`m3-qwen35-fp8`, `m3-omni`, `m3-omni-thinking`, `m3-gemma4`)
+        eff_emb_dir = cot_embedder_path or os.environ.get("COT_EMBEDDER_DIR", "").strip()
+        if not eff_emb_dir or not Path(eff_emb_dir).exists():
+            raise FileNotFoundError(
+                "Real offline semantic --cot-embedder-path (or COT_EMBEDDER_DIR) is required for non-mock M3 CoT extraction"
+            )
+        from PIL import Image as _PILImage  # type: ignore[import-not-found]
+        from transformers import AutoModel as _HFAutoModel, AutoTokenizer as _HFAutoTokenizer  # type: ignore[import-not-found]
         from vllm import LLM, SamplingParams  # type: ignore[import-not-found]
+
+        emb_tok = _HFAutoTokenizer.from_pretrained(eff_emb_dir, local_files_only=True)
+        emb_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        emb_mod = _HFAutoModel.from_pretrained(eff_emb_dir, local_files_only=True, torch_dtype=torch.bfloat16 if emb_dev.type == "cuda" else torch.float32).to(emb_dev).eval()
+
         slot_key = {
             "m3-qwen35-fp8": "cot_emb_vl",
             "m3-omni": "cot_emb_omni",
@@ -2512,15 +2884,35 @@ def _execute_offline_mode_shards(
             enable_prefix_caching=False,
         )
         sp = SamplingParams(temperature=0.0, max_tokens=256)
+        cbm_schema_str = ",".join(CBM_V5_14D)
         for rec in matched:
             wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
+            bvid = str(rec.get("bvid") or wid)
+            cid = int(rec.get("cid") or 0)
             safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
             pkt = build_blind_window_packet_v500(rec, window_id=wid, asr_text=str(rec.get("asr_text", "")))
-            prompt = json.dumps(pkt, ensure_ascii=False)
-            gen_out = llm.generate([prompt], sp)
+            prompt = (
+                f"Analyze blindly for sponsored content and return JSON {{\"cbm14\":[14 floats for {cbm_schema_str}],\"rationale\":\"...\"}}. "
+                f"Packet: {json.dumps(pkt, ensure_ascii=False)}"
+            )
+            mm_data: Dict[str, Any] = {}
+            if hasattr(tar_idx, "read_native_frames"):
+                vm = rec.get("vshot_meta") or backfill_map.get(bvid)
+                raw_frames = tar_idx.read_native_frames(bvid, cid=cid, vshot_meta=vm, max_frames=8)
+                pil_frames = [_PILImage.fromarray(np.asarray(fr, dtype=np.uint8)) for fr in raw_frames if np.asarray(fr).ndim == 3]
+                if pil_frames:
+                    mm_data["image"] = pil_frames
+            if mode in ("m3-omni", "m3-omni-thinking", "m3-gemma4") and hasattr(tar_idx, "read_audio_16k"):
+                wav_np = np.asarray(tar_idx.read_audio_16k(bvid, cid=cid), dtype=np.float32)
+                if mode == "m3-gemma4":
+                    wav_np = wav_np[: 30 * AUDIO_SAMPLE_RATE]
+                mm_data["audio"] = [(wav_np, AUDIO_SAMPLE_RATE)]
+            req_obj: Dict[str, Any] = {"prompt": prompt}
+            if mm_data:
+                req_obj["multi_modal_data"] = mm_data
+            gen_out = llm.generate([req_obj], sp)
             raw_txt = gen_out[0].outputs[0].text if gen_out and gen_out[0].outputs else ""
             cleaned, _n_sc = cot_factory.sanitize_cot_text(raw_txt)
-            # Parse JSON CBM14 vector if model emitted structured output
             cbm_vec = np.zeros((len(CBM_V5_14D),), dtype=np.float32)
             j_st = cleaned.find("{")
             j_ed = cleaned.rfind("}")
@@ -2532,16 +2924,17 @@ def _execute_offline_mode_shards(
                         cbm_vec = np.asarray([float(v) for v in raw_c], dtype=np.float32)
                 except Exception:
                     pass
-            digest = hashlib.sha256(cleaned.encode("utf-8")).digest()
-            emb = np.frombuffer((digest * 32)[: 256 * 4], dtype=np.float32).copy()
-            emb = np.nan_to_num(emb, nan=0.0, posinf=0.0, neginf=0.0)
-            nrm = float(np.linalg.norm(emb))
-            if nrm > 1e-8:
-                emb /= nrm
+            tok_in = emb_tok(cleaned or "empty", return_tensors="pt", truncation=True, max_length=512).to(emb_dev)
+            with torch.no_grad():
+                eo = emb_mod(**tok_in)
+                ehs = eo.last_hidden_state.float()
+                am = tok_in["attention_mask"].float().unsqueeze(-1)
+                pooled = (ehs * am).sum(dim=1) / am.sum(dim=1).clamp_min(1.0)
+            emb = _project_semantic_emb_256(pooled[0].cpu().numpy())
             cbm = enforce_cbm14_constraints_v500(cbm_vec)
             NvmeTeacherShardStoreV500.write_shard(
                 out_dir / f"{safe_key}.mvzt",
-                {slot_key: emb.astype(np.float32), "cbm14_teacher_logits": cbm},
+                {slot_key: emb, "cbm14_teacher_logits": cbm},
                 t12=750,
             )
             n_written += 1
@@ -2667,7 +3060,17 @@ def _run_cli_mode(args: argparse.Namespace) -> int:
             return 2
         run_out_dir = out_dir if out_dir is not None else Path(args.shards_dir) / f"teacher_{mode.replace('-', '_')}"
         exec_res = _execute_offline_mode_shards(
-            mode, resolved_model, Path(args.shards_dir), Path(args.splits_json), run_out_dir, hw
+            mode,
+            resolved_model,
+            Path(args.shards_dir),
+            Path(args.splits_json),
+            run_out_dir,
+            hw,
+            vocab_path=args.vocab_path,
+            video_meta_backfill=args.video_meta_backfill,
+            cot_embedder_path=args.cot_embedder_path,
+            vad_model_path=args.vad_model_path,
+            firered_encoder_module=args.firered_encoder_module,
         )
         payload["resolved_model_path"] = str(resolved_model)
         payload["execution"] = exec_res
@@ -2709,6 +3112,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--splits-json", default=None, help="Path to G0-certified splits JSON")
     ap.add_argument("--out-dir", default=None, help="Output directory for verified .mvzt shards & receipts")
     ap.add_argument("--model-path", default=None, help="Local offline weight path (.safetensors for m2a-firered)")
+    ap.add_argument("--vocab-path", default=None, help="Path to bili_zero_unk_wp_v500_12k.json")
+    ap.add_argument("--video-meta-backfill", default=None, help="Path to v500_all_video_metadata_backfill.jsonl.gz")
+    ap.add_argument("--cot-embedder-path", default=None, help="Offline semantic embedder path for M3 256-d CoT embeddings")
+    ap.add_argument("--vad-model-path", default=None, help="Optional offline FireRedVAD ONNX model path")
+    ap.add_argument("--firered-encoder-module", default=None, help="Optional pkg.mod:factory for real FireRedASR2 encoder runtime")
     ap.add_argument("--vram-gib", type=float, default=96.0, help="Single-GPU VRAM capacity in GiB")
     ap.add_argument("--sm-major", type=int, default=12, help="CUDA SM major version")
     ap.add_argument("--sm-minor", type=int, default=0, help="CUDA SM minor version")

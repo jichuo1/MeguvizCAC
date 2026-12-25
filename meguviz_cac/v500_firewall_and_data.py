@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass
+import gzip
 import hashlib
 import hmac
 import io
@@ -29,8 +30,12 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import struct
+import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 import unicodedata
@@ -1675,6 +1680,116 @@ class TarShardIndexV500:
                     pass
             self._fh_cache.clear()
 
+    def keys(self) -> Set[str]:
+        """Return unique canonical `bvid` keys indexed in this shard set."""
+        return set(self.by_bvid.keys())
+
+    def read_vshot_sheet(
+        self,
+        bvid: str,
+        sheet_idx: int,
+        cid: int = 0,
+        seg_idx: int = 0,
+    ) -> Optional[bytes]:
+        """Read storyboard JPEG sheet supporting both `vshot_000.jpg` and `vshot.0.jpg` naming."""
+        si = int(sheet_idx)
+        for tail in (f"vshot_{si:03d}.jpg", f"vshot.{si}.jpg", f"vshot_{si}.jpg", f"vshot.{si:03d}.jpg"):
+            got = self.read_entry(bvid, tail, cid=cid, seg_idx=seg_idx)
+            if got is not None:
+                return got[1]
+        return None
+
+    def read_audio_16k(
+        self,
+        bvid: str,
+        *,
+        cid: int = 0,
+        seg_idx: int = 0,
+        start_sec: float = 0.0,
+        dur_sec: Optional[float] = 60.0,
+    ) -> Tuple[np.ndarray, float]:
+        """Read and decode mono 16 kHz audio slice (`(wav_f32, is_real_aud)`)."""
+        for tail, ext in (
+            ("audio.m4s", "m4s"),
+            ("audio.wav", "wav"),
+            ("audio.aac", "aac"),
+            ("audio.opus", "opus"),
+            ("audio.mp4", "mp4"),
+        ):
+            got = self.read_entry(bvid, tail, cid=cid, seg_idx=seg_idx)
+            if got is not None:
+                return decode_audio_bytes_v500(
+                    got[1],
+                    ext=ext,
+                    start_sec=start_sec,
+                    dur_sec=dur_sec,
+                    sample_rate=AUDIO_SAMPLE_RATE,
+                )
+        n_z = int(round((dur_sec if dur_sec is not None else 1.0) * AUDIO_SAMPLE_RATE))
+        return np.zeros((max(1, n_z),), dtype=np.float32), 0.0
+
+    def read_native_frames(
+        self,
+        bvid: str,
+        *,
+        cid: int = 0,
+        seg_idx: int = 0,
+        vshot_meta: Optional[Any] = None,
+        max_frames: int = 16,
+    ) -> List[np.ndarray]:
+        """Return native `[H_cell, W_cell, 3]` RGB `uint8` tiles (`x_len/y_len` & `img_x_len/img_y_len`)."""
+        if _PILImage is None or max_frames <= 0:
+            return []
+        vm = _parse_vshot_meta_v500(vshot_meta) if vshot_meta is not None else {}
+        if not vm:
+            tmeta = self.read_meta(bvid, cid=cid, seg_idx=seg_idx)
+            vm = _parse_vshot_meta_v500(tmeta.get("vshot_meta") or tmeta.get("vshot_meta_json") or tmeta)
+        x_len = max(1, int(vm.get("x_len") or vm.get("img_x_len") or 10))
+        y_len = max(1, int(vm.get("y_len") or vm.get("img_y_len") or 10))
+        per_sheet = x_len * y_len
+        idxs = list(vm.get("index") or [])
+        n_sheets = int(vm.get("vshot_img_cnt") or len(vm.get("images") or []) or 0)
+        if idxs:
+            total_cells = len(idxs)
+        elif n_sheets > 0:
+            total_cells = n_sheets * per_sheet
+        else:
+            # Probe sheet 0 directly when metadata is absent
+            raw0 = self.read_vshot_sheet(bvid, 0, cid=cid, seg_idx=seg_idx)
+            if not raw0:
+                return []
+            total_cells = per_sheet
+        pick_n = min(int(max_frames), max(1, total_cells))
+        if total_cells <= pick_n:
+            cands = list(range(total_cells))
+        else:
+            cands = np.linspace(0, total_cells - 1, pick_n).round().astype(int).tolist()
+
+        cache: Dict[int, Optional[np.ndarray]] = {}
+        out: List[np.ndarray] = []
+        for fi in cands:
+            si = int(fi) // per_sheet
+            loc = int(fi) % per_sheet
+            if si not in cache:
+                raw_j = self.read_vshot_sheet(bvid, si, cid=cid, seg_idx=seg_idx)
+                if raw_j:
+                    try:
+                        cache[si] = np.asarray(_PILImage.open(io.BytesIO(raw_j)).convert("RGB"), dtype=np.uint8)
+                    except Exception:
+                        cache[si] = None
+                else:
+                    cache[si] = None
+            sheet = cache[si]
+            if sheet is None:
+                continue
+            sh, sw, _ = sheet.shape
+            ch, cw = max(1, sh // y_len), max(1, sw // x_len)
+            r, c = loc // x_len, loc % x_len
+            crop = sheet[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw]
+            if crop.size > 0:
+                out.append(crop.copy())
+        return out
+
 
 # ---------------------------------------------------------------------------
 # 4. Dual-Orientation Vision (`fit_and_pad_mod32`, Spatial Bias, `9:16` Synth)
@@ -1818,8 +1933,45 @@ def build_spatial_prior_bias_v500(
     return torch.cat((bias8, extra), dim=0).contiguous()
 
 
+def _parse_vshot_meta_v500(vshot_meta: Any) -> Dict[str, Any]:
+    """Normalize dict or JSON-string `vshot_meta` / `vshot_meta_json` into a flat dict."""
+    if vshot_meta is None:
+        return {}
+    if isinstance(vshot_meta, str):
+        s = vshot_meta.strip()
+        if not s:
+            return {}
+        try:
+            obj = json.loads(s)
+            return dict(obj) if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+    if not isinstance(vshot_meta, dict):
+        return {}
+    out = dict(vshot_meta)
+    raw_nested = out.get("vshot_meta_json")
+    if isinstance(raw_nested, str) and raw_nested.strip():
+        try:
+            nested = json.loads(raw_nested)
+            if isinstance(nested, dict):
+                merged = dict(nested)
+                for k, v in out.items():
+                    if k != "vshot_meta_json" and v is not None and (k not in merged or not merged[k]):
+                        merged[k] = v
+                return merged
+        except Exception:
+            pass
+    elif isinstance(raw_nested, dict):
+        merged = dict(raw_nested)
+        for k, v in out.items():
+            if k != "vshot_meta_json" and v is not None and (k not in merged or not merged[k]):
+                merged[k] = v
+        return merged
+    return out
+
+
 def slice_videoshot_window(
-    vshot_meta: Dict[str, Any],
+    vshot_meta: Any,
     sheet_loader: Callable[[int], Optional[bytes]],
     win_start_sec: float,
     win_len_sec: float,
@@ -1829,9 +1981,12 @@ def slice_videoshot_window(
     rng: Optional[np.random.Generator] = None,
     training: bool = False,
     k_q: int = 8,
+    duration_sec: float = 0.0,
+    vshot_img_cnt: int = 0,
 ) -> Dict[str, Any]:
     """Slice storyboard frames verifying `(entry.cid == vshot_meta['cid'])` when both are non-zero."""
-    meta_cid = int(vshot_meta.get("cid") or 0)
+    vm = _parse_vshot_meta_v500(vshot_meta)
+    meta_cid = int(vm.get("cid") or 0)
     if entry_cid > 0 and meta_cid > 0 and int(entry_cid) != meta_cid:
         raise ValueError(f"videoshot cid mismatch: entry={entry_cid} vs meta={meta_cid}")
 
@@ -1848,7 +2003,20 @@ def slice_videoshot_window(
     vis_in_win = torch.zeros((max_frames,), dtype=torch.float32)
     orient_id = 0
 
-    idxs = list(vshot_meta.get("index") or [])
+    x_len = max(1, int(vm.get("x_len") or vm.get("img_x_len") or 10))
+    y_len = max(1, int(vm.get("y_len") or vm.get("img_y_len") or 10))
+    per_sheet = x_len * y_len
+
+    idxs = list(vm.get("index") or [])
+    if not idxs:
+        n_sheets = int(vshot_img_cnt or vm.get("vshot_img_cnt") or len(vm.get("images") or []) or 0)
+        if n_sheets > 0:
+            n_cells = n_sheets * per_sheet
+            dur = float(duration_sec or vm.get("duration") or 0.0)
+            if dur <= 0.0:
+                dur = max(float(win_len_sec), float(n_cells))
+            step = dur / float(max(1, n_cells))
+            idxs = [i * step for i in range(n_cells)]
     if not idxs:
         return {
             "vis_images": vis_images, "vis_coords_2d": vis_coords,
@@ -1857,9 +2025,6 @@ def slice_videoshot_window(
             "bucket": bucket, "orient_id": orient_id,
         }
 
-    x_len = max(1, int(vshot_meta.get("img_x_len") or 10))
-    y_len = max(1, int(vshot_meta.get("img_y_len") or 10))
-    per_sheet = x_len * y_len
     win_end = float(win_start_sec) + float(win_len_sec)
     cands = [i for i, ts in enumerate(idxs) if float(win_start_sec) <= float(ts) <= win_end]
     if not cands:
@@ -2208,6 +2373,987 @@ def _build_surv_targets(
     return hy, cm
 
 
+_SPONSOR_PINNED_BLANK_LABELS: frozenset[str] = frozenset({
+    "SPONSOR_PINNED_STEALTH",
+    "SPONSOR_DOUBLE_LOCKED",
+    "TIER3_PINNED_MIL",
+})
+_ASSET_LOCK = threading.Lock()
+_TOK_CACHE: Dict[str, Any] = {}
+_CHARLM_CACHE: Dict[str, Any] = {}
+
+
+def load_splits_json_v500(path: Path | str) -> Dict[str, Any]:
+    """Load canonical v5.0 splits from `.json` or `.json.gz`."""
+    p = Path(path)
+    if p.suffix.lower() == ".gz":
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            raw = json.load(f)
+    else:
+        with p.open("rt", encoding="utf-8") as f:
+            raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object in splits file: {p}")
+    train_vid = list(raw.get("train_vid") if raw.get("train_vid") is not None else (raw.get("train") or []))
+    cal_fit_v5 = list(raw.get("cal_fit_v5") if raw.get("cal_fit_v5") is not None else (raw.get("cal_fit") or []))
+    cal_cert = list(raw.get("cal_cert") or [])
+    cac_bench = list(
+        raw.get("cac_video_bench")
+        if raw.get("cac_video_bench") is not None
+        else (raw.get("cac_video_bench_ids_only") or [])
+    )
+    out: Dict[str, Any] = {
+        "train_vid": train_vid,
+        "train": train_vid,
+        "cal_fit_v5": cal_fit_v5,
+        "cal_fit": cal_fit_v5,
+        "cal_cert": cal_cert,
+        "cac_video_bench": cac_bench,
+    }
+    if "cac_video_bench_ids_only" in raw:
+        out["cac_video_bench_ids_only"] = list(raw["cac_video_bench_ids_only"] or [])
+    if "receipt" in raw:
+        out["receipt"] = raw["receipt"]
+    return out
+
+
+def load_v320_jsonl_gz(
+    path: Path | str,
+    *,
+    cal_role: Optional[Any] = None,
+    max_rows: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Load real v320/v500 `.jsonl` or `.jsonl.gz` records with optional `cal_role` and `max_rows` filters."""
+    p = Path(path)
+    if max_rows is not None and int(max_rows) <= 0:
+        return []
+    role_filter: Optional[Set[str]] = None
+    if cal_role is not None:
+        if isinstance(cal_role, str):
+            role_filter = {cal_role}
+        else:
+            role_filter = {str(x) for x in cal_role}
+    limit = int(max_rows) if max_rows is not None else None
+    out: List[Dict[str, Any]] = []
+    opener = gzip.open if p.suffix.lower() == ".gz" else open
+    with opener(p, "rt", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if role_filter is not None and str(rec.get("cal_role", "")) not in role_filter:
+                continue
+            out.append(rec)
+            if limit is not None and len(out) >= limit:
+                break
+    return out
+
+
+def _load_video_meta_backfill_v500(path: Optional[Path | str]) -> Dict[str, Dict[str, Any]]:
+    """Load `v500_all_video_metadata_backfill.jsonl.gz` keyed by canonical `bvid`."""
+    if not path:
+        return {}
+    p = Path(path)
+    if not p.exists():
+        return {}
+    rows = load_v320_jsonl_gz(p)
+    table: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        bv = canonicalize_bvid(str(r.get("video_id", "")))
+        if bv:
+            table[bv] = r
+    return table
+
+
+_PII_PLACEHOLDER_RE_V500 = re.compile(
+    r"<(?:REPLY_HDR|MENTION|URL|NUM|MASK|PAD|CLS|SEP|UNK|0x[0-9A-Fa-f]{2})>"
+    r"|\[(?:PAD|CLS|SEP|MASK|UNK)\]"
+)
+_CHARLM_BITS_V500 = 12
+_CHARLM_VOCAB_V500 = 1 << _CHARLM_BITS_V500
+_CHARLM_ORDER_V500 = 4
+_CHARLM_SMOOTH_V500 = (0.0, 8.0, 8.0, 12.0)
+_CHARLM_MAGIC_V500 = b"MGLM140\x00"
+
+
+class _NativeZeroUnkTokenizerV500:
+    """Self-contained zero-`[UNK]` WordPiece + UTF-8 byte-fallback tokenizer (0 legacy imports)."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        raw_json = json.loads(self.path.read_text(encoding="utf-8"))
+        meta = dict(raw_json.pop("meguviz_v210_zero_unk", None) or {})
+        model_obj = raw_json.get("model") or {}
+        raw_vocab = model_obj.get("vocab") or {}
+        if isinstance(raw_vocab, dict):
+            self._vocab: Dict[str, int] = {str(k): int(v) for k, v in raw_vocab.items()}
+        elif isinstance(raw_vocab, list):
+            self._vocab = {str(item[0]): int(i) for i, item in enumerate(raw_vocab) if isinstance(item, (list, tuple)) and item}
+        else:
+            self._vocab = {}
+
+        def _tid(candidates: Tuple[str, ...], fallback: int) -> int:
+            for c in candidates:
+                v = self._vocab.get(c)
+                if v is not None:
+                    return int(v)
+            return fallback
+
+        self.pad_id = _tid(("[PAD]", "<PAD>"), 0)
+        self.bos_id = _tid(("[CLS]", "<BOS>"), 1)
+        self.eos_id = _tid(("[SEP]", "<EOS>"), 2)
+        self.sep_id = _tid(("[MASK]", "<SEP>"), 3)
+        self.unk_id = _tid(("[UNK]", "<UNK>"), 7)
+        b0 = self._vocab.get("<0x00>")
+        if b0 is None:
+            raise ValueError(f"Tokenizer {self.path} is missing UTF-8 byte fallback token '<0x00>'.")
+        self.byte_offset = int(b0)
+        self.vocab_size = int(meta.get("vocab_size", len(self._vocab)))
+        self._char_to_id: Dict[str, int] = {
+            tok: tid
+            for tok, tid in self._vocab.items()
+            if len(tok) == 1 and int(tid) < self.byte_offset and int(tid) != self.unk_id
+        }
+        self._raw_tok: Any = None
+        try:
+            from tokenizers import Tokenizer as _HFTokenizer
+
+            self._raw_tok = _HFTokenizer.from_str(json.dumps(raw_json, ensure_ascii=False))
+        except Exception:
+            self._raw_tok = None
+
+    def _expand_span(self, span: str, sa: int, out_ids: List[int], out_offs: List[Tuple[int, int]]) -> None:
+        if not span:
+            out_ids.append(self.byte_offset + 0x20)
+            out_offs.append((sa, sa))
+            return
+        c2i = self._char_to_id
+        unk_id = self.unk_id
+        boff = self.byte_offset
+        for rel_i, ch in enumerate(span):
+            pos = sa + rel_i
+            mapped = c2i.get(ch)
+            if mapped is None and ch.lower() != ch:
+                mapped = c2i.get(ch.lower())
+            if mapped is not None and mapped != unk_id:
+                out_ids.append(int(mapped))
+                out_offs.append((pos, pos + 1))
+            else:
+                for bv in ch.encode("utf-8"):
+                    out_ids.append(boff + int(bv))
+                    out_offs.append((pos, pos + 1))
+
+    def _pure_py_encode(self, text: str) -> Tuple[List[int], List[Tuple[int, int]]]:
+        s = str(text or "")
+        out_ids: List[int] = []
+        out_offs: List[Tuple[int, int]] = []
+        n = len(s)
+        i = 0
+        while i < n:
+            if s[i].isspace():
+                i += 1
+                continue
+            j = i
+            while j < n and not s[j].isspace():
+                j += 1
+            word = s[i:j]
+            cur = 0
+            wlen = len(word)
+            while cur < wlen:
+                prefix = "##" if cur > 0 else ""
+                best_id: Optional[int] = None
+                best_end = cur
+                max_end = min(wlen, cur + 16)
+                for end in range(max_end, cur, -1):
+                    cand = prefix + word[cur:end]
+                    tid = self._vocab.get(cand)
+                    if tid is None and cand.lower() != cand:
+                        tid = self._vocab.get(cand.lower())
+                    if tid is not None and tid != self.unk_id:
+                        best_id = int(tid)
+                        best_end = end
+                        break
+                if best_id is not None:
+                    out_ids.append(best_id)
+                    out_offs.append((i + cur, i + best_end))
+                    cur = best_end
+                else:
+                    self._expand_span(word[cur], i + cur, out_ids, out_offs)
+                    cur += 1
+            i = j
+        return out_ids, out_offs
+
+    def encode_with_offsets(self, text: str) -> Tuple[List[int], List[Tuple[int, int]]]:
+        s = str(text or "")
+        if not s:
+            return [], []
+        if self._raw_tok is None:
+            return self._pure_py_encode(s)
+        enc = self._raw_tok.encode(s, add_special_tokens=False)
+        ids = enc.ids
+        offs = enc.offsets
+        unk_id = self.unk_id
+        if unk_id not in ids:
+            return [int(x) for x in ids], [(int(a), int(b)) for (a, b) in offs]
+        tlen = len(s)
+        out_ids: List[int] = []
+        out_offs: List[Tuple[int, int]] = []
+        for tid, (a, b) in zip(ids, offs):
+            if int(tid) != unk_id:
+                out_ids.append(int(tid))
+                out_offs.append((int(a), int(b)))
+                continue
+            sa = max(0, min(tlen, int(a)))
+            sb = max(sa, min(tlen, int(b)))
+            self._expand_span(s[sa:sb], sa, out_ids, out_offs)
+        return out_ids, out_offs
+
+    def encode(self, text: str) -> List[int]:
+        return self.encode_with_offsets(text)[0]
+
+
+def _charlm_events_v500(
+    texts: Sequence[str],
+    vocabulary: Dict[str, int],
+    max_chars: int = 256,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[np.ndarray]]:
+    trimmed = [(t[:max_chars] if len(t) > max_chars else t) for t in texts]
+    lengths = np.fromiter((max(1, len(t)) for t in trimmed), dtype=np.int64, count=len(trimmed))
+    starts = np.zeros((len(trimmed),), dtype=np.int64)
+    if len(trimmed) > 1:
+        starts[1:] = np.cumsum(lengths[:-1])
+    total = int(lengths.sum())
+    owners = np.empty((total,), dtype=np.int64)
+    ids = np.zeros((total,), dtype=np.uint64)
+    pos = 0
+    for di, t in enumerate(trimmed):
+        ln = max(1, len(t))
+        owners[pos : pos + ln] = di
+        if t:
+            for ci, ch in enumerate(t):
+                ids[pos + ci] = vocabulary.get(ch, 1)
+        pos += ln
+    keys: List[np.ndarray] = [ids]
+    for lag in range(1, _CHARLM_ORDER_V500):
+        prev = np.zeros_like(ids)
+        if len(ids) > lag:
+            prev[lag:] = ids[:-lag]
+            # Zero context crossing document boundaries.
+            prev[lag:][owners[lag:] != owners[:-lag]] = 0
+        keys.append(keys[-1] | np.left_shift(prev, _CHARLM_BITS_V500 * lag))
+    return lengths, starts, owners, keys
+
+
+def _charlm_lookup_v500(sorted_keys: np.ndarray, values: np.ndarray, query: np.ndarray) -> np.ndarray:
+    result = np.zeros((len(query), values.shape[1]), dtype=np.float64)
+    if len(sorted_keys) == 0 or len(query) == 0:
+        return result
+    matches = np.searchsorted(sorted_keys, query)
+    valid = matches < len(sorted_keys)
+    valid[valid] = sorted_keys[matches[valid]] == query[valid]
+    result[valid] = values[matches[valid]]
+    return result
+
+
+class _NativeCompactCharLMV500:
+    """Self-contained `MGLM140\\x00` reader & local/global feature extractor (0 legacy imports)."""
+
+    def __init__(
+        self,
+        vocabulary: Dict[str, int],
+        unigrams: np.ndarray,
+        tables: List[Dict[str, np.ndarray]],
+        feat_mean: np.ndarray,
+        feat_scale: np.ndarray,
+        coef: np.ndarray,
+        bias: float,
+        max_chars: int = 256,
+    ) -> None:
+        self.vocabulary = dict(vocabulary)
+        self.unigrams = np.asarray(unigrams, dtype=np.float32)
+        self.tables = tables
+        self.feat_mean = np.asarray(feat_mean, dtype=np.float32)
+        self.feat_scale = np.maximum(np.asarray(feat_scale, dtype=np.float32), 1e-5)
+        self.coef = np.asarray(coef, dtype=np.float32)
+        self.bias = float(bias)
+        self.max_chars = int(max_chars)
+
+    @classmethod
+    def load(cls, path: Path) -> "_NativeCompactCharLMV500":
+        data = path.read_bytes()
+        if data[:8] != _CHARLM_MAGIC_V500:
+            raise ValueError(f"Invalid CompactCharLM magic in {path}")
+        pos = 8
+        n_vocab, max_chars, vocab_blen = struct.unpack("<HHI", data[pos : pos + 8])
+        pos += 8
+        vocab_str = data[pos : pos + vocab_blen].decode("utf-8")
+        pos += vocab_blen
+        if len(vocab_str) != n_vocab:
+            raise ValueError(f"CharLM vocab length mismatch: {len(vocab_str)} != {n_vocab}")
+        vocabulary = {ch: i + 2 for i, ch in enumerate(vocab_str)}
+
+        uni_bytes = _CHARLM_VOCAB_V500 * 2 * 4
+        unigrams = np.frombuffer(data[pos : pos + uni_bytes], dtype=np.float32).reshape(_CHARLM_VOCAB_V500, 2).copy()
+        pos += uni_bytes
+        feat_mean = np.frombuffer(data[pos : pos + 33 * 4], dtype=np.float32).copy()
+        pos += 33 * 4
+        feat_scale = np.frombuffer(data[pos : pos + 33 * 4], dtype=np.float32).copy()
+        pos += 33 * 4
+        coef = np.frombuffer(data[pos : pos + 33 * 4], dtype=np.float32).copy()
+        pos += 33 * 4
+        bias = float(struct.unpack("<f", data[pos : pos + 4])[0])
+        pos += 4
+
+        tables: List[Dict[str, np.ndarray]] = []
+        for oi in range(_CHARLM_ORDER_V500 - 1):
+            nk, n_ov = struct.unpack("<II", data[pos : pos + 8])
+            pos += 8
+            if oi == 0:
+                keys = np.frombuffer(data[pos : pos + nk * 4], dtype=np.uint32).astype(np.uint64)
+                pos += nk * 4
+            else:
+                k_lo = np.frombuffer(data[pos : pos + nk * 4], dtype=np.uint32).astype(np.uint64)
+                pos += nk * 4
+                k_hi = np.frombuffer(data[pos : pos + nk * 2], dtype=np.uint16).astype(np.uint64)
+                pos += nk * 2
+                keys = k_lo | (k_hi << np.uint64(32))
+            counts = np.frombuffer(data[pos : pos + nk * 4], dtype=np.uint16).reshape(nk, 2).astype(np.uint32)
+            pos += nk * 4
+            if n_ov > 0:
+                ov_idx = np.frombuffer(data[pos : pos + n_ov * 4], dtype=np.uint32)
+                pos += n_ov * 4
+                ov_vals = np.frombuffer(data[pos : pos + n_ov * 8], dtype=np.uint32).reshape(n_ov, 2)
+                pos += n_ov * 8
+                counts[ov_idx] = ov_vals
+            if nk > 0:
+                contexts, at = np.unique(keys >> _CHARLM_BITS_V500, return_index=True)
+                den = np.add.reduceat(counts, at, axis=0, dtype=np.uint32)
+            else:
+                contexts = np.zeros((0,), dtype=np.uint64)
+                den = np.zeros((0, 2), dtype=np.uint32)
+            tables.append({"keys": keys, "counts": counts, "contexts": contexts, "den": den})
+        return cls(
+            vocabulary=vocabulary, unigrams=unigrams, tables=tables,
+            feat_mean=feat_mean, feat_scale=feat_scale, coef=coef, bias=bias, max_chars=max_chars,
+        )
+
+    def extract_raw33(self, clean_texts: Sequence[str], batch_size: int = 512) -> np.ndarray:
+        if not clean_texts:
+            return np.zeros((0, 33), dtype=np.float32)
+        all_f: List[np.ndarray] = []
+        uni = self.unigrams.astype(np.float64)
+        for st in range(0, len(clean_texts), batch_size):
+            grp = clean_texts[st : st + batch_size]
+            lengths, ptr, owners, keys = _charlm_events_v500(grp, self.vocabulary, max_chars=self.max_chars)
+            n = len(grp)
+            p = uni[keys[0].astype(np.int64)]
+            feats: List[np.ndarray] = []
+            for order in range(_CHARLM_ORDER_V500):
+                if order > 0:
+                    tb = self.tables[order - 1]
+                    joint = _charlm_lookup_v500(tb["keys"], tb["counts"], keys[order])
+                    den = _charlm_lookup_v500(tb["contexts"], tb["den"], keys[order] >> _CHARLM_BITS_V500)
+                    p = (joint + _CHARLM_SMOOTH_V500[order] * p) / (den + _CHARLM_SMOOTH_V500[order])
+                logp = np.log(np.maximum(p, 1e-12))
+                llr = logp[:, 1] - logp[:, 0]
+
+                def _m(arr: np.ndarray) -> np.ndarray:
+                    return np.bincount(owners, weights=arr, minlength=n) / lengths
+
+                avg = _m(llr)
+                feats.extend((
+                    avg,
+                    _m(np.maximum(llr, 0.0)),
+                    _m(np.minimum(llr, 0.0)),
+                    np.sqrt(np.maximum(_m(llr * llr) - avg * avg, 0.0)),
+                    _m(logp[:, 0]),
+                    _m(logp[:, 1]),
+                    np.minimum.reduceat(llr, ptr),
+                    np.maximum.reduceat(llr, ptr),
+                ))
+            feats.append(np.log1p(lengths))
+            all_f.append(np.column_stack(feats).astype(np.float32))
+        return np.vstack(all_f)
+
+    def raw33_to_9d(self, raw33: np.ndarray) -> np.ndarray:
+        if len(raw33) == 0:
+            return np.zeros((0, 9), dtype=np.float32)
+        xs = np.clip((raw33.astype(np.float32) - self.feat_mean) / self.feat_scale, -8.0, 8.0)
+        z_raw = xs @ self.coef + self.bias
+        z_soft = (4.0 * np.tanh(z_raw / 4.0)).astype(np.float32)
+        return np.column_stack([
+            np.clip(raw33[:, 0], -3.0, 3.0),
+            np.clip(raw33[:, 8], -3.0, 3.0),
+            np.clip(raw33[:, 16], -3.0, 3.0),
+            np.clip(raw33[:, 24], -3.0, 3.0),
+            np.clip(raw33[:, 25], 0.0, 3.0),
+            np.clip(raw33[:, 26], -3.0, 0.0),
+            np.clip(raw33[:, 27], 0.0, 3.0),
+            np.clip(raw33[:, 31] / 3.0, -2.0, 2.0),
+            z_soft,
+        ]).astype(np.float32)
+
+    def extract_9d(self, clean_texts: Sequence[str]) -> np.ndarray:
+        return self.raw33_to_9d(self.extract_raw33(clean_texts))
+
+    def extract_char_level_llr_and_hits(self, clean_text: str, max_eval_chars: int = 1024) -> Tuple[np.ndarray, np.ndarray]:
+        s = str(clean_text or "")
+        n = len(s)
+        if n == 0:
+            return np.zeros((0, 4), dtype=np.float32), np.zeros((0, 4), dtype=np.float32)
+        valid_ch = np.ones((n,), dtype=bool)
+        for m in _PII_PLACEHOLDER_RE_V500.finditer(s):
+            valid_ch[m.start() : m.end()] = False
+        non_ascii = np.fromiter((ord(ch) >= 128 for ch in s), dtype=bool, count=n)
+        valid_ch = valid_ch & non_ascii
+        char_llr = np.zeros((n, 4), dtype=np.float32)
+        char_hit = np.zeros((n, 4), dtype=np.float32)
+        uni = self.unigrams.astype(np.float64)
+
+        def _score_span(start: int, end: int, keep_from: int) -> None:
+            sub = s[start:end]
+            if not sub:
+                return
+            _, _, _, keys = _charlm_events_v500([sub], self.vocabulary, max_chars=len(sub) + 1)
+            p = uni[keys[0].astype(np.int64)]
+            ln = len(sub)
+            span_llr = np.zeros((ln, 4), dtype=np.float32)
+            span_hit = np.zeros((ln, 4), dtype=np.float32)
+            for order in range(_CHARLM_ORDER_V500):
+                if order == 0:
+                    span_hit[:, 0] = (keys[0] >= 2).astype(np.float32)
+                else:
+                    tb = self.tables[order - 1]
+                    joint = _charlm_lookup_v500(tb["keys"], tb["counts"], keys[order])
+                    den = _charlm_lookup_v500(tb["contexts"], tb["den"], keys[order] >> _CHARLM_BITS_V500)
+                    span_hit[:, order] = ((joint[:, 0] + joint[:, 1]) > 0.0).astype(np.float32)
+                    p = (joint + _CHARLM_SMOOTH_V500[order] * p) / (den + _CHARLM_SMOOTH_V500[order])
+                logp = np.log(np.maximum(p, 1e-12))
+                span_llr[:, order] = np.clip(logp[:, 1] - logp[:, 0], -3.0, 3.0).astype(np.float32)
+            off = keep_from - start
+            char_llr[keep_from:end] = span_llr[off:]
+            char_hit[keep_from:end] = span_hit[off:]
+
+        if n <= max_eval_chars:
+            _score_span(0, n, 0)
+        else:
+            half = max_eval_chars // 2
+            _score_span(0, half, 0)
+            tail_keep = n - half
+            _score_span(max(0, tail_keep - 3), n, tail_keep)
+        char_llr[~valid_ch] = 0.0
+        char_hit[~valid_ch] = 0.0
+        return char_llr, char_hit
+
+    def extract_token_local_8ch(self, clean_text: str, offsets: Sequence[Tuple[int, int]]) -> np.ndarray:
+        L = len(offsets)
+        out = np.zeros((L, 8), dtype=np.float32)
+        if L == 0 or not clean_text:
+            return out
+        char_llr, char_hit = self.extract_char_level_llr_and_hits(clean_text)
+        n = len(clean_text)
+        share = np.zeros((n,), dtype=np.float32)
+        for a, b in offsets:
+            if 0 <= a < b <= n:
+                share[a:b] += 1.0
+        share = np.maximum(share, 1.0)
+        for ti, (a, b) in enumerate(offsets):
+            if a < 0 or b <= a or a >= n:
+                continue
+            b_c = min(b, n)
+            w = 1.0 / share[a:b_c]
+            w_sum = float(w.sum())
+            if w_sum <= 1e-8:
+                continue
+            wn = (w / w_sum)[:, None]
+            out[ti, :4] = (char_llr[a:b_c] * wn).sum(axis=0)
+            out[ti, 4:8] = (char_hit[a:b_c] * wn).sum(axis=0)
+        return out
+
+
+def _load_v500_tokenizer(path: Optional[Path | str]) -> Any:
+    if not path:
+        return None
+    key = str(Path(path).resolve())
+    with _ASSET_LOCK:
+        tok = _TOK_CACHE.get(key)
+        if tok is None:
+            tok = _NativeZeroUnkTokenizerV500(key)
+            _TOK_CACHE[key] = tok
+        return tok
+
+
+def _load_v500_charlm(path: Optional[Path | str]) -> Any:
+    if not path:
+        return None
+    key = str(Path(path).resolve())
+    with _ASSET_LOCK:
+        lm = _CHARLM_CACHE.get(key)
+        if lm is None:
+            lm = _NativeCompactCharLMV500.load(Path(key))
+            _CHARLM_CACHE[key] = lm
+        return lm
+
+
+def _derive_up_id_int32_v500(rec: Dict[str, Any], backfill: Optional[Dict[str, Any]] = None) -> int:
+    """Derive deterministic non-zero INT32-safe `up_id` from `up_mid` or `up_hmac16`."""
+    raw_uid = rec.get("up_mid")
+    if (raw_uid is None or int(raw_uid or 0) <= 0) and backfill:
+        raw_uid = backfill.get("up_mid")
+    if raw_uid is not None:
+        try:
+            uid_i = int(raw_uid)
+        except Exception:
+            uid_i = 0
+        if uid_i > 0:
+            if uid_i <= 0x7FFFFFFF:
+                return uid_i
+            h = hashlib.blake2b(str(uid_i).encode("ascii"), digest_size=4).digest()
+            return (int.from_bytes(h, "little") & 0x7FFFFFFF) or 1
+    hm = str(rec.get("up_hmac16") or (backfill.get("up_hmac16") if backfill else "") or "").strip()
+    if hm:
+        try:
+            val = int(hm[:8], 16) & 0x7FFFFFFF
+            return val if val != 0 else 1
+        except Exception:
+            h = hashlib.blake2b(hm.encode("utf-8", errors="ignore"), digest_size=4).digest()
+            return (int.from_bytes(h, "little") & 0x7FFFFFFF) or 1
+    return 0
+
+
+def _encode_head_tail_side20_v500(
+    raw_text: str,
+    max_len: int,
+    tok: Any,
+    charlm: Any = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
+    """Canonicalize, head+tail tokenize (`0` `[UNK]`), and compute real `tok_side20` features."""
+    L = max(2, int(max_len))
+    ids = torch.zeros((L,), dtype=torch.int32)
+    mask = torch.zeros((L,), dtype=torch.float32)
+    side = torch.zeros((L, 20), dtype=torch.float32)
+    clean_text, cmeta = canonicalize_text_v500(str(raw_text or ""))
+    if not clean_text:
+        return ids, mask, side, ""
+
+    tok_ids_raw, offsets_raw = tok.encode_with_offsets(clean_text)
+    bos_id = int(getattr(tok, "bos_id", 1))
+    eos_id = int(getattr(tok, "eos_id", 2))
+    unk_id = int(getattr(tok, "unk_id", 7))
+    byte_off = int(getattr(tok, "byte_offset", 12032))
+
+    # Defensive guarantee: replace any stray `[UNK]` with UTF-8 byte fallback IDs.
+    tok_ids: List[int] = []
+    offsets: List[Tuple[int, int]] = []
+    clen = len(clean_text)
+    for tid, (a, b) in zip(tok_ids_raw, offsets_raw):
+        ti = int(tid)
+        ai = max(0, min(clen, int(a)))
+        bi = max(ai, min(clen, int(b)))
+        if ti == unk_id:
+            span = clean_text[ai:bi]
+            raw_b = span.encode("utf-8", errors="ignore")
+            if raw_b:
+                for bv in raw_b:
+                    tok_ids.append(byte_off + int(bv))
+                    offsets.append((ai, bi))
+            continue
+        tok_ids.append(ti)
+        offsets.append((ai, bi))
+
+    budget = max(0, L - 2)
+    if len(tok_ids) > budget:
+        head_n = (budget + 1) // 2
+        tail_n = budget - head_n
+        if tail_n > 0:
+            sub_ids = tok_ids[:head_n] + tok_ids[-tail_n:]
+            sub_offs = offsets[:head_n] + offsets[-tail_n:]
+        else:
+            sub_ids = tok_ids[:head_n]
+            sub_offs = offsets[:head_n]
+    else:
+        sub_ids = tok_ids
+        sub_offs = offsets
+
+    seq_ids = [bos_id] + sub_ids + [eos_id]
+    n = min(L, len(seq_ids))
+    ids[:n] = torch.tensor(seq_ids[:n], dtype=torch.int32)
+    mask[:n] = 1.0
+
+    # QuoteScope (per-char {0=body, 1=quoted_or_code, 2=unclosed_cn_quote})
+    qscope = compute_quote_scope_v500(clean_text)
+    loc8_np: Optional[np.ndarray] = None
+    g19 = 0.0
+    if charlm is not None and sub_offs:
+        try:
+            full_offs = [(0, 0)] + list(sub_offs) + [(0, 0)]
+            loc8_np = np.asarray(charlm.extract_token_local_8ch(clean_text, full_offs), dtype=np.float32)
+        except Exception:
+            loc8_np = None
+        try:
+            g9 = np.asarray(charlm.extract_9d([clean_text]), dtype=np.float32).reshape(-1)
+            if g9.size > 0 and np.isfinite(g9).any():
+                gf = np.nan_to_num(g9, nan=0.0, posinf=4.0, neginf=-4.0)
+                if gf.size >= 9:
+                    g19 = float(math.tanh(float(gf[8]) / 4.0))
+                else:
+                    g19 = float(math.tanh(float(gf[0])))
+        except Exception:
+            g19 = 0.0
+
+    canon_b6 = (
+        float(cmeta.homoglyph_ratio),
+        float(cmeta.invisible_log),
+        float(cmeta.astral_math_ratio),
+        float(cmeta.bidi_flag),
+        float(cmeta.fullwidth_ratio),
+        float(cmeta.spoof_any),
+    )
+
+    n_sub = min(len(sub_ids), max(0, L - 2))
+    if loc8_np is not None and loc8_np.ndim == 2 and loc8_np.shape[1] >= 8:
+        rows_c = min(n_sub, max(0, int(loc8_np.shape[0]) - 2))
+        if rows_c > 0:
+            side[1 : 1 + rows_c, 0:8] = torch.from_numpy(loc8_np[1 : 1 + rows_c, :8])
+        elif int(loc8_np.shape[0]) >= n_sub:
+            side[1 : 1 + n_sub, 0:8] = torch.from_numpy(loc8_np[:n_sub, :8])
+
+    for k in range(n_sub):
+        pos = 1 + k
+        a, b = sub_offs[k]
+        qs = int(qscope[a:b].max()) if (b > a and qscope.size > 0) else 0
+        side[pos, 8 + max(0, min(2, qs))] = 1.0
+        side[pos, 11] = 1.0 if int(sub_ids[k]) >= byte_off else 0.0
+        side[pos, 12] = min(1.0, float(max(0, b - a)) / 8.0)
+        side[pos, 13] = canon_b6[0]
+        side[pos, 14] = canon_b6[1]
+        side[pos, 15] = canon_b6[2]
+        side[pos, 16] = canon_b6[3]
+        side[pos, 17] = canon_b6[4]
+        side[pos, 18] = canon_b6[5]
+        side[pos, 19] = g19
+
+    side = torch.nan_to_num(side, nan=0.0, posinf=0.0, neginf=0.0)
+    return ids, mask, side, clean_text
+
+
+def _safe_float(v: Any, default: float = 0.0) -> Tuple[float, bool]:
+    if v is None or v == "":
+        return float(default), False
+    try:
+        fv = float(v)
+    except Exception:
+        return float(default), False
+    if not math.isfinite(fv):
+        return float(default), False
+    return fv, True
+
+
+_JUMP_LINK_RISK_BY_CLASS: Dict[int, float] = {
+    0: 0.0,  # none
+    1: 0.0,  # search_word_auto (strictly zeroed per #201)
+    2: 0.0,  # bili_internal
+    3: 2.2,  # commercial_cps
+    4: 0.6,  # lottery_dynamic
+    5: 2.5,  # yellow_cart_or_huahuo
+}
+
+
+def _jump_link_risk_score(jlc_raw: Any) -> Tuple[float, bool]:
+    """Return `#201` commercial jump-link risk (`search_word_auto == 1 -> 0.0`)."""
+    if jlc_raw is None or jlc_raw == "":
+        return 0.0, False
+    if isinstance(jlc_raw, str):
+        jm = {
+            "none": 0,
+            "search_word_auto": 1,
+            "bili_search_word": 1,
+            "bili_internal": 2,
+            "commercial_cps": 3,
+            "lottery_dynamic": 4,
+            "yellow_cart_or_huahuo": 5,
+            "yellow_cart": 5,
+        }
+        jlc = jm.get(jlc_raw.strip().lower(), 0)
+    else:
+        try:
+            jlc = int(jlc_raw)
+        except Exception:
+            return 0.0, False
+    return float(_JUMP_LINK_RISK_BY_CLASS.get(jlc, 0.0)), True
+
+
+def extract_meta_features_v500(
+    records: Sequence[Dict[str, Any]],
+    *,
+    head: str = "all",
+) -> Dict[str, torch.Tensor]:
+    """Compute deterministic zero-PII, zero-leakage tabular features for `OmniMetaV500Head`.
+
+    Strictly reads ONLY inference-/browser-available metadata & text-surface statistics
+    (never ground-truth labels, teacher scores, split tags, BSB/DM parser outputs, or
+    pinned-promo tautologies). Aligned 1:1 with `OmniMetaV500Head` `is_risk` polarity:
+      - `meta_x48` / `meta_m7` (`meta_t_ai`: risk cols `0..31`, protective cols `32..47`)
+      - `meta_x20` / `meta_m5` (`meta_t_promo`: risk cols `0..12`, protective cols `13..19`)
+      - `meta_x37` / `meta_m6` (`meta_av`: risk cols `0..23`, protective cols `24..36`)
+    """
+    n = len(records)
+    want_ai = head in ("all", "ai")
+    want_pr = head in ("all", "promo")
+    want_av = head in ("all", "av")
+
+    x48 = np.zeros((n, 48), dtype=np.float32) if want_ai else np.zeros((0, 48), dtype=np.float32)
+    m7 = np.zeros((n, 7), dtype=np.float32) if want_ai else np.zeros((0, 7), dtype=np.float32)
+    x20 = np.zeros((n, 20), dtype=np.float32) if want_pr else np.zeros((0, 20), dtype=np.float32)
+    m5 = np.zeros((n, 5), dtype=np.float32) if want_pr else np.zeros((0, 5), dtype=np.float32)
+    x37 = np.zeros((n, 37), dtype=np.float32) if want_av else np.zeros((0, 37), dtype=np.float32)
+    m6 = np.zeros((n, 6), dtype=np.float32) if want_av else np.zeros((0, 6), dtype=np.float32)
+
+    for i, r in enumerate(records):
+        if not isinstance(r, dict):
+            continue
+        raw_text = r.get("text")
+        has_text = isinstance(raw_text, str) and len(raw_text) > 0
+        raw_s = str(raw_text) if has_text else ""
+        clean_s, cmeta = canonicalize_text_v500(raw_s) if has_text else ("", None)
+        clen = len(clean_s)
+        c_inv = 1.0 / float(max(1, clen))
+        if has_text and clen > 0:
+            qs = compute_quote_scope_v500(clean_s)
+            quote_r = float((qs > 0).sum()) * c_inv
+            unclosed_r = float((qs == 2).sum()) * c_inv
+            n_cjk = sum(1 for ch in clean_s if "\u4e00" <= ch <= "\u9fff")
+            n_ascii = sum(1 for ch in clean_s if ord(ch) < 128)
+            n_upper = sum(1 for ch in clean_s if "A" <= ch <= "Z")
+            n_digit = sum(1 for ch in clean_s if ch.isdigit())
+            n_punct = sum(1 for ch in clean_s if unicodedata.category(ch).startswith("P"))
+            n_excl_q = sum(1 for ch in clean_s if ch in "!?！？")
+            n_nl = clean_s.count("\n")
+            cjk_r = float(n_cjk) * c_inv
+            ascii_r = float(n_ascii) * c_inv
+            upper_r = float(n_upper) * c_inv
+            digit_r = float(n_digit) * c_inv
+            punct_r = float(n_punct) * c_inv
+            excl_q_r = float(n_excl_q) * c_inv
+            nl_log = min(4.0, math.log1p(n_nl))
+            has_url = 1.0 if bool(_URL_RE.search(raw_s)) else 0.0
+            has_bvid_ref = 1.0 if bool(_BVID_TOKEN_RE.search(raw_s)) else 0.0
+            has_emote = 1.0 if bool(extract_bili_emotes_v500(raw_s)) else 0.0
+        else:
+            quote_r = unclosed_r = cjk_r = ascii_r = upper_r = digit_r = punct_r = excl_q_r = nl_log = 0.0
+            has_url = has_bvid_ref = has_emote = 0.0
+
+        text_len_f, has_tlen = _safe_float(r.get("text_len"), float(len(raw_s)))
+        if has_text and not has_tlen:
+            has_tlen = True
+        jlr, has_jlc = _jump_link_risk_score(r.get("jump_link_class"))
+        is_pin, has_pin = _safe_float(r.get("is_pinned"), 0.0)
+        is_top, has_top = _safe_float(r.get("is_top"), 0.0)
+        dup_c, has_dup = _safe_float(r.get("cross_vid_exact_dup_cnt"), 0.0)
+        pub_lag_h, has_lag = _safe_float(r.get("pub_lag_h"), 0.0)
+        thr_rep, has_thr = _safe_float(r.get("thread_reply_count"), 0.0)
+        pre_llm, has_pre = _safe_float(r.get("is_pre_llm_comment"), 0.0)
+        up_top, has_utop = _safe_float(r.get("is_upper_top"), 0.0)
+        local_idx, has_lidx = _safe_float(r.get("local_idx"), 0.0)
+        d_link, has_dlink = _safe_float(r.get("desc_has_link"), 0.0)
+        d_promo, has_dpromo = _safe_float(r.get("desc_has_promo_cue"), 0.0)
+        dm_stat, has_dmstat = _safe_float(r.get("dm_cnt_stat"), 0.0)
+        view_c, has_view = _safe_float(r.get("view_cnt"), 0.0)
+        like_c, has_like = _safe_float(r.get("like_cnt"), 0.0)
+        coin_c, has_coin = _safe_float(r.get("coin_cnt"), 0.0)
+        rep_c, has_rep = _safe_float(r.get("reply_cnt"), 0.0)
+        dur_s, has_dur = _safe_float(r.get("duration"), 0.0)
+        pages_c, has_pages = _safe_float(r.get("pages_cnt"), 0.0)
+        desc_len, has_dlen = _safe_float(r.get("desc_len"), 0.0)
+        vshot_cnt, has_vsc = _safe_float(r.get("vshot_img_cnt"), 0.0)
+        ocr_nyq, has_nyq = _safe_float(r.get("ocr_nyquist_eligible"), 0.0)
+        mod25, has_mod25 = _safe_float(r.get("is_modern_2025_2026"), 0.0)
+        safe_view = max(1.0, view_c)
+
+        if want_ai:
+            # Group 0 (0..6): canon/spoof risk
+            if cmeta is not None:
+                x48[i, 0] = cmeta.homoglyph_ratio
+                x48[i, 1] = cmeta.invisible_log
+                x48[i, 2] = cmeta.astral_math_ratio
+                x48[i, 3] = cmeta.bidi_flag
+                x48[i, 4] = cmeta.fullwidth_ratio
+                x48[i, 5] = cmeta.astral_emoji_log
+                x48[i, 6] = cmeta.spoof_any
+                m7[i, 0] = 1.0
+            # Group 1 (7..13): timing/pin/repetition risk
+            if any((has_pin, has_top, has_dup, has_lag, has_tlen, has_text)):
+                x48[i, 7] = 1.0 if is_pin > 0.5 else 0.0
+                x48[i, 8] = 1.0 if is_top > 0.5 else 0.0
+                x48[i, 9] = math.log1p(max(0.0, dup_c))
+                x48[i, 10] = 1.0 if (has_lag and 0.0 <= pub_lag_h < 0.25) else 0.0
+                x48[i, 11] = min(6.0, math.log1p(max(0.0, text_len_f)))
+                x48[i, 12] = 1.0 / (1.0 + max(0.0, pub_lag_h)) if has_lag else 0.0
+                x48[i, 13] = cmeta.mention_cnt if cmeta is not None else 0.0
+                m7[i, 1] = 1.0
+            # Group 2 (14..20): text-surface risk (pure inference-time text stats)
+            if has_text:
+                x48[i, 14] = nl_log
+                x48[i, 15] = punct_r
+                x48[i, 16] = ascii_r
+                x48[i, 17] = upper_r
+                x48[i, 18] = digit_r
+                x48[i, 19] = quote_r
+                x48[i, 20] = unclosed_r
+                m7[i, 2] = 1.0
+            # Group 3 (21..27): jump-link/reply/post-LLM risk
+            if any((has_jlc, has_utop, has_text, has_lidx, has_thr, has_pre)):
+                x48[i, 21] = jlr
+                x48[i, 22] = cmeta.has_reply_hdr if cmeta is not None else 0.0
+                x48[i, 23] = 1.0 if up_top > 0.5 else 0.0
+                x48[i, 24] = has_url
+                x48[i, 25] = min(4.0, math.log1p(max(0.0, local_idx)))
+                x48[i, 26] = min(4.0, math.log1p(max(0.0, thr_rep)))
+                x48[i, 27] = (1.0 - (1.0 if pre_llm > 0.5 else 0.0)) if has_pre else 0.0
+                m7[i, 3] = 1.0
+            # Group 4 (28..31 risk: browser page cues; 32..34 protective: pre-LLM/lag/dup)
+            if any((has_dpromo, has_dlink, has_dlen, has_mod25, has_pre, has_lag, has_dup)):
+                x48[i, 28] = 1.0 if d_promo > 0.5 else 0.0
+                x48[i, 29] = 1.0 if d_link > 0.5 else 0.0
+                x48[i, 30] = min(4.0, math.log1p(max(0.0, desc_len)) * 0.5) if has_dlen else 0.0
+                x48[i, 31] = 1.0 if mod25 > 0.5 else 0.0
+                x48[i, 32] = 1.0 if pre_llm > 0.5 else 0.0
+                x48[i, 33] = 1.0 if (has_lag and pub_lag_h >= 1.0) else 0.0
+                x48[i, 34] = 1.0 if (has_dup and dup_c <= 1.0) else 0.0
+                m7[i, 4] = 1.0
+            # Group 5 (35..41): protective natural-human text & thread stability
+            if any((has_text, has_pin, has_thr, has_pre)):
+                x48[i, 35] = has_emote
+                x48[i, 36] = (1.0 - cmeta.spoof_any) if cmeta is not None else 0.0
+                x48[i, 37] = (1.0 - quote_r) if has_text else 0.0
+                x48[i, 38] = cjk_r
+                x48[i, 39] = (1.0 - has_url) if has_text else 0.0
+                x48[i, 40] = 1.0 if (has_thr and thr_rep >= 2.0) else 0.0
+                x48[i, 41] = 1.0 if (has_pin and is_pin <= 0.5) else 0.0
+                m7[i, 5] = 1.0
+            # Group 6 (42..47): protective organic video maturity
+            if any((has_view, has_like, has_coin, has_rep, has_dur)):
+                x48[i, 42] = min(8.0, math.log1p(max(0.0, view_c)) * 0.5)
+                x48[i, 43] = min(4.0, (max(0.0, like_c) / safe_view) * 10.0) if has_view else 0.0
+                x48[i, 44] = min(4.0, (max(0.0, coin_c) / safe_view) * 20.0) if has_view else 0.0
+                x48[i, 45] = min(4.0, (max(0.0, rep_c) / safe_view) * 50.0) if has_view else 0.0
+                x48[i, 46] = min(6.0, math.log1p(max(0.0, dur_s)) * 0.5)
+                x48[i, 47] = 1.0 if (has_view and has_coin and coin_c > 0.0 and like_c > 0.0) else 0.0
+                m7[i, 6] = 1.0
+
+        if want_pr:
+            # Group 0 (0..3): risk jump-link/pin/top/dup cues
+            if any((has_jlc, has_pin, has_top, has_dup)):
+                x20[i, 0] = jlr
+                x20[i, 1] = 1.0 if is_pin > 0.5 else 0.0
+                x20[i, 2] = 1.0 if is_top > 0.5 else 0.0
+                x20[i, 3] = math.log1p(max(0.0, dup_c))
+                m5[i, 0] = 1.0
+            # Group 1 (4..7): risk desc/url cues
+            if any((has_dlink, has_dpromo, has_text, has_dlen)):
+                x20[i, 4] = 1.0 if d_link > 0.5 else 0.0
+                x20[i, 5] = 1.0 if d_promo > 0.5 else 0.0
+                x20[i, 6] = has_url
+                x20[i, 7] = min(4.0, math.log1p(max(0.0, desc_len)) * 0.5) if has_dlen else 0.0
+                m5[i, 1] = 1.0
+            # Group 2 (8..11): risk length/lag/bvid/recency cues
+            if any((has_tlen, has_lag, has_text, has_mod25)):
+                x20[i, 8] = min(6.0, math.log1p(max(0.0, text_len_f))) if has_tlen else 0.0
+                x20[i, 9] = 1.0 if (has_lag and 0.0 <= pub_lag_h < 0.25) else 0.0
+                x20[i, 10] = has_bvid_ref
+                x20[i, 11] = 1.0 if mod25 > 0.5 else 0.0
+                m5[i, 2] = 1.0
+            # Group 3 (12 risk, 13..15 protective)
+            if any((has_text, has_dlink, has_dpromo, has_pre, has_pin)):
+                x20[i, 12] = 1.0 if (has_url > 0.5 or d_link > 0.5 or d_promo > 0.5) else 0.0
+                x20[i, 13] = 1.0 if pre_llm > 0.5 else 0.0
+                x20[i, 14] = 1.0 if (has_dlink and d_link <= 0.5) else 0.0
+                x20[i, 15] = 1.0 if (has_pin and is_pin <= 0.5) else 0.0
+                m5[i, 3] = 1.0
+            # Group 4 (16..19): protective organic/non-link stability
+            if any((has_text, has_coin, has_view, has_dup, has_dur)):
+                x20[i, 16] = (1.0 - has_url) if has_text else 0.0
+                x20[i, 17] = min(4.0, (max(0.0, coin_c) / safe_view) * 20.0) if has_view else 0.0
+                x20[i, 18] = 1.0 if (has_dup and dup_c <= 1.0) else 0.0
+                x20[i, 19] = 1.0 if (has_dur and dur_s >= 600.0) else 0.0
+                m5[i, 4] = 1.0
+
+        if want_av:
+            # Group 0 (0..6): risk browser page/desc/link/pin cues
+            if any((has_dlink, has_dpromo, has_dlen, has_jlc, has_pin, has_top, has_text)):
+                x37[i, 0] = 1.0 if d_link > 0.5 else 0.0
+                x37[i, 1] = 1.0 if d_promo > 0.5 else 0.0
+                x37[i, 2] = min(4.0, math.log1p(max(0.0, desc_len)) * 0.5) if has_dlen else 0.0
+                x37[i, 3] = jlr
+                x37[i, 4] = 1.0 if is_pin > 0.5 else 0.0
+                x37[i, 5] = 1.0 if is_top > 0.5 else 0.0
+                x37[i, 6] = has_url
+                m6[i, 0] = 1.0
+            # Group 1 (7..12): risk video/comment structural profile
+            if any((has_mod25, has_nyq, has_vsc, has_dup, has_lag, has_text)):
+                x37[i, 7] = 1.0 if mod25 > 0.5 else 0.0
+                x37[i, 8] = 1.0 if ocr_nyq > 0.5 else 0.0
+                x37[i, 9] = min(4.0, max(0.0, vshot_cnt) / 4.0)
+                x37[i, 10] = math.log1p(max(0.0, dup_c))
+                x37[i, 11] = 1.0 if (has_lag and 0.0 <= pub_lag_h < 0.25) else 0.0
+                x37[i, 12] = has_bvid_ref
+                m6[i, 1] = 1.0
+            # Group 2 (13..18): risk scale & density stats (browser API only)
+            if any((has_view, has_dmstat, has_pages, has_dur, has_tlen)):
+                x37[i, 13] = min(8.0, math.log1p(max(0.0, view_c)) * 0.5)
+                x37[i, 14] = min(6.0, math.log1p(max(0.0, dm_stat)) * 0.5)
+                x37[i, 15] = min(4.0, math.log1p(max(0.0, pages_c)))
+                x37[i, 16] = min(6.0, math.log1p(max(0.0, dur_s)) * 0.5)
+                x37[i, 17] = min(6.0, math.log1p(max(0.0, text_len_f))) if has_tlen else 0.0
+                x37[i, 18] = min(4.0, (max(0.0, dm_stat) / safe_view) * 20.0) if has_view else 0.0
+                m6[i, 2] = 1.0
+            # Group 3 (19..23 risk, 24 protective)
+            if any((has_text, has_utop, has_pre)):
+                x37[i, 19] = quote_r
+                x37[i, 20] = cmeta.spoof_any if cmeta is not None else 0.0
+                x37[i, 21] = cmeta.has_reply_hdr if cmeta is not None else 0.0
+                x37[i, 22] = 1.0 if up_top > 0.5 else 0.0
+                x37[i, 23] = (1.0 - (1.0 if pre_llm > 0.5 else 0.0)) if has_pre else 0.0
+                x37[i, 24] = 1.0 if pre_llm > 0.5 else 0.0
+                m6[i, 3] = 1.0
+            # Group 4 (25..30): protective organic ratios & non-promo browser cues
+            if any((has_view, has_like, has_coin, has_rep, has_dlink, has_dpromo, has_pin)):
+                x37[i, 25] = min(4.0, (max(0.0, like_c) / safe_view) * 10.0) if has_view else 0.0
+                x37[i, 26] = min(4.0, (max(0.0, coin_c) / safe_view) * 20.0) if has_view else 0.0
+                x37[i, 27] = min(4.0, (max(0.0, rep_c) / safe_view) * 50.0) if has_view else 0.0
+                x37[i, 28] = 1.0 if (has_dlink and d_link <= 0.5) else 0.0
+                x37[i, 29] = 1.0 if (has_dpromo and d_promo <= 0.5) else 0.0
+                x37[i, 30] = 1.0 if (has_pin and is_pin <= 0.5) else 0.0
+                m6[i, 4] = 1.0
+            # Group 5 (31..36): protective video/comment stability
+            if any((has_dur, has_pages, has_mod25, has_text, has_dup, has_lag)):
+                x37[i, 31] = 1.0 if (has_dur and dur_s >= 600.0) else 0.0
+                x37[i, 32] = 1.0 if (has_pages and pages_c >= 2.0) else 0.0
+                x37[i, 33] = 1.0 if (has_mod25 and mod25 <= 0.5) else 0.0
+                x37[i, 34] = (1.0 - cmeta.spoof_any) if cmeta is not None else 0.0
+                x37[i, 35] = 1.0 if (has_dup and dup_c <= 1.0) else 0.0
+                x37[i, 36] = 1.0 if (has_lag and pub_lag_h >= 1.0) else 0.0
+                m6[i, 5] = 1.0
+
+    out: Dict[str, torch.Tensor] = {}
+    if want_ai:
+        out["meta_x48"] = torch.from_numpy(np.nan_to_num(x48, nan=0.0, posinf=0.0, neginf=0.0))
+        out["meta_m7"] = torch.from_numpy(m7)
+    if want_pr:
+        out["meta_x20"] = torch.from_numpy(np.nan_to_num(x20, nan=0.0, posinf=0.0, neginf=0.0))
+        out["meta_m5"] = torch.from_numpy(m5)
+    if want_av:
+        out["meta_x37"] = torch.from_numpy(np.nan_to_num(x37, nan=0.0, posinf=0.0, neginf=0.0))
+        out["meta_m6"] = torch.from_numpy(m6)
+    return out
+
+
 class TextCommentDatasetV500(torch.utils.data.Dataset):
     """Pure-text dataset emitting `INT32` `token_ids` & `eg_ids` + `tok_side20` (`canon_ver=5`)."""
 
@@ -2217,10 +3363,14 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         max_len: int = 128,
         *,
         engram_prime_mod: int = ENGRAM_PRIME_MOD_V500,
+        tokenizer_path: Optional[Path | str] = None,
+        charlm_path: Optional[Path | str] = None,
     ) -> None:
         self.records = list(records)
         self.max_len = int(max_len)
         self.engram_prime_mod = int(engram_prime_mod)
+        self.tokenizer_path = str(tokenizer_path) if tokenizer_path else None
+        self.charlm_path = str(charlm_path) if charlm_path else None
 
     def __len__(self) -> int:
         return len(self.records)
@@ -2228,29 +3378,109 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         r = self.records[idx]
         L = self.max_len
-        raw_ids = list(r.get("token_ids") or [])
-        ids = torch.zeros((L,), dtype=torch.int32)
-        mask = torch.zeros((L,), dtype=torch.float32)
-        n = min(L, len(raw_ids))
-        if n > 0:
-            ids[:n] = torch.tensor(raw_ids[:n], dtype=torch.int32)
-            mask[:n] = 1.0
-        side = torch.zeros((L, 20), dtype=torch.float32)
-        if r.get("tok_side20") is not None:
-            s_t = torch.as_tensor(r["tok_side20"], dtype=torch.float32)
-            nr = min(L, int(s_t.shape[0]))
-            side[:nr] = s_t[:nr, :20]
+        raw_text_in = str(r.get("text") if r.get("text") is not None else (r.get("raw_text") or ""))
+        if r.get("token_ids") is not None:
+            raw_ids = list(r.get("token_ids") or [])
+            ids = torch.zeros((L,), dtype=torch.int32)
+            mask = torch.zeros((L,), dtype=torch.float32)
+            n = min(L, len(raw_ids))
+            if n > 0:
+                ids[:n] = torch.tensor(raw_ids[:n], dtype=torch.int32)
+                mask[:n] = 1.0
+            side = torch.zeros((L, 20), dtype=torch.float32)
+            if r.get("tok_side20") is not None and n > 0:
+                s_t = torch.as_tensor(r["tok_side20"], dtype=torch.float32)
+                nr = min(n, int(s_t.shape[0]))
+                side[:nr] = s_t[:nr, :20]
+            clean_text = raw_text_in
+        elif self.tokenizer_path and raw_text_in:
+            tok = _load_v500_tokenizer(self.tokenizer_path)
+            charlm = _load_v500_charlm(self.charlm_path) if self.charlm_path else None
+            ids, mask, side, clean_text = _encode_head_tail_side20_v500(raw_text_in, L, tok, charlm)
+        else:
+            ids = torch.zeros((L,), dtype=torch.int32)
+            mask = torch.zeros((L,), dtype=torch.float32)
+            side = torch.zeros((L, 20), dtype=torch.float32)
+            clean_text = raw_text_in
+
+        y_ai_obj = r.get("y_ai")
+        if y_ai_obj is None:
+            has_ai = 0.0
+            y_ai_i = -1
+            y_ai_soft = 0.0
+            y_ai_f = -1.0
+        else:
+            y_ai_f, ok_ai = _safe_float(y_ai_obj, -1.0)
+            if (not ok_ai) or (y_ai_f < 0.0):
+                has_ai = 0.0
+                y_ai_i = -1
+                y_ai_soft = 0.0
+            else:
+                has_ai = 1.0
+                if abs(y_ai_f - round(y_ai_f)) < 1e-6 and int(round(y_ai_f)) in (0, 1, 2):
+                    y_ai_i = int(round(y_ai_f))
+                else:
+                    y_ai_i = 1 if y_ai_f >= 0.5 else 0
+                y_ai_soft = float(np.clip(y_ai_f, 0.0, 1.0))
+
+        raw_pr_val = r.get("y_pr") if r.get("y_pr") is not None else r.get("y_promo")
+        if "has_pr" in r and r.get("has_pr") is not None:
+            has_pr_f, _ = _safe_float(r.get("has_pr"), 0.0)
+            has_pr = 1.0 if has_pr_f > 0.5 else 0.0
+        else:
+            has_pr = 1.0 if raw_pr_val is not None else 0.0
+        if raw_pr_val is not None:
+            y_pr_f, ok_pr = _safe_float(raw_pr_val, 0.0)
+            if (not ok_pr) or (y_pr_f < 0.0):
+                y_pr_i = 0
+                y_pr_out = 0.0
+                if "has_pr" not in r or r.get("has_pr") is None:
+                    has_pr = 0.0
+            else:
+                if abs(y_pr_f - round(y_pr_f)) < 1e-6 and int(round(y_pr_f)) in (0, 1, 2):
+                    y_pr_i = int(round(y_pr_f))
+                else:
+                    y_pr_i = 1 if y_pr_f >= 0.5 else 0
+                y_pr_out = float(np.clip(y_pr_f, 0.0, 2.0))
+        else:
+            y_pr_i = 0
+            y_pr_out = 0.0
+
+        t_ai_s012, _ = _safe_float(r.get("t_ai_s012"), 0.0)
+        t_pr_s012, _ = _safe_float(r.get("t_pr_s012"), 0.0)
+        has_st, _ = _safe_float(r.get("has_st"), 0.0)
+        is_soft_t2, _ = _safe_float(r.get("is_soft_t2"), 0.0)
+        is_q3, _ = _safe_float(r.get("is_q3", r.get("has_quoted_ai")), 0.0)
+        if has_ai <= 0.5:
+            is_hu_clean = 0.0
+        else:
+            default_hu = 1.0 if (bool(r.get("is_ood_clean_hu")) or y_ai_f == 0.0) else 0.0
+            is_hu_clean, _ = _safe_float(r.get("is_hu_clean"), default_hu)
+        y_sub8_f, has_sub8 = _safe_float(r.get("y_sub8"), -1.0)
+        cleanlab_w, _ = _safe_float(r.get("cleanlab_w"), 1.0)
+        sample_w, _ = _safe_float(r.get("sample_weight", r.get("pair_weight")), 1.0)
+
         return {
             "token_ids": ids,
             "attn_mask": mask,
             "eg_ids": compute_engram_ids_v500(ids, vocab_mod=self.engram_prime_mod),
             "tok_side20": side,
-            "y_ai": torch.tensor(int(r.get("y_ai", 0)), dtype=torch.int32),
-            "y_promo": torch.tensor(int(r.get("y_promo", 0)), dtype=torch.int32),
-            "is_q3": torch.tensor(float(r.get("is_q3", 0.0)), dtype=torch.float32),
-            "is_hu_clean": torch.tensor(float(r.get("is_hu_clean", 1.0)), dtype=torch.float32),
-            "cleanlab_w": torch.tensor(float(r.get("cleanlab_w", 1.0)), dtype=torch.float32),
-            "sample_weight": torch.tensor(float(r.get("sample_weight", 1.0)), dtype=torch.float32),
+            "has_ai": torch.tensor(has_ai, dtype=torch.float32),
+            "y_ai": torch.tensor(y_ai_i, dtype=torch.int32),
+            "y_ai_soft": torch.tensor(y_ai_soft, dtype=torch.float32),
+            "y_pr": torch.tensor(y_pr_out, dtype=torch.float32),
+            "y_promo": torch.tensor(y_pr_i, dtype=torch.int32),
+            "has_pr": torch.tensor(has_pr, dtype=torch.float32),
+            "t_ai_s012": torch.tensor(t_ai_s012, dtype=torch.float32),
+            "t_pr_s012": torch.tensor(t_pr_s012, dtype=torch.float32),
+            "has_st": torch.tensor(has_st, dtype=torch.float32),
+            "is_soft_t2": torch.tensor(is_soft_t2, dtype=torch.float32),
+            "is_q3": torch.tensor(is_q3, dtype=torch.float32),
+            "is_hu_clean": torch.tensor(is_hu_clean, dtype=torch.float32),
+            "y_sub8": torch.tensor(int(round(y_sub8_f)) if has_sub8 else -1, dtype=torch.int32),
+            "cleanlab_w": torch.tensor(cleanlab_w, dtype=torch.float32),
+            "sample_weight": torch.tensor(sample_w, dtype=torch.float32),
+            "raw_text": clean_text,
         }
 
 
@@ -2284,9 +3514,14 @@ class SyntheticTextSmokeDatasetV500(TextCommentDatasetV500):
         super().__init__(recs, max_len=max_len, engram_prime_mod=eg_mod)
 
 
-def collate_text_v500(items: Sequence[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
-    keys = items[0].keys()
-    return {k: torch.stack([it[k] for it in items], dim=0) for k in keys}
+def collate_text_v500(items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k in items[0].keys():
+        if isinstance(items[0][k], torch.Tensor):
+            out[k] = torch.stack([it[k] for it in items], dim=0)
+        else:
+            out[k] = [it[k] for it in items]
+    return out
 
 
 def _pack_omni_item(
@@ -2644,10 +3879,38 @@ def decode_audio_bytes_v500(
                 st_idx = max(0, int(round((target_st - first_pts_s) * sample_rate)))
                 ed_idx = arr.size if dur_sec is None else min(arr.size, st_idx + int(round(float(dur_sec) * sample_rate)))
                 sliced = arr[st_idx:ed_idx].astype(np.float32)
-                return sliced, (1.0 if sliced.size > 0 else 0.0)
+                if sliced.size > 0:
+                    return sliced, 1.0
         except Exception:
-            n_z = int(round((dur_sec or 1.0) * sample_rate))
-            return np.zeros((max(1, n_z),), dtype=np.float32), 0.0
+            pass
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        tmp_p = ""
+        try:
+            with tempfile.NamedTemporaryFile(suffix=f".{ext_l or 'm4s'}", delete=False) as tf:
+                tf.write(raw_bytes)
+                tmp_p = tf.name
+            cmd = [ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error"]
+            if start_sec > 0.0:
+                cmd.extend(["-ss", f"{float(start_sec):.3f}"])
+            cmd.extend(["-i", tmp_p])
+            if dur_sec is not None:
+                cmd.extend(["-t", f"{float(dur_sec):.3f}"])
+            cmd.extend(["-vn", "-ac", "1", "-ar", str(int(sample_rate)), "-f", "f32le", "pipe:1"])
+            res = subprocess.run(cmd, capture_output=True, timeout=30)
+            if res.returncode == 0 and res.stdout:
+                arr = np.frombuffer(res.stdout, dtype=np.float32).copy()
+                if arr.size > 0:
+                    return arr, 1.0
+        except Exception:
+            pass
+        finally:
+            if tmp_p:
+                try:
+                    os.unlink(tmp_p)
+                except OSError:
+                    pass
 
     n_z = int(round((dur_sec or 1.0) * sample_rate))
     return np.zeros((max(1, n_z),), dtype=np.float32), 0.0
@@ -2667,6 +3930,12 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
         training: bool = True,
         av_sync_jitter_ms: float = 240.0,
         seed: int = 500,
+        tokenizer_path: Optional[Path | str] = None,
+        charlm_path: Optional[Path | str] = None,
+        video_meta_backfill_path: Optional[Path | str] = None,
+        page_dropout_p: float = 0.55,
+        k_q: int = 8,
+        engram_prime_mod: int = ENGRAM_PRIME_MOD_V500,
     ) -> None:
         self.shards_roots = shards_roots
         self.win_sec = int(win_sec)
@@ -2676,12 +3945,24 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
         self.av_sync_jitter_ms = float(av_sync_jitter_ms) if training else 0.0
         self.seed = int(seed)
         self.records = list(split_records)
+        self.tokenizer_path = str(tokenizer_path) if tokenizer_path else None
+        self.charlm_path = str(charlm_path) if charlm_path else None
+        self.video_meta_backfill_path = str(video_meta_backfill_path) if video_meta_backfill_path else None
+        self.page_dropout_p = float(np.clip(page_dropout_p, 0.0, 1.0)) if training else 0.0
+        self.k_q = int(k_q)
+        self.engram_prime_mod = int(engram_prime_mod)
         self._idx: Optional[TarShardIndexV500] = None
+        self._backfill: Optional[Dict[str, Dict[str, Any]]] = None
 
     def _lazy_idx(self) -> TarShardIndexV500:
         if self._idx is None:
             self._idx = TarShardIndexV500(self.shards_roots)
         return self._idx
+
+    def _lazy_backfill(self) -> Dict[str, Dict[str, Any]]:
+        if self._backfill is None:
+            self._backfill = _load_video_meta_backfill_v500(self.video_meta_backfill_path)
+        return self._backfill
 
     def __len__(self) -> int:
         return len(self.records)
@@ -2690,21 +3971,26 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
         rec = self.records[idx]
         tidx = self._lazy_idx()
         bv = canonicalize_bvid(str(rec.get("video_id", "")))
-        cid = int(rec.get("cid") or 0)
+        bf = self._lazy_backfill().get(bv) or {}
+        cid = int(rec.get("cid") or bf.get("cid") or 0)
         meta = tidx.read_meta(bv, cid=cid)
-        dur = max(10.0, float(rec.get("duration") or meta.get("duration") or self.win_sec))
+        if cid <= 0:
+            cid = int(meta.get("cid") or 0)
+        dur = max(10.0, float(rec.get("duration") or bf.get("duration") or meta.get("duration") or self.win_sec))
         tier = int(rec.get("sup_tier", TIER0_CLEAN_HN))
         subkind = int(rec.get("subkind", 0))
-        up_mid = int(rec.get("up_mid") or 0)
+        up_mid = _derive_up_id_int32_v500(rec, bf)
         rng = np.random.default_rng(self.seed + idx * 31 + (os.getpid() if self.training else 0))
 
         segs_v5: List[BsbSegmentV5] = list(rec.get("bsb_segments_v5") or [])
-        if not segs_v5 and rec.get("bsb_segments_json"):
-            try:
-                raw_l = json.loads(str(rec["bsb_segments_json"]))
-                segs_v5 = [migrate_bsb_segment_v500(s, video_dur_s=dur, video_cid=cid) for s in raw_l if isinstance(s, dict)]
-            except Exception:
-                segs_v5 = []
+        if not segs_v5:
+            raw_bsb = rec.get("bsb_segments_json") or bf.get("bsb_segments_json") or meta.get("bsb_segments_json")
+            if raw_bsb:
+                try:
+                    raw_l = json.loads(str(raw_bsb))
+                    segs_v5 = [migrate_bsb_segment_v500(s, video_dur_s=dur, video_cid=cid) for s in raw_l if isinstance(s, dict)]
+                except Exception:
+                    segs_v5 = []
 
         max_st = max(0.0, dur - self.win_sec)
         sp = [s for s in segs_v5 if s.cat == 0]
@@ -2719,26 +4005,26 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
         delta_ms = float(rng.uniform(-self.av_sync_jitter_ms, self.av_sync_jitter_ms)) if (self.training and self.av_sync_jitter_ms > 0.0 and rng.random() < 0.70) else 0.0
         actual_dur = min(float(self.win_sec), max(1.0, dur - win_start))
         aud_start = max(0.0, win_start + (delta_ms / 1000.0))
-        aud_got = tidx.read_entry(bv, "audio.m4s", cid=cid)
-        aud_ext = "m4s"
-        if aud_got is None:
-            aud_got = tidx.read_entry(bv, "audio.wav", cid=cid)
-            aud_ext = "wav"
-        if aud_got is not None:
-            wav_np, is_real_aud = decode_audio_bytes_v500(
-                aud_got[1], ext=aud_ext, start_sec=aud_start, dur_sec=actual_dur, sample_rate=AUDIO_SAMPLE_RATE
-            )
-        else:
-            wav_np = np.zeros((int(round(actual_dur * AUDIO_SAMPLE_RATE)),), dtype=np.float32)
-            is_real_aud = 0.0
+        wav_np, is_real_aud = tidx.read_audio_16k(bv, cid=cid, start_sec=aud_start, dur_sec=actual_dur)
         if self.training and is_real_aud > 0.5:
             wav_np, _aug_name = apply_pre_agc_waveform_aug_v500(wav_np, rng=rng, p_clean=0.55)
         wav_np = apply_causal_agc_v500(wav_np, route_key=(bv, cid, AUDIO_SAMPLE_RATE, 1, 0, 0))
 
-        vshot_meta = meta.get("vshot_meta") or {}
+        # Resolve `vshot_meta`: record -> backfill -> tar `meta.json`
+        vshot_meta: Dict[str, Any] = {}
+        for src_vm in (
+            rec.get("vshot_meta") or rec.get("vshot_meta_json"),
+            bf.get("vshot_meta") or bf.get("vshot_meta_json"),
+            meta.get("vshot_meta") or meta.get("vshot_meta_json"),
+        ):
+            parsed = _parse_vshot_meta_v500(src_vm)
+            if parsed:
+                vshot_meta = parsed
+                break
+        vshot_img_cnt = int(rec.get("vshot_img_cnt") or bf.get("vshot_img_cnt") or meta.get("vshot_img_cnt") or 0)
         vis_dict = slice_videoshot_window(
             vshot_meta,
-            lambda si: (tidx.read_entry(bv, f"vshot.{si}.jpg", cid=cid) or (None, None))[1],
+            lambda si: tidx.read_vshot_sheet(bv, si, cid=cid),
             win_start_sec=win_start,
             win_len_sec=float(self.win_sec),
             max_frames=self.max_vis_frames,
@@ -2746,14 +4032,35 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
             entry_cid=cid,
             rng=rng,
             training=self.training,
+            k_q=self.k_q,
+            duration_sec=dur,
+            vshot_img_cnt=vshot_img_cnt,
         )
         if abs(delta_ms) > 0.0 and is_real_aud < 0.5:
             v_shift_ticks = int(round(delta_ms * TMROPE_TICK_HZ / 1000.0))
             vis_dict["vis_frame_pos"] = torch.clamp(vis_dict["vis_frame_pos"] + v_shift_ticks, min=0)
 
-        p_ids = torch.zeros((48,), dtype=torch.int32)
-        p_msk = torch.zeros((48,), dtype=torch.float32)
-        p_side = torch.zeros((48, 20), dtype=torch.float32)
+        # Anti-shortcut PageText (`title + desc + pinned`, strictly blanking `pinned` on stealth/double/TIER3)
+        lbl_u = str(rec.get("label") or bf.get("triage_label") or "").strip().upper()
+        title_s = str(rec.get("title") or bf.get("title") or meta.get("title") or "").strip()
+        desc_s = str(rec.get("desc") or rec.get("desc_snippet") or bf.get("desc_snippet") or meta.get("desc") or "").strip()
+        if lbl_u in _SPONSOR_PINNED_BLANK_LABELS or tier == TIER3_PINNED_MIL:
+            pinned_s = ""
+        else:
+            pinned_s = str(rec.get("pinned") or rec.get("pinned_text") or bf.get("pinned_text") or meta.get("pinned") or "").strip()
+        page_text = " | ".join(p for p in (title_s, desc_s[:160], pinned_s[:160]) if p)
+        if self.training and self.page_dropout_p > 0.0 and rng.random() < self.page_dropout_p:
+            page_text = ""
+
+        if page_text and self.tokenizer_path:
+            tok = _load_v500_tokenizer(self.tokenizer_path)
+            charlm = _load_v500_charlm(self.charlm_path) if self.charlm_path else None
+            p_ids, p_msk, p_side, _ = _encode_head_tail_side20_v500(page_text, 48, tok, charlm)
+        else:
+            p_ids = torch.zeros((48,), dtype=torch.int32)
+            p_msk = torch.zeros((48,), dtype=torch.float32)
+            p_side = torch.zeros((48, 20), dtype=torch.float32)
+
         blind5 = np.asarray(rec.get("blind_outer_ctx_flags", [0, 0, 0, 0, 0]), dtype=np.int32)[:5]
         return _pack_omni_item(
             win_id=f"{bv}_c{cid}_t{int(round(win_start))}",
@@ -2775,6 +4082,7 @@ class OmniWindowDatasetV500(torch.utils.data.Dataset):
             cleanlab_w=float(rec.get("cleanlab_w", 1.0)),
             is_real_aud=is_real_aud,
             av_sync_jitter_ms=delta_ms,
+            engram_prime_mod=self.engram_prime_mod,
         )
 
 
@@ -2890,6 +4198,7 @@ def collate_omni_v500(items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         ("cbm14_target", "cbm14_y"),
         ("cbm14_mask", "cbm14_w"),
         ("subkind", "hn4_subkind"),
+        ("up_mid", "up_id"),
     ]
     skip_alias = {b for _, b in alias_groups} | {"vis_pos", "aud_pos", "out_sec"}
     for k in items[0].keys():
@@ -3095,6 +4404,75 @@ def _smoke_test() -> None:
     assert ob_full_spb["vis_spatial_prior_bias"].shape == (1, 2, 8, 240)
     assert ob["ctc_buckets17_p"].shape[-1] == 17 and torch.allclose(ob["ctc_buckets17_p"].sum(-1), torch.ones(4, 750), atol=1e-4)
     assert ob["surv_hazard_y"].shape == (4, 60, 3) and ob["surv_censor_mask"].shape == (4, 60, 3) and ob["cbm14_target"].shape == (4, 14)
+    assert ob["up_id"].data_ptr() == ob["up_mid"].data_ptr()
+
+    # Wave P1-D leakage & TextCommentDatasetV500 edge-case assertions
+    base_rec = {
+        "text": "这期评测非常客观 https://example.com",
+        "view_cnt": 12000,
+        "like_cnt": 800,
+        "coin_cnt": 300,
+        "reply_cnt": 90,
+        "dm_cnt_stat": 120,
+        "duration": 720,
+        "pages_cnt": 2,
+        "desc_len": 150,
+        "desc_has_link": 0,
+        "desc_has_promo_cue": 0,
+        "is_pinned": 0,
+        "is_top": 1,
+        "is_pre_llm_comment": 0,
+        "cross_vid_exact_dup_cnt": 1,
+        "pub_lag_h": 2.5,
+        "jump_link_class": 1,
+    }
+    leak_rec = dict(base_rec)
+    leak_rec.update({
+        "bsb_segments_json": '[{"category":"sponsor","segment":[10,40]}]',
+        "bsb_full_sponsor": 1,
+        "sup_tier": 1,
+        "label": "BSB_GOLD_CONSENSUS",
+        "triage_label": "SPONSOR_PINNED_STEALTH",
+        "is_q3": 1,
+        "has_quoted_ai": 1,
+        "is_hybrid": 1,
+        "teacher_disagree": 2.5,
+        "h7_delta_t": 1.5,
+        "t_ai_s012": 3.0,
+        "t_pr_s012": 3.0,
+        "has_st": 1,
+        "is_soft_t2": 1,
+        "is_targeted_v215": 1,
+        "live_pinned_promo": 1,
+        "seed_pinned_promo": 1,
+        "is_pure_hu_vid": 1,
+        "is_ood_clean_hu": 1,
+        "hard_neg": 1,
+        "brand_cluster": "acme",
+        "brand_uf_weight": 0.2,
+        "dm_confidence": 0.99,
+        "dm_burst_cnt": 20,
+        "dm_alert_cnt": 15,
+        "dm_est_start_s": 10.0,
+        "dm_est_end_s": 40.0,
+    })
+    mf_a = extract_meta_features_v500([base_rec])
+    mf_b = extract_meta_features_v500([leak_rec])
+    for mk in ("meta_x48", "meta_m7", "meta_x20", "meta_m5", "meta_x37", "meta_m6"):
+        assert torch.equal(mf_a[mk], mf_b[mk]), f"Label/teacher leakage detected in {mk}!"
+    assert float(mf_a["meta_x48"][0, 21].item()) == 0.0 and float(mf_a["meta_x20"][0, 0].item()) == 0.0 and float(mf_a["meta_x37"][0, 3].item()) == 0.0
+
+    tds_edge = TextCommentDatasetV500([
+        {"text": "测试"},
+        {"y_ai": -1},
+        {"y_ai": 2.0, "y_pr": 2.0},
+        {"token_ids": [1, 8, 9, 2], "tok_side20": np.ones((8, 20), dtype=np.float32)},
+    ], max_len=16)
+    e0, e1, e2, e3 = tds_edge[0], tds_edge[1], tds_edge[2], tds_edge[3]
+    assert float(e0["has_pr"].item()) == 0.0
+    assert float(e1["has_ai"].item()) == 0.0 and float(e1["is_hu_clean"].item()) == 0.0
+    assert int(e2["y_ai"].item()) == 2 and int(e2["y_promo"].item()) == 2 and float(e2["has_pr"].item()) == 1.0
+    assert float(e3["tok_side20"][4:].abs().sum().item()) == 0.0
 
     dt = time.perf_counter() - t0
     print(f"[v500_firewall_and_data] SMOKE PASS in {dt:.3f}s | g0_purged={receipt['g0_post']['n_purged_total']} | omni_keys={len(ob)}")

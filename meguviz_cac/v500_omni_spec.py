@@ -92,6 +92,7 @@ AUDIO_VOD_CHUNK_MEL = 1536       # 15.36s VOD chunk
 TEMPORAL_MAX_SEC = 60
 
 # Soft-CTC OOB-safe 5,377-logit student / 17-bucket teacher simplex
+CTC_SPECIAL_PREFIX_LEN = 8       # [0..7] special tokens [PAD]..[UNK]; [8..5375] 5,368 primary Han
 CTC_VOCAB = 5_376
 V_CTC_HAN = CTC_VOCAB
 CTC_BLANK_IDX = 5_376
@@ -443,16 +444,20 @@ def validate_no_u4_codec(codec: str) -> str:
 
 
 def infer_block_id(tensor_name: str) -> int:
-    """Map canonical state_dict tensor key prefix to MGVZ12-A v2.1 block index 0..5."""
+    """Map canonical state_dict tensor key prefix to MGVZ12-A v2.1 block index 0..5.
+
+    Routes any `.lora_` parameter (including `b1_text.blocks.*.lora_a/b`) to Block 3
+    BEFORE the `b1_text.` check so Block 1 (`spine_sha256`) remains pure frozen `W_base`.
+    """
     n = tensor_name.lower()
+    if ".lora_" in n or n.startswith(("b3_omni_tmp.", "fusion.", "omni_lora.", "temporal.", "cot_", "cbm", "surv_")):
+        return 3
     if n.startswith(("b0_r0.", "rung0.", "r0.", "engram.")):
         return 0
     if n.startswith(("b1_text.", "text.", "word_emb_", "zca_", "ai_head", "pr_head", "eba_")):
         return 1
     if n.startswith(("b2_aud.", "audio.", "prosody.", "pre_l6_aud.")):
         return 2
-    if n.startswith(("b3_omni_tmp.", "fusion.", "omni_lora.", "temporal.", "cot_", "cbm", "surv_")):
-        return 3
     if n.startswith(("b4_vis.", "vision.", "ssvvp.", "pre_l6_vis.")):
         return 4
     if n.startswith(("b5_sys2.", "sys2.")):
@@ -1679,6 +1684,8 @@ def classify_v500_conv_codec(
         return "fp16"
     if "engram" in low or tuple(w.shape) == (ENGRAM_BUCKETS_V500, ENGRAM_DIM_V500):
         return "w8_cout"
+    if ".lora_a" in low or ".lora_b" in low or low.endswith(("lora_a", "lora_b")):
+        return "fp16"
     if "sys2" in low or low.startswith("b5_sys2."):
         return "fp16"
     if isinstance(mod, nn.Conv2d) and int(mod.groups) == 1:
@@ -1698,7 +1705,7 @@ def classify_v500_conv_codec(
 
 
 def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, Dict[str, Any]]:
-    """Return canonical Opt-2 LARDO plans (`ZERO U4`, `B_M1=6.0M`, `B_M4=9.0M`)."""
+    """Return canonical Opt-2 LARDO plans (`ZERO U4`, `B_M1=6.0M`, `B_M4=9.0M`, LoRA->FP16)."""
     plans: Dict[str, Dict[str, Any]] = {
         "opt2_b6m_9m": {
             "b_m1_fp16": OPT2_M1_FP16_BUDGET,
@@ -1707,6 +1714,7 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
             "default_conv_pw": "w8_cout",
             "dw_conv": "fp16",
             "engram": "w8_cout",
+            "lora": "fp16",
             "sys2": "fp16",
             "l32_max_mib": OPT2_L32_MAX_MIB,
             "d9_max_mib": OPT2_D9_MAX_MIB,
@@ -1719,6 +1727,7 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
             "default_conv_pw": "w8_cout",
             "dw_conv": "fp16",
             "engram": "w8_cout",
+            "lora": "fp16",
             "sys2": "fp16",
             "l32_max_mib": OPT2_L32_MAX_MIB,
             "d9_max_mib": OPT2_D9_MAX_MIB,
@@ -1733,7 +1742,16 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
             w = getattr(mod, "weight", None)
             if isinstance(w, torch.Tensor) and w.ndim >= 2:
                 overrides[f"{mname}.weight" if mname else "weight"] = classify_v500_conv_codec(mod, "w8", mname)
+        for pname, _p in model.named_parameters():
+            pl = pname.lower()
+            if pl.endswith((".lora_a", ".lora_b")) or ".lora_a." in pl or ".lora_b." in pl:
+                overrides[pname] = "fp16"
+        plans["opt2_b6m_9m"]["codec_overrides"] = dict(overrides)
         plans["opt2_b6m_9m"]["codec_overrides_count"] = len(overrides)
+        plans["opt2_base_w8"]["codec_overrides"] = dict(overrides)
+        plans["opt2_base_w8"]["codec_overrides_count"] = len(overrides)
+        plans["opt2_v500"]["codec_overrides"] = dict(overrides)
+        plans["opt2_v500"]["codec_overrides_count"] = len(overrides)
     return plans
 
 
@@ -2444,7 +2462,20 @@ def _self_test() -> Dict[str, Any]:
     else:
         raise AssertionError("Corrupted header CRC32C was not rejected!")
 
-    # Config presets
+    # Config presets + Wave P1-A checks (LoRA -> Block 3 & FP16, CTC_SPECIAL_PREFIX_LEN=8)
+    assert CTC_SPECIAL_PREFIX_LEN == 8
+    assert infer_block_id("b1_text.blocks.6.q_proj.weight") == 1
+    assert infer_block_id("b1_text.blocks.6.q_proj.lora_a") == 3
+    assert infer_block_id("b1_text.blocks.6.q_proj.lora_b") == 3
+    assert infer_block_id("b5_sys2.layers.0.proj.lora_a") == 3
+    _dm = nn.Module()
+    _dm.register_parameter("lora_a", nn.Parameter(torch.zeros((4, 16))))
+    _dm.register_parameter("lora_b", nn.Parameter(torch.zeros((16, 4))))
+    _root = nn.Module()
+    _root.add_module("b1_text", _dm)
+    _plans = build_v500_opt2_lardo_plans(_root)
+    assert _plans["opt2_b6m_9m"]["codec_overrides"]["b1_text.lora_a"] == "fp16"
+    assert _plans["opt2_b6m_9m"]["codec_overrides"]["b1_text.lora_b"] == "fp16"
     assert V500OmniConfig.opt2_full().dim == 384
     assert V500OmniConfig.smoke_d64().tensorleap_mode == "off"
     assert V500OmniConfig.smoke_d64()._tensorleap_mode == "off"
