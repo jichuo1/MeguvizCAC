@@ -1420,8 +1420,7 @@ class OnlineDualVisionTeacherV500:
 
         x_sig = (x * 2.0 - 1.0).to(dtype=dtype)
         sig_cfg = getattr(self._siglip_model, "config", None)
-        sig_type = str(getattr(sig_cfg, "model_type", "")).lower()
-        is_naflex_sig = ("siglip2" in sig_type) and (getattr(sig_cfg, "max_num_patches", None) is not None or "naflex" in str(self.siglip2_path or self.siglip2_id).lower())
+        is_naflex_sig = "spatial_shapes" in inspect.signature(self._siglip_model.forward).parameters
         if is_naflex_sig:
             ps = int(getattr(sig_cfg, "patch_size", 16))
             hh = max(ps, (h // ps) * ps)
