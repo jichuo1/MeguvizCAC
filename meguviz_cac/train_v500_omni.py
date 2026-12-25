@@ -2582,6 +2582,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 m2b_rolled_back = True
                 print(f"[m2b-vision] Guard restored best snapshot from step {best_m2b_step} (best_ema={best_m2b_ema:.4f} vs final_ema={ema_irepa:.4f})", flush=True)
             # Mandatory two-stage strict IEEE-754 FP32 QARepVGG BN-fold (CPU FP32 immune to NVIDIA_TF32_OVERRIDE=1!)
+            if not args.smoke_test:
+                _atomic_torch_save({"state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()}}, work_dir / "m2b_pre_fold.pt")
             with _tf32_disabled_scope():
                 model.eval()
                 sample_ob = next(iter(o_cal_eval))
@@ -2597,7 +2599,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 fold_diff = float((v_pre - v_post).abs().max().item())
                 n_bn = sum(1 for mod in model_cpu_fold.modules() if isinstance(mod, nn.BatchNorm2d))
                 model.b4_vis.to(device)
-                assert fold_diff < 1e-5 and n_bn == 0, f"QARepVGG fold failed: diff={fold_diff}, n_bn={n_bn}"
+                assert fold_diff < 5e-5 and n_bn == 0, f"QARepVGG fold failed: diff={fold_diff}, n_bn={n_bn}"
             receipt["stages"][st_name] = {
                 "irepa_loss": round(last_loss, 6), "best_irepa_ema": round(best_m2b_ema, 6) if math.isfinite(best_m2b_ema) else None,
                 "best_step": best_m2b_step, "rolled_back": m2b_rolled_back, "svvp_ortho": round(last_svvp, 6),

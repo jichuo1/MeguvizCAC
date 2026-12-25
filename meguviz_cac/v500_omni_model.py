@@ -1456,21 +1456,21 @@ class QARepVggBlockV500(nn.Module):
             return
         with torch.no_grad():
             bn = self.post_add_bn
-            var_f = bn.running_var.float()
+            var_f = bn.running_var.double()
             std = torch.sqrt(var_f + max(float(bn.eps), FP16_LN_EPS_TRUNK))
-            g = bn.weight.float() / std
-            b_shift = bn.bias.float() - bn.running_mean.float() * g
+            g = bn.weight.double() / std
+            b_shift = bn.bias.double() - bn.running_mean.double() * g
 
             dw_f, pw_f = self._build_fused_modules()
             dw_f.to(device=self.dw.weight.device, dtype=self.dw.weight.dtype)
             pw_f.to(device=self.pw_mix.weight.device, dtype=self.pw_mix.weight.dtype)
-            # Fold BN strictly into DW & PW while keeping dense 1x1 identity scale unfused!
-            dw_f.weight.copy_(self.dw.weight.float() * g.view(-1, 1, 1, 1))
+            # Fold BN strictly in FP64 into DW & PW while keeping dense 1x1 identity scale unfused!
+            dw_f.weight.copy_((self.dw.weight.double() * g.view(-1, 1, 1, 1)).to(dw_f.weight.dtype))
             dw_f.bias.copy_(torch.zeros_like(dw_f.bias))
-            pw_f.weight.copy_(self.pw_mix.weight.float() * g.view(-1, 1, 1, 1))
-            pw_f.bias.copy_(b_shift)
+            pw_f.weight.copy_((self.pw_mix.weight.double() * g.view(-1, 1, 1, 1)).to(pw_f.weight.dtype))
+            pw_f.bias.copy_(b_shift.to(pw_f.bias.dtype))
             # Fold BN gain into unfused identity residual scale (Bench 21b 4.05x cleaner!)
-            self.id_scale.copy_((self.id_scale.float() * g.view(1, -1, 1, 1)).to(self.id_scale.dtype))
+            self.id_scale.copy_((self.id_scale.double() * g.view(1, -1, 1, 1)).to(self.id_scale.dtype))
 
         self.fused_dw = dw_f
         self.fused_pw = pw_f
