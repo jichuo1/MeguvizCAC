@@ -1350,7 +1350,11 @@ class OnlineDualVisionTeacherV500:
             rm = timm.create_model("naflexvit_so400m_patch16_radio_v4.c_radio", pretrained=False)
             rm.load_state_dict(load_file(str(self.radio_path), device="cpu"), strict=False)
         elif self.radio_path is not None and self.radio_path.is_dir():
-            rm = timm.create_model(self.radio_id, pretrained=False)
+            arch_name = self.radio_id.split("/")[-1] if self.radio_id.startswith("hf-hub:") else self.radio_id
+            try:
+                rm = timm.create_model(arch_name, pretrained=False, dynamic_img_size=True)
+            except TypeError:
+                rm = timm.create_model(arch_name, pretrained=False)
             st_cands = sorted(self.radio_path.glob("*.safetensors"))
             if not st_cands:
                 raise FileNotFoundError(f"No .safetensors found in radio_path={self.radio_path}")
@@ -1415,7 +1419,24 @@ class OnlineDualVisionTeacherV500:
             radio_sp = F.adaptive_avg_pool2d(rf.float(), (hp, wp)).flatten(2).transpose(1, 2)
 
         x_sig = (x * 2.0 - 1.0).to(dtype=dtype)
-        so = self._siglip_model(pixel_values=x_sig)
+        sig_cfg = getattr(self._siglip_model, "config", None)
+        sig_type = str(getattr(sig_cfg, "model_type", "")).lower()
+        is_naflex_sig = ("siglip2" in sig_type) and (getattr(sig_cfg, "max_num_patches", None) is not None or "naflex" in str(self.siglip2_path or self.siglip2_id).lower())
+        if is_naflex_sig:
+            ps = int(getattr(sig_cfg, "patch_size", 16))
+            hh = max(ps, (h // ps) * ps)
+            ww = max(ps, (w // ps) * ps)
+            xs_p = F.interpolate(x_sig.float(), size=(hh, ww), mode="bilinear", align_corners=False).to(dtype=dtype)
+            ph, pw_ = hh // ps, ww // ps
+            patches = xs_p.unfold(2, ps, ps).unfold(3, ps, ps).permute(0, 2, 3, 1, 4, 5).reshape(bv, ph * pw_, 3 * ps * ps)
+            pmask = torch.ones((bv, ph * pw_), device=self.device, dtype=torch.long)
+            sshapes = torch.tensor([[ph, pw_]] * bv, device=self.device, dtype=torch.long)
+            so = self._siglip_model(pixel_values=patches, pixel_attention_mask=pmask, spatial_shapes=sshapes)
+        else:
+            try:
+                so = self._siglip_model(pixel_values=x_sig, interpolate_pos_encoding=True)
+            except TypeError:
+                so = self._siglip_model(pixel_values=x_sig)
         s_hs = so.last_hidden_state if hasattr(so, "last_hidden_state") else so[0]
         if int(s_hs.shape[1]) > hp * wp:
             s_hs = s_hs[:, -hp * wp :, :]
@@ -2023,8 +2044,9 @@ class TeacherCacheReaderV500:
 
     def _collect_window_parts(self, window_id: str) -> Dict[str, np.ndarray]:
         assert self.cache_dir is not None
-        safe_key = hashlib.sha256(str(window_id).encode("utf-8")).hexdigest()[:24]
-        plain_ok = ("/" not in str(window_id)) and ("\\" not in str(window_id)) and (".." not in str(window_id))
+        wid_str = str(window_id)
+        base_wid = re.sub(r"(?:_c\d+)?_(?:t|w)\d+$", "", wid_str)
+        cand_ids = [wid_str] if (not base_wid or base_wid == wid_str) else [wid_str, base_wid]
         search_dirs: List[Path] = [self.cache_dir]
         for sub in self._MODE_CACHE_SUBDIRS:
             sd = self.cache_dir / sub
@@ -2035,9 +2057,13 @@ class TeacherCacheReaderV500:
         cbm_votes: List[np.ndarray] = []
         found_any = False
         for d in search_dirs:
-            cand_paths: List[Path] = [d / f"{safe_key}.mvzt", d / f"{safe_key}.npz"]
-            if plain_ok:
-                cand_paths.extend([d / f"{window_id}.mvzt", d / f"{window_id}.npz"])
+            cand_paths: List[Path] = []
+            for cid_s in cand_ids:
+                sk = hashlib.sha256(cid_s.encode("utf-8")).hexdigest()[:24]
+                cand_paths.extend([d / f"{sk}.mvzt", d / f"{sk}.npz"])
+                plain_ok = ("/" not in cid_s) and ("\\" not in cid_s) and (".." not in cid_s)
+                if plain_ok:
+                    cand_paths.extend([d / f"{cid_s}.mvzt", d / f"{cid_s}.npz"])
             for cp in cand_paths:
                 if not cp.is_file():
                     continue
@@ -2052,7 +2078,7 @@ class TeacherCacheReaderV500:
 
         if not found_any:
             raise FileNotFoundError(
-                f"Missing verified teacher shard for window_id={window_id} in {self.cache_dir} (flat + mode subdirs)"
+                f"Missing verified teacher shard for window_id={window_id} (base={base_wid}) in {self.cache_dir} (flat + mode subdirs)"
             )
         if cbm_votes:
             cbm_med = np.median(np.stack(cbm_votes, axis=0), axis=0)
@@ -2067,10 +2093,14 @@ class TeacherCacheReaderV500:
 
     def _load_window_real(self, window_id: str, t12: int) -> Dict[str, np.ndarray]:
         assert self.cache_dir is not None
-        safe_key = hashlib.sha256(str(window_id).encode("utf-8")).hexdigest()[:24]
-        if safe_key not in self._shard_cache:
-            self._shard_cache[safe_key] = self._collect_window_parts(window_id)
-        raw = self._shard_cache[safe_key]
+        wid_str = str(window_id)
+        base_wid = re.sub(r"(?:_c\d+)?_(?:t|w)\d+$", "", wid_str)
+        cache_key = hashlib.sha256((base_wid or wid_str).encode("utf-8")).hexdigest()[:24]
+        if cache_key not in self._shard_cache:
+            if len(self._shard_cache) >= 2048:
+                self._shard_cache.pop(next(iter(self._shard_cache)))
+            self._shard_cache[cache_key] = self._collect_window_parts(window_id)
+        raw = self._shard_cache[cache_key]
         for req_k in ("aut_feat", "ctc_top14_ids", "ctc_buckets17_p"):
             if req_k not in raw:
                 raise FileNotFoundError(
@@ -2587,6 +2617,11 @@ def _execute_offline_mode_shards(
 
     def _extract_fn(mdir: Path, _env: Dict[str, str]) -> Dict[str, Any]:
         nonlocal n_written
+        def _unwrap_audio_16k(raw_res: Any) -> np.ndarray:
+            if isinstance(raw_res, tuple) and len(raw_res) >= 1:
+                raw_res = raw_res[0]
+            return np.asarray(raw_res, dtype=np.float32).reshape(-1)
+
         if mode == "m2a-qwen3asr":
             if not hasattr(tar_idx, "read_audio_16k"):
                 raise RuntimeError("TarShardIndexV500.read_audio_16k is required for m2a-qwen3asr")
@@ -2605,47 +2640,71 @@ def _execute_offline_mode_shards(
                 vad_sess = ort.InferenceSession(str(vad_model_path), providers=["CPUExecutionProvider"])
             ced_local = CedBaseLocalV500().to(device).eval()
 
-            # Pass 1: bounded streaming calibration reservoir (`<= 256` windows -> `< 200 MB` RAM, NO full-corpus list!)
-            reservoir_rows: List[np.ndarray] = []
-            d_in_seen = 0
-            n_res_wins = min(256, len(matched))
-            for rec in matched[:n_res_wins]:
-                wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
-                bvid = str(rec.get("bvid") or wid)
-                cid = int(rec.get("cid") or 0)
-                wav_np = np.asarray(tar_idx.read_audio_16k(bvid, cid=cid), dtype=np.float32)
-                inputs = proc(audios=wav_np, sampling_rate=AUDIO_SAMPLE_RATE, return_tensors="pt")
+            def _qwen_audio_hidden(wav_1d: np.ndarray) -> np.ndarray:
+                inputs = proc(audios=wav_1d, sampling_rate=AUDIO_SAMPLE_RATE, return_tensors="pt")
                 inputs = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
                 with torch.no_grad():
-                    out_h = tea_m(**inputs)
+                    if hasattr(tea_m, "audio_tower") and "input_features" in inputs:
+                        inp_f = inputs["input_features"].to(dtype=next(tea_m.audio_tower.parameters()).dtype)
+                        out_h = tea_m.audio_tower(inp_f)
+                    elif hasattr(tea_m, "thinker") and hasattr(tea_m.thinker, "audio_tower") and "input_features" in inputs:
+                        inp_f = inputs["input_features"].to(dtype=next(tea_m.thinker.audio_tower.parameters()).dtype)
+                        out_h = tea_m.thinker.audio_tower(inp_f)
+                    else:
+                        out_h = tea_m(**inputs)
                     hs = out_h.last_hidden_state if hasattr(out_h, "last_hidden_state") else out_h[0]
+                    if hs.ndim == 2:
+                        hs = hs.unsqueeze(0)
                     hs_12 = F.interpolate(hs.float().transpose(1, 2), size=750, mode="linear", align_corners=False).transpose(1, 2)[0]
-                    hs_np = hs_12.cpu().numpy().astype(np.float32)
-                d_in_seen = int(hs_np.shape[-1])
-                reservoir_rows.append(hs_np[::12])
-                del hs_np, wav_np
-            if not reservoir_rows:
-                return {"n_written": 0, "pca_dim": 512, "vad_mode": "none"}
-            pca = VariancePreservingPcaCodecV500(in_dim=d_in_seen, out_dim=512)
-            pca_stats = pca.fit(np.concatenate(reservoir_rows, axis=0))
-            reservoir_rows.clear()
-            np.savez(out_dir / "aut_pca512_codec.npz", mean=pca.mean, proj=pca.proj, scale=pca.scale)
+                    return hs_12.cpu().numpy().astype(np.float32)
 
-            # Pass 2: O(1) host-RAM streaming extraction (1 window in memory at a time!)
+            pca_path = out_dir / "aut_pca512_codec.npz"
+            if pca_path.is_file():
+                with np.load(pca_path, allow_pickle=False) as pz:
+                    pca = VariancePreservingPcaCodecV500(in_dim=int(pz["mean"].shape[-1]), out_dim=int(pz["proj"].shape[-1]))
+                    pca.mean = np.asarray(pz["mean"], dtype=np.float32)
+                    pca.proj = np.asarray(pz["proj"], dtype=np.float32)
+                    pca.scale = np.asarray(pz["scale"], dtype=np.float32)
+                    pca_stats = {"resumed_codec": True}
+            else:
+                # Pass 1: bounded streaming calibration reservoir (`<= 256` windows -> `< 200 MB` RAM, NO full-corpus list!)
+                reservoir_rows: List[np.ndarray] = []
+                d_in_seen = 0
+                n_res_wins = min(256, len(matched))
+                for r_idx, rec in enumerate(matched[:n_res_wins], 1):
+                    wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
+                    bvid = str(rec.get("bvid") or wid)
+                    cid = int(rec.get("cid") or 0)
+                    wav_np = _unwrap_audio_16k(tar_idx.read_audio_16k(bvid, cid=cid))
+                    hs_np = _qwen_audio_hidden(wav_np)
+                    d_in_seen = int(hs_np.shape[-1])
+                    reservoir_rows.append(hs_np[::12])
+                    del hs_np, wav_np
+                    if r_idx % 64 == 0 or r_idx == n_res_wins:
+                        print(f"[m2a-qwen3asr] PCA reservoir {r_idx}/{n_res_wins} (d_in={d_in_seen})", flush=True)
+                if not reservoir_rows:
+                    return {"n_written": 0, "pca_dim": 512, "vad_mode": "none"}
+                pca = VariancePreservingPcaCodecV500(in_dim=d_in_seen, out_dim=512)
+                pca_stats = pca.fit(np.concatenate(reservoir_rows, axis=0))
+                reservoir_rows.clear()
+                np.savez(pca_path, mean=pca.mean, proj=pca.proj, scale=pca.scale)
+
+            # Pass 2: O(1) host-RAM streaming extraction (shard-resumable + live progress!)
             vad_mode = "firered_vad_onnx" if vad_sess is not None else "ced_local_fallback"
-            for rec in matched:
+            t_p2 = time.perf_counter()
+            n_skipped = 0
+            for idx_m, rec in enumerate(matched, 1):
                 wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
                 bvid = str(rec.get("bvid") or wid)
                 cid = int(rec.get("cid") or 0)
                 safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
-                wav_np = np.asarray(tar_idx.read_audio_16k(bvid, cid=cid), dtype=np.float32)
-                inputs = proc(audios=wav_np, sampling_rate=AUDIO_SAMPLE_RATE, return_tensors="pt")
-                inputs = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
-                with torch.no_grad():
-                    out_h = tea_m(**inputs)
-                    hs = out_h.last_hidden_state if hasattr(out_h, "last_hidden_state") else out_h[0]
-                    hs_12 = F.interpolate(hs.float().transpose(1, 2), size=750, mode="linear", align_corners=False).transpose(1, 2)[0]
-                    hs_np = hs_12.cpu().numpy().astype(np.float32)
+                shard_p = out_dir / f"{safe_key}.mvzt"
+                if shard_p.is_file() and shard_p.stat().st_size > 40:
+                    n_written += 1
+                    n_skipped += 1
+                    continue
+                wav_np = _unwrap_audio_16k(tar_idx.read_audio_16k(bvid, cid=cid))
+                hs_np = _qwen_audio_hidden(wav_np)
                 aut_i8 = pca.encode_int8(hs_np)
                 aut_f16 = pca.decode_float32(aut_i8).astype(np.float16)
                 if vad_sess is not None:
@@ -2668,13 +2727,19 @@ def _execute_offline_mode_shards(
                     vad_p = np.stack([p_sp, p_sg, p_mu], axis=-1)
                     vad_p /= np.maximum(vad_p.sum(axis=-1, keepdims=True), 1e-6)
                 NvmeTeacherShardStoreV500.write_shard(
-                    out_dir / f"{safe_key}.mvzt",
+                    shard_p,
                     {"aut_feat": aut_f16, "aut_pca512_i8": aut_i8, "vad_probs3": vad_p.astype(np.float32)},
                     t12=750,
                 )
                 n_written += 1
                 del hs_np, wav_np
-            return {"n_written": n_written, "pca_dim": pca.out_dim, "pca_stats": pca_stats, "vad_mode": vad_mode}
+                if idx_m % 100 == 0 or idx_m == len(matched):
+                    dt = max(1e-3, time.perf_counter() - t_p2)
+                    done_new = max(1, n_written - n_skipped)
+                    rate = done_new / dt
+                    rem_m = max(0, len(matched) - idx_m) / max(rate, 1e-3) / 60.0
+                    print(f"[m2a-qwen3asr] {idx_m}/{len(matched)} (new={done_new}, skip={n_skipped}) | {rate:.1f} vid/s | ETA={rem_m:.1f}m", flush=True)
+            return {"n_written": n_written, "n_skipped": n_skipped, "pca_dim": pca.out_dim, "pca_stats": pca_stats, "vad_mode": vad_mode}
 
         if mode == "m2a-firered":
             if not str(mdir).lower().endswith(".safetensors"):
@@ -2743,12 +2808,19 @@ def _execute_offline_mode_shards(
                         return F.linear(hs.float(), ctc_w_d, ctc_b_d)[0].cpu()
                 enc_runner = _builtin_fr_runner
 
-            for rec in matched:
+            t_fr = time.perf_counter()
+            n_fr_skip = 0
+            for idx_fr, rec in enumerate(matched, 1):
                 wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
                 bvid = str(rec.get("bvid") or wid)
                 cid = int(rec.get("cid") or 0)
                 safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
-                wav_np = np.asarray(tar_idx.read_audio_16k(bvid, cid=cid), dtype=np.float32)
+                shard_p = out_dir / f"{safe_key}.mvzt"
+                if shard_p.is_file() and shard_p.stat().st_size > 40:
+                    n_written += 1
+                    n_fr_skip += 1
+                    continue
+                wav_np = _unwrap_audio_16k(tar_idx.read_audio_16k(bvid, cid=cid))
                 n_a = int(M2A_SEG_A_SEC[1] * AUDIO_SAMPLE_RATE)
                 n_b0 = int(M2A_SEG_B_SEC[0] * AUDIO_SAMPLE_RATE)
                 n_b1 = int(M2A_SEG_B_SEC[1] * AUDIO_SAMPLE_RATE)
@@ -2773,7 +2845,7 @@ def _execute_offline_mode_shards(
                     audio_idx_sha256=hashlib.sha256(wav_np.tobytes()[:4096]).hexdigest(),
                 )
                 NvmeTeacherShardStoreV500.write_shard(
-                    out_dir / f"{safe_key}.mvzt",
+                    shard_p,
                     {
                         "ctc_top14_ids": baked["top14_ids"],
                         "ctc_buckets17_p": baked["buckets17_p"],
@@ -2782,7 +2854,13 @@ def _execute_offline_mode_shards(
                     t12=750,
                 )
                 n_written += 1
-            return {"n_written": n_written, "ctc_weight_rows": v_tea}
+                if idx_fr % 100 == 0 or idx_fr == len(matched):
+                    dt = max(1e-3, time.perf_counter() - t_fr)
+                    done_new = max(1, n_written - n_fr_skip)
+                    rate = done_new / dt
+                    rem_m = max(0, len(matched) - idx_fr) / max(rate, 1e-3) / 60.0
+                    print(f"[m2a-firered] {idx_fr}/{len(matched)} (new={done_new}, skip={n_fr_skip}) | {rate:.1f} vid/s | ETA={rem_m:.1f}m", flush=True)
+            return {"n_written": n_written, "n_skipped": n_fr_skip, "ctc_weight_rows": v_tea}
 
         if mode == "m0-ocr":
             if not hasattr(tar_idx, "read_native_frames"):
@@ -2817,7 +2895,8 @@ def _execute_offline_mode_shards(
                 ocr_eng = RapidOCR(**r_kw)
             else:
                 ocr_eng = RapidOCR()
-            for rec in matched:
+            t_ocr = time.perf_counter()
+            for idx_o, rec in enumerate(matched, 1):
                 wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
                 bvid = str(rec.get("bvid") or wid)
                 cid = int(rec.get("cid") or 0)
@@ -2851,6 +2930,11 @@ def _execute_offline_mode_shards(
                             "text_scrubbed": scrub_pii_text_v500(txt),
                         })
                 n_written += 1
+                if idx_o % 200 == 0 or idx_o == len(matched):
+                    dt = max(1e-3, time.perf_counter() - t_ocr)
+                    rate = idx_o / dt
+                    rem_m = max(0, len(matched) - idx_o) / max(rate, 1e-3) / 60.0
+                    print(f"[m0-ocr] {idx_o}/{len(matched)} | lines={len(ocr_lines_out)} | {rate:.1f} vid/s | ETA={rem_m:.1f}m", flush=True)
             jsonl_p = out_dir / "ocr_lines.jsonl"
             tmp_j = jsonl_p.with_suffix(".jsonl.tmp")
             tmp_j.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in ocr_lines_out), encoding="utf-8")
@@ -2885,11 +2969,58 @@ def _execute_offline_mode_shards(
         )
         sp = SamplingParams(temperature=0.0, max_tokens=256)
         cbm_schema_str = ",".join(CBM_V5_14D)
-        for rec in matched:
+        vllm_bs = max(1, int(os.environ.get("V500_VLLM_BATCH", "24")))
+        t_m3 = time.perf_counter()
+        n_m3_skip = 0
+        pending_meta: List[Tuple[str, Path]] = []
+        pending_reqs: List[Dict[str, Any]] = []
+
+        def _flush_m3_batch() -> None:
+            nonlocal n_written
+            if not pending_reqs:
+                return
+            gen_outs = llm.generate(pending_reqs, sp)
+            for (wid_i, spath_i), g_item in zip(pending_meta, gen_outs):
+                raw_txt = g_item.outputs[0].text if (g_item and g_item.outputs) else ""
+                cleaned, _n_sc = cot_factory.sanitize_cot_text(raw_txt)
+                cbm_vec = np.zeros((len(CBM_V5_14D),), dtype=np.float32)
+                j_st = cleaned.find("{")
+                j_ed = cleaned.rfind("}")
+                if 0 <= j_st < j_ed:
+                    try:
+                        parsed = json.loads(cleaned[j_st : j_ed + 1])
+                        raw_c = parsed.get("cbm14") if isinstance(parsed, Mapping) else None
+                        if isinstance(raw_c, list) and len(raw_c) == len(CBM_V5_14D):
+                            cbm_vec = np.asarray([float(v) for v in raw_c], dtype=np.float32)
+                    except Exception:
+                        pass
+                tok_in = emb_tok(cleaned or "empty", return_tensors="pt", truncation=True, max_length=512).to(emb_dev)
+                with torch.no_grad():
+                    eo = emb_mod(**tok_in)
+                    ehs = eo.last_hidden_state.float()
+                    am = tok_in["attention_mask"].float().unsqueeze(-1)
+                    pooled = (ehs * am).sum(dim=1) / am.sum(dim=1).clamp_min(1.0)
+                emb = _project_semantic_emb_256(pooled[0].cpu().numpy())
+                cbm = enforce_cbm14_constraints_v500(cbm_vec)
+                NvmeTeacherShardStoreV500.write_shard(
+                    spath_i,
+                    {slot_key: emb, "cbm14_teacher_logits": cbm},
+                    t12=750,
+                )
+                n_written += 1
+            pending_meta.clear()
+            pending_reqs.clear()
+
+        for idx_3, rec in enumerate(matched, 1):
             wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
             bvid = str(rec.get("bvid") or wid)
             cid = int(rec.get("cid") or 0)
             safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
+            shard_p = out_dir / f"{safe_key}.mvzt"
+            if shard_p.is_file() and shard_p.stat().st_size > 40:
+                n_written += 1
+                n_m3_skip += 1
+                continue
             pkt = build_blind_window_packet_v500(rec, window_id=wid, asr_text=str(rec.get("asr_text", "")))
             prompt = (
                 f"Analyze blindly for sponsored content and return JSON {{\"cbm14\":[14 floats for {cbm_schema_str}],\"rationale\":\"...\"}}. "
@@ -2903,42 +3034,25 @@ def _execute_offline_mode_shards(
                 if pil_frames:
                     mm_data["image"] = pil_frames
             if mode in ("m3-omni", "m3-omni-thinking", "m3-gemma4") and hasattr(tar_idx, "read_audio_16k"):
-                wav_np = np.asarray(tar_idx.read_audio_16k(bvid, cid=cid), dtype=np.float32)
+                wav_np = _unwrap_audio_16k(tar_idx.read_audio_16k(bvid, cid=cid))
                 if mode == "m3-gemma4":
                     wav_np = wav_np[: 30 * AUDIO_SAMPLE_RATE]
                 mm_data["audio"] = [(wav_np, AUDIO_SAMPLE_RATE)]
             req_obj: Dict[str, Any] = {"prompt": prompt}
             if mm_data:
                 req_obj["multi_modal_data"] = mm_data
-            gen_out = llm.generate([req_obj], sp)
-            raw_txt = gen_out[0].outputs[0].text if gen_out and gen_out[0].outputs else ""
-            cleaned, _n_sc = cot_factory.sanitize_cot_text(raw_txt)
-            cbm_vec = np.zeros((len(CBM_V5_14D),), dtype=np.float32)
-            j_st = cleaned.find("{")
-            j_ed = cleaned.rfind("}")
-            if 0 <= j_st < j_ed:
-                try:
-                    parsed = json.loads(cleaned[j_st : j_ed + 1])
-                    raw_c = parsed.get("cbm14") if isinstance(parsed, Mapping) else None
-                    if isinstance(raw_c, list) and len(raw_c) == len(CBM_V5_14D):
-                        cbm_vec = np.asarray([float(v) for v in raw_c], dtype=np.float32)
-                except Exception:
-                    pass
-            tok_in = emb_tok(cleaned or "empty", return_tensors="pt", truncation=True, max_length=512).to(emb_dev)
-            with torch.no_grad():
-                eo = emb_mod(**tok_in)
-                ehs = eo.last_hidden_state.float()
-                am = tok_in["attention_mask"].float().unsqueeze(-1)
-                pooled = (ehs * am).sum(dim=1) / am.sum(dim=1).clamp_min(1.0)
-            emb = _project_semantic_emb_256(pooled[0].cpu().numpy())
-            cbm = enforce_cbm14_constraints_v500(cbm_vec)
-            NvmeTeacherShardStoreV500.write_shard(
-                out_dir / f"{safe_key}.mvzt",
-                {slot_key: emb, "cbm14_teacher_logits": cbm},
-                t12=750,
-            )
-            n_written += 1
-        return {"n_written": n_written, "cot_slot": slot_key}
+            pending_meta.append((wid, shard_p))
+            pending_reqs.append(req_obj)
+            if len(pending_reqs) >= vllm_bs or idx_3 == len(matched):
+                _flush_m3_batch()
+                if (idx_3 % max(vllm_bs * 4, 96) < vllm_bs) or idx_3 == len(matched):
+                    dt = max(1e-3, time.perf_counter() - t_m3)
+                    done_new = max(1, n_written - n_m3_skip)
+                    rate = done_new / dt
+                    rem_m = max(0, len(matched) - idx_3) / max(rate, 1e-3) / 60.0
+                    print(f"[{mode}] {idx_3}/{len(matched)} (new={done_new}, skip={n_m3_skip}) | {rate:.2f} vid/s | ETA={rem_m:.1f}m", flush=True)
+        _flush_m3_batch()
+        return {"n_written": n_written, "n_skipped": n_m3_skip, "cot_slot": slot_key}
 
     try:
         rcpt = ws.run_sequential_slot(mode, model_path, _extract_fn, cleanup_model_dir=False, fp32_extract=True)

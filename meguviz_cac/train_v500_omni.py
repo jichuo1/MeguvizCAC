@@ -2243,6 +2243,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             model.train()
             mlm_proj.train()
             last_mlm = 0.0
+            t_st0 = time.perf_counter()
+            log_every = max(1, min(50, n_steps // 10))
             for s in range(1, n_steps + 1):
                 _set_optimizer_lr_ratio(opt, wsd.lr_at(s) / max(args.lr, 1e-12))
                 opt.zero_grad(set_to_none=True)
@@ -2252,6 +2254,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 (scaler.scale(loss) if scaler else loss).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
                 last_mlm = float(loss.detach().item())
+                if (not args.smoke_test) and (s == 1 or s % log_every == 0 or s == n_steps):
+                    dt = max(1e-3, time.perf_counter() - t_st0)
+                    sps = s / dt
+                    eta_m = (n_steps - s) / max(sps, 1e-6) / 60.0
+                    vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
+                    print(f"[stage0-pretrain] step {s}/{n_steps} | mlm={last_mlm:.4f} | lr={wsd.lr_at(s):.2e} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
             spine_sha = _state_dict_prefix_sha256(model, ("b0_r0", "b1_text"), exclude_substrings=(".lora_",))
             ckpt_mgr.save_async(model, opt, {"step": n_steps, "branch_id": "plateau", "spine_sha256": spine_sha, "min_save_step": min_save_step}, sync=args.smoke_test)
             receipt["stages"][st_name] = {"e1_non_id_rate": round(e1_rate, 4), "mmbert_init": mmbert_info, "opt": opt_info, "wwm_mlm_loss": round(last_mlm, 6)}
@@ -2265,6 +2273,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             pauc_bank_buf: List[torch.Tensor] = []
             model.train()
             last_m_t: Dict[str, float] = {}
+            t_m1 = time.perf_counter()
+            log_every = max(1, min(50, n_steps // 10))
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
                 tb = t_train_cyc.next_batch()
@@ -2306,12 +2316,20 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         pauc_bank_buf.append(out["z_ai"][hn_m].detach())
                         if len(pauc_bank_buf) > 16:
                             pauc_bank_buf.pop(0)
+                if (not args.smoke_test) and (s == 1 or s % log_every == 0 or s == n_steps):
+                    dt = max(1e-3, time.perf_counter() - t_m1)
+                    sps = s / dt
+                    eta_m = (n_steps - s) / max(sps, 1e-6) / 60.0
+                    vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
+                    print(f"[m1-text] step {s}/{n_steps} | loss={float(loss.detach().item()):.4f} | best_sel={best_sel:.4f} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
                 if s >= min_save_step and (s % eval_every == 0 or s == n_steps):
                     cur_sel = _eval_text_fit_sel(model, t_cal_eval, device)
                     if cur_sel > best_sel:
                         best_sel = cur_sel
                         best_step = s
                         snap_pool.save_into(0, model, tag="m1_best", step=s, score=cur_sel)
+                    if not args.smoke_test:
+                        print(f"[m1-text:eval@{s}] cur_sel={cur_sel:.5f} best_sel={best_sel:.5f} (step {best_step})", flush=True)
             if snap_pool.valid_indices():
                 snap_pool.save_into(1, model, tag="m1_tail", step=n_steps, score=best_sel)
                 snap_pool.apply_soup(model, [(0, 0.6), (1, 0.4)], only_trainable=True)
@@ -2344,6 +2362,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             model.train()
             aut_proj.train()
             last_kl, last_aut, last_vad = 0.0, 0.0, 0.0
+            t_m2a = time.perf_counter()
+            log_every = max(1, min(50, n_steps // 10))
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
                 ob = o_train_cyc.next_batch()
@@ -2410,6 +2430,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 last_kl = float(loss_kl.detach().item())
                 last_aut = float(loss_aut.detach().item())
                 last_vad = float(loss_vad.detach().item())
+                if (not args.smoke_test) and (s == 1 or s % log_every == 0 or s == n_steps):
+                    dt = max(1e-3, time.perf_counter() - t_m2a)
+                    sps = s / dt
+                    eta_m = (n_steps - s) / max(sps, 1e-6) / 60.0
+                    vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
+                    print(f"[m2a-audio] step {s}/{n_steps} | ctc_kl={last_kl:.4f} aut={last_aut:.4f} vad={last_vad:.4f} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
             receipt["stages"][st_name] = {
                 "soft_ctc_rb_kl": round(last_kl, 6), "aut_loss": round(last_aut, 6), "vad_kl": round(last_vad, 6),
                 "opt": opt_info, "plan_tp": plan_m2a["tp"], "dead_init": _check_dead_init_v500(model, ("b2_aud",)),
@@ -2435,6 +2461,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             irepa_radio_proj.train()
             irepa_siglip_proj.train()
             last_loss, last_svvp = 0.0, 0.0
+            t_m2b = time.perf_counter()
+            log_every = max(1, min(50, n_steps // 10))
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
                 ob = o_train_cyc.next_batch()
@@ -2477,6 +2505,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
                 last_loss = float(loss_v.detach().item())
                 last_svvp = float(l_svvp.detach().item())
+                if (not args.smoke_test) and (s == 1 or s % log_every == 0 or s == n_steps):
+                    dt = max(1e-3, time.perf_counter() - t_m2b)
+                    sps = s / dt
+                    eta_m = (n_steps - s) / max(sps, 1e-6) / 60.0
+                    vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
+                    print(f"[m2b-vision] step {s}/{n_steps} | irepa={last_loss:.4f} svvp={last_svvp:.4f} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
             # Mandatory two-stage FP32 QARepVGG BN-fold under NVIDIA_TF32_OVERRIDE=0
             with _tf32_disabled_scope():
                 model.eval()
@@ -2524,6 +2558,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             model.train()
             cot_proj.train()
             last_m_o: Dict[str, float] = {}
+            t_m3a = time.perf_counter()
+            log_every = max(1, min(50, n_steps // 10))
             for s in range(1, n_steps + 1):
                 opt.zero_grad(set_to_none=True)
                 ob = o_train_cyc.next_batch()
@@ -2563,12 +2599,20 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         last_m_o["l_cot"] = float(l_cot.detach().item())
                 (scaler.scale(loss) if scaler else loss).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler)
+                if (not args.smoke_test) and (s == 1 or s % log_every == 0 or s == n_steps):
+                    dt = max(1e-3, time.perf_counter() - t_m3a)
+                    sps = s / dt
+                    eta_m = (n_steps - s) / max(sps, 1e-6) / 60.0
+                    vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
+                    print(f"[m3a-omni] step {s}/{n_steps} | loss={float(loss.detach().item()):.4f} | best_sel={m3a_best_sel:.4f} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
                 if s >= min_save_step and (s % eval_every == 0 or s == n_steps):
                     cur_o_sel = _eval_omni_fit_sel(model, o_cal_eval, device)
                     if cur_o_sel > m3a_best_sel:
                         m3a_best_sel = cur_o_sel
                         m3a_best_step = s
                         snap_m3a.save_into(0, model, tag="m3a_best", step=s, score=cur_o_sel)
+                    if not args.smoke_test:
+                        print(f"[m3a-omni:eval@{s}] cur_sel={cur_o_sel:.5f} best_sel={m3a_best_sel:.5f} (step {m3a_best_step})", flush=True)
             if snap_m3a.valid_indices():
                 snap_m3a.save_into(1, model, tag="m3a_tail", step=n_steps, score=m3a_best_sel)
                 snap_m3a.apply_soup(model, [(0, 0.6), (1, 0.4)], only_trainable=True)
@@ -2729,7 +2773,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                             uid = int(up_ten[ri].item()) if up_ten is not None else -1
                             av_up_l.append(uid)
                             wid_s = str(w_ids_o[ri]) if ri < len(w_ids_o) else ""
-                            base_vid = re.sub(r"_(?:t|w)\d+$", "", wid_s)
+                            base_vid = re.sub(r"(?:_c\d+)?_(?:t|w)\d+$", "", wid_s)
                             matched_rec = omni_rec_by_key.get(wid_s) or omni_rec_by_key.get(base_vid)
                             omni_meta_total += 1
                             if matched_rec is not None:
