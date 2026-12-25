@@ -163,13 +163,14 @@ def _ensure_cuda_root_env() -> None:
     except Exception:
         pass
 
-_SUPPORTED_SM_FAMILIES = {(8, 0), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)}
+_SUPPORTED_SM_FAMILIES = {(8, 0), (8, 6), (8, 7), (8, 9), (9, 0), (10, 0), (10, 1), (10, 3), (12, 0), (12, 1)}
 _FP8_BANNED_STAGES = frozenset({"m2a", "m2b", "m3a", "m3b", "m4a", "qat", "soup", "wsd_fork"})
 _FORBIDDEN_SUB8_MODES = frozenset({"u4", "nf4", "any4", "u3"})
+_PRO_TOKEN_RE = None
 
 
 def is_tensorleap_supported_sm(major: int, minor: int) -> bool:
-    """Return True for A100 (`sm_80` BF16-only), Ada (`sm_89`), Blackwell (`sm_120`/`sm_121`), Hopper (`sm_90`), B200 (`sm_100`)."""
+    """Return True for `sm_80/86/87/89` and `sm_90+` (future `sm_130+` resolves via forward-compat PTX)."""
     maj, minr = int(major), int(minor)
     fn = getattr(_tensorleap_py, "supports_sm", None) if _tensorleap_py is not None else None
     if fn is not None:
@@ -177,11 +178,11 @@ def is_tensorleap_supported_sm(major: int, minor: int) -> bool:
             return bool(fn(maj, minr))
         except Exception:
             pass
-    return (maj, minr) in _SUPPORTED_SM_FAMILIES or maj in (9, 10, 12)
+    return (maj, minr) in _SUPPORTED_SM_FAMILIES or maj >= 9
 
 
 def is_tensorleap_fp8_supported_sm(major: int, minor: int) -> bool:
-    """Return True iff the GPU SM has native FP8 E4M3 Tensor Cores (`sm_89+`; strictly False on `sm_80` A100!)."""
+    """Return True iff the GPU SM has native FP8 E4M3 Tensor Cores (`sm_89+`; strictly False on `sm_80/86/87`!)."""
     maj, minr = int(major), int(minor)
     fn = getattr(_tensorleap_py, "supports_fp8", None) if _tensorleap_py is not None else None
     if fn is not None:
@@ -189,7 +190,7 @@ def is_tensorleap_fp8_supported_sm(major: int, minor: int) -> bool:
             return bool(fn(maj, minr))
         except Exception:
             pass
-    return (maj == 8 and minr >= 9) or maj in (9, 10, 12)
+    return (maj == 8 and minr >= 9) or maj >= 9
 
 
 def _active_dev_index(device: Optional[torch.device] = None) -> int:
@@ -296,12 +297,31 @@ def resolve_tensorleap_precision(
                     f"TensorLeap precision='fp8' is FORBIDDEN on {props.name} (sm_{maj}{minr}); use 'bf16' or 'fp32'."
                 )
             if for_preln:
+                up_name = str(props.name or "").upper()
                 is_pro = _gpu_is_pro(str(props.name), maj)
-                full_rate_f32_acc = maj in (9, 10, 12) or is_pro
+                # All GA102 sm_86/87 & consumer GeForce sm_89/120 have 1:2 bf16->f32; pro sm_80/89/90/100+/PRO-120 & DC sm_110+ qualify (#476/#507).
+                full_rate_f32_acc = bool(
+                    (is_pro and ((maj == 8 and minr in (0, 9)) or maj >= 9))
+                    or (maj >= 11 and "GEFORCE" not in up_name and "RTX" not in up_name)
+                )
+                det_fn = getattr(_tensorleap_py, "detect_gpu_profile", None) if _tensorleap_py is not None else None
+                if det_fn is not None:
+                    try:
+                        prof_d = det_fn(dev_idx)
+                        if (
+                            isinstance(prof_d, dict)
+                            and "full_rate_f32_acc" in prof_d
+                            and int(prof_d.get("sm_major", -1)) == maj
+                            and int(prof_d.get("sm_minor", -1)) == minr
+                            and str(prof_d.get("name", "")) == str(props.name)
+                        ):
+                            full_rate_f32_acc = bool(prof_d["full_rate_f32_acc"])
+                    except Exception:
+                        pass
                 if not full_rate_f32_acc and not (allow_sm89_fp8_test and maj == 8 and minr == 9):
                     raise ValueError(
-                        f"PreLnVarlenBridge precision='fp8' is FORBIDDEN on consumer {props.name} (sm_{maj}{minr}, f16acc); "
-                        "requires sm_90/sm_100/sm_120 f32acc (use 'bf16' or 'fp32')."
+                        f"PreLnVarlenBridge precision='fp8' is FORBIDDEN on consumer/half-rate {props.name} (sm_{maj}{minr}); "
+                        "requires datacenter/pro sm_90/sm_100/sm_120 f32acc (use 'bf16' or 'fp32')."
                     )
         elif for_preln and not allow_sm89_fp8_test:
             raise ValueError("PreLnVarlenBridge precision='fp8' requires a verified sm_90/sm_100/sm_120 CUDA device.")
@@ -316,25 +336,22 @@ def resolve_tensorleap_precision(
 
 
 def _gpu_is_pro(name: str, major: int) -> bool:
-    up = name.upper()
-    return ("GEFORCE" not in up) and (
-        major in (9, 10)
-        or any(
-            k in up
-            for k in (
-                "PRO ",
-                "RTX 6000",
-                "RTX 5000",
-                "RTX 4500",
-                "RTX 4000",
-                "L40",
-                "A100",
-                "H100",
-                "H200",
-                "B200",
-            )
+    """Word-boundary pro/datacenter silicon check (`GEFORCE` always False; avoids `L4`/`A10`/`H20` substring collisions)."""
+    import re as _re
+
+    global _PRO_TOKEN_RE
+    if _PRO_TOKEN_RE is None:
+        _PRO_TOKEN_RE = _re.compile(
+            r"\b(?:PRO|QUADRO|TESLA|DATACENTER|H100|H200|H20|H800|B100|B200|B300|GB200|GB300|GB10|"
+            r"A100|A800|A40|A30|A16|A10|A10G|A10M|L40S|L40|L4|L20|A6000|A5500|A5000|A4500|A4000|"
+            r"RTX\s+(?:6000|5880|5000|4500|4000|2000)\s*(?:ADA|BLACKWELL|PRO)?|"
+            r"RTX\s+A\d+)\b",
+            _re.IGNORECASE,
         )
-    )
+    up = str(name or "").upper()
+    if "GEFORCE" in up:
+        return False
+    return bool(_PRO_TOKEN_RE.search(up)) or (major in (9, 10) and "RTX" not in up)
 
 
 def recommend_v320_hw_profile(device: Optional[torch.device] = None) -> Dict[str, Any]:
@@ -562,6 +579,426 @@ def recommend_v500_hw_profile(
         "full_vram_ring_audio_i16": False,
         "local_parity_only": True,
     }
+
+
+_STAGE_TARGET_EFF_BS: Dict[str, int] = {
+    "stage0": 512,
+    "m1": 512,
+    "m2a": 128,
+    "m2b": 256,
+    "m3a": 256,
+    "m4a": 256,
+    "m3b": 128,
+}
+
+
+def _snap_divisor_pow2(raw_bs: int, target_eff_bs: int) -> int:
+    tgt = max(1, int(target_eff_bs))
+    cap = max(1, min(int(raw_bs), tgt))
+    bs = 1
+    while (bs * 2) <= cap and (tgt % (bs * 2) == 0):
+        bs *= 2
+    return bs
+
+
+def _classify_fallback_profile(
+    device_id: int,
+    name: str,
+    sm_major: int,
+    sm_minor: int,
+    sm_count: int,
+    total_vram_bytes: int,
+    free_vram_bytes: int,
+) -> Dict[str, Any]:
+    """Pure-Python mirror of `driver.rs::classify_gpu_profile` used only when `.pyd` is absent or in CPU tests."""
+    maj, minr = int(sm_major), int(sm_minor)
+    up = str(name or "").upper()
+    is_pro = _gpu_is_pro(name, maj)
+    is_dc = bool(is_pro or (maj >= 11 and "GEFORCE" not in up and "RTX" not in up))
+    supported = (maj, minr) in _SUPPORTED_SM_FAMILIES or maj >= 9
+    has_fp8 = (maj == 8 and minr >= 9) or maj >= 9
+    # GA102 sm_86/87 (even A40/A10/RTX A6000) & consumer GeForce sm_89/120 have half-rate bf16->f32;
+    # pro sm_80/89/90/100+/PRO-120 and future non-GeForce/non-RTX sm_110+ DC qualify (#476/#507).
+    full_rate_f32_acc = bool(
+        (is_pro and ((maj == 8 and minr in (0, 9)) or maj >= 9))
+        or (maj >= 11 and "GEFORCE" not in up and "RTX" not in up)
+    )
+    prefer_cublaslt_fp8 = bool(has_fp8 and full_rate_f32_acc)
+    if not supported:
+        fa_mode = "sdpa_fallback"
+        fallback_reason = f"SM {maj}.{minr} ({name}) requires native-bridge fallback to PyTorch SDPA"
+    elif full_rate_f32_acc:
+        fa_mode = "f32_acc"
+        fallback_reason = None
+    else:
+        fa_mode = "fp16_acc"
+        fallback_reason = None
+    return {
+        "device_id": int(device_id),
+        "name": str(name),
+        "sm_major": maj,
+        "sm_minor": minr,
+        "sm_arch": f"sm_{maj}{minr}",
+        "is_pro_silicon": bool(is_pro),
+        "is_datacenter": bool(is_dc),
+        "sm_count": int(sm_count),
+        "free_vram_bytes": int(free_vram_bytes),
+        "total_vram_bytes": int(total_vram_bytes),
+        "supported": bool(supported),
+        "supports_native_bridge": bool(supported),
+        "native_bf16": bool(maj >= 8),
+        "supports_fp8": bool(has_fp8),
+        "full_rate_f32_acc": bool(full_rate_f32_acc),
+        "prefer_cublaslt_fp8": bool(prefer_cublaslt_fp8),
+        "fa_mode": fa_mode,
+        "fp8_max": 448.0 if prefer_cublaslt_fp8 else (12.0 if has_fp8 else 0.0),
+        "prefer_cuda12": bool(maj == 12),
+        "disable_inplace_bias_splitk": bool(maj == 12),
+        "fallback_reason": fallback_reason,
+    }
+
+
+def _parse_env_bool(val: str) -> bool:
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def auto_configure_backbone_for_gpu(
+    device: Optional[torch.device] = None,
+    *,
+    stage: str = "stage0",
+    param_count: int = 23_058_180,
+    seq_len: int = 256,
+    hidden_dim: int = 384,
+    n_layers: int = 12,
+    n_heads: int = 6,
+    n_kv_heads: int = 6,
+    ffn_dim: int = 1152,
+    has_lora: bool = False,
+    is_qat: bool = False,
+    base_frozen: bool = False,
+    allow_fp8_plateau: bool = False,
+    dataset_bytes: int = 0,
+    hw_profile_override: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Auto-detect GPU capabilities via generic TensorLeap `driver.rs` SSOT and emit safe MeguvizCAC v5.0.0 settings.
+
+    Handles 20+ GPU profiles (`B200/GB200`, `H200`, `PRO 6000 96G`, `H20`, `H100`, `A100 80G/40G`,
+    `L40S`, `A40/RTX A6000`, `RTX 5090/5080/4090/4080/3090`, `A10/L4`, `RTX 4060 Ti 16G/8G`,
+    future `sm_130+`), graceful zero-crash `T4 (sm_75)` / `V100 (sm_70)` PyTorch SDPA FP16 fallback
+    (`requires_grad_scaler=True`), and CPU-only (`pytorch_cpu`, FP32). Honors explicit env overrides
+    while still rejecting unsafe overrides (`fp8` on `sm_75/80/86`/consumer `sm_89`/GeForce `sm_120`/QAT/LoRA).
+    """
+    env_map = os.environ if env is None else env
+    st = str(stage or "stage0").lower().strip()
+    target_eff_bs = int(_STAGE_TARGET_EFF_BS.get(st, 256))
+    overridden: List[str] = []
+
+    if hw_profile_override is None and ((device is not None and device.type != "cuda") or (not torch.cuda.is_available())):
+        micro_bs = _snap_divisor_pow2(32, target_eff_bs)
+        ga = target_eff_bs // micro_bs
+        cfg_cpu: Dict[str, Any] = {
+            "backend": "pytorch_cpu",
+            "use_tensorleap": False,
+            "supports_native_bridge": False,
+            "tier": "cpu",
+            "name": "CPU",
+            "sm": "cpu",
+            "sm_count": 0,
+            "total_vram_gib": 0.0,
+            "free_vram_gib": 0.0,
+            "precision": "fp32",
+            "requires_grad_scaler": False,
+            "fa_mode": "cpu_eager",
+            "supports_fp8": False,
+            "full_rate_f32_acc": False,
+            "prefer_cublaslt_fp8": False,
+            "stage": st,
+            "target_effective_batch": target_eff_bs,
+            "micro_bs": micro_bs,
+            "grad_accum": ga,
+            "effective_batch_size": micro_bs * ga,
+            "recompute_ffn_up": False,
+            "grad_ckpt": False,
+            "bwd_start_layer_hint": 0,
+            "pauc_bank_cap": 16384,
+            "full_vram_ring_text": False,
+            "full_vram_ring_audio_i16": False,
+            "audio_i16_ring_gib": 42.915,
+            "ddp": False,
+            "tp": 1,
+            "forbid_sub8": True,
+            "disable_inplace_bias_splitk": False,
+            "prefer_cuda12": False,
+            "overridden_keys": overridden,
+        }
+        cfg_cpu["summary"] = f"[auto-gpu] CPU -> backend=pytorch_cpu precision=fp32 bs={micro_bs}x{ga}={micro_bs * ga}"
+        return cfg_cpu
+
+    # 1. Resolve hardware profile via Rust SSOT (`detect_gpu_profile`) or override/PyTorch fallback.
+    prof: Optional[Dict[str, Any]] = None
+    workload = {
+        "param_count": int(param_count),
+        "seq_len": int(seq_len),
+        "hidden_dim": int(hidden_dim),
+        "n_layers": int(n_layers),
+        "n_heads": int(n_heads),
+        "n_kv_heads": int(n_kv_heads),
+        "ffn_dim": int(ffn_dim),
+        "target_effective_batch": target_eff_bs,
+        "has_lora": bool(has_lora),
+        "is_qat": bool(is_qat),
+        "base_frozen": bool(base_frozen),
+        "allow_fp8_plateau": bool(allow_fp8_plateau),
+        "dataset_bytes": int(dataset_bytes),
+    }
+    rec: Optional[Dict[str, Any]] = None
+    dev_idx = 0 if hw_profile_override is not None else _active_dev_index(device)
+
+    if hw_profile_override is not None:
+        ov_p = dict(hw_profile_override)
+        tot_b = int(ov_p["total_vram_bytes"])
+        free_b = int(ov_p.get("free_vram_bytes", tot_b))
+        if tot_b <= 0 or free_b > tot_b:
+            raise ValueError(f"Invalid hw_profile_override VRAM: free={free_b}, total={tot_b}")
+        prof = _classify_fallback_profile(
+            int(ov_p.get("device_id", 0)),
+            str(ov_p.get("name", "GPU")),
+            int(ov_p["sm_major"]),
+            int(ov_p["sm_minor"]),
+            int(ov_p.get("sm_count", 1)),
+            tot_b,
+            free_b,
+        )
+        for _k, _v in ov_p.items():
+            if _k in ("l2_cache_bytes", "max_persisting_l2_bytes", "optin_shmem_bytes", "driver_version"):
+                prof[_k] = _v
+        rec_fn = getattr(_tensorleap_py, "recommend_training_config", None) if _tensorleap_py is not None else None
+        if rec_fn is not None:
+            try:
+                rec = dict(rec_fn(workload, 0, ov_p))
+            except Exception:
+                rec = None
+    else:
+        det_fn = getattr(_tensorleap_py, "detect_gpu_profile", None) if _tensorleap_py is not None else None
+        rec_fn = getattr(_tensorleap_py, "recommend_training_config", None) if _tensorleap_py is not None else None
+        if det_fn is not None:
+            try:
+                prof = dict(det_fn(dev_idx))
+            except Exception:
+                prof = None
+        if rec_fn is not None:
+            try:
+                rec = dict(rec_fn(workload, dev_idx))
+            except Exception:
+                rec = None
+        if prof is None:
+            props = torch.cuda.get_device_properties(dev_idx)
+            free_b, tot_b = int(props.total_memory), int(props.total_memory)
+            try:
+                fb, tb = torch.cuda.mem_get_info(dev_idx)
+                free_b, tot_b = int(fb), int(tb)
+            except Exception:
+                pass
+            prof = _classify_fallback_profile(
+                dev_idx, str(props.name), int(props.major), int(props.minor),
+                int(props.multi_processor_count), tot_b, free_b,
+            )
+
+    maj = int(prof["sm_major"])
+    minr = int(prof["sm_minor"])
+    name = str(prof["name"])
+    tot_gib = float(prof["total_vram_bytes"]) / (1024.0 ** 3)
+    free_gib = float(prof["free_vram_bytes"]) / (1024.0 ** 3)
+    supported = bool(prof.get("supports_native_bridge", prof.get("supported", False)))
+    is_pro = bool(prof.get("is_pro_silicon", _gpu_is_pro(name, maj)))
+    has_fp8 = bool(prof.get("supports_fp8", is_tensorleap_fp8_supported_sm(maj, minr)))
+    full_f32 = bool(prof.get("full_rate_f32_acc", False))
+    pref_fp8 = bool(prof.get("prefer_cublaslt_fp8", False))
+
+    if not supported:
+        # Graceful zero-crash fallback (T4 sm_75, V100 sm_70, etc.): FP16 Tensor Cores + GradScaler + PyTorch SDPA!
+        raw_bs = 32 if free_gib >= 12.0 else 16
+        micro_bs = _snap_divisor_pow2(raw_bs, target_eff_bs)
+        ga = target_eff_bs // micro_bs
+        precision = "fp16" if (maj >= 7) else "fp32"
+        backend = "pytorch_sdpa"
+        recomp = True
+        grad_ckpt = True
+        pauc_bank = 8192
+        text_ring = False
+        audio_ring = False
+        bwd_hint = 0
+        fa_mode = str(prof.get("fa_mode", "sdpa_fallback"))
+        tier = f"fallback-sm_{maj}{minr}"
+    else:
+        backend = "tensorleap_preln"
+        if rec is not None and rec.get("precision") in ("bf16", "fp16", "fp8"):
+            precision = str(rec["precision"])
+        else:
+            precision = "bf16"
+        if allow_fp8_plateau and pref_fp8 and (not is_qat) and (not has_lora) and (not base_frozen) and (st not in _FP8_BANNED_STAGES):
+            precision = "fp8"
+        elif precision == "fp8" and not (pref_fp8 and (not is_qat) and (not has_lora) and (not base_frozen) and (st not in _FP8_BANNED_STAGES)):
+            precision = "bf16"
+        fa_mode = str(rec.get("fa_mode", prof.get("fa_mode", "f32_acc" if full_f32 else "fp16_acc"))) if rec is not None else str(prof.get("fa_mode", "fp16_acc"))
+        if free_gib >= 72.0 and full_f32 and maj >= 9:
+            raw_bs = 512 if ("H20" not in name.upper() or "H200" in name.upper()) else 256
+            tier = "datacenter-flagship"
+        elif maj == 8 and minr == 0:
+            raw_bs = 128 if free_gib >= 50.0 else (64 if st in ("m2a", "m3b") or free_gib < 36.0 else 128)
+            tier = "ampere-a100-80g" if tot_gib >= 64.0 else "ampere-a100-40g"
+        elif free_gib >= 40.0:
+            raw_bs = 256 if (maj == 8 and minr == 9 and is_pro) else 128
+            tier = "datacenter-48g"
+        elif free_gib >= 28.0:
+            raw_bs = 128 if st not in ("m2a", "m3b") else 64
+            tier = "workstation-32g"
+        elif free_gib >= 19.0:
+            raw_bs = 64
+            tier = "workstation-24g"
+        elif free_gib >= 11.0:
+            raw_bs = 64 if st not in ("m2a", "m3b") else 32
+            tier = "workstation-16g"
+        else:
+            raw_bs = 16
+            tier = "entry-8g"
+        if rec is not None and int(rec.get("micro_batch_size", 0)) > 0:
+            # Prefer conservative min when multi-tenant free_vram is tighter than nominal capacity.
+            raw_bs = min(raw_bs, int(rec["micro_batch_size"])) if free_gib < 14.0 else raw_bs
+        micro_bs = _snap_divisor_pow2(raw_bs, target_eff_bs)
+        ga = target_eff_bs // micro_bs
+        if free_gib < 10.0:
+            recomp = True
+        elif free_gib < 14.0 and (tot_gib <= 18.0 or micro_bs >= 64):
+            recomp = True
+        elif rec is not None:
+            recomp = bool(rec.get("recompute_ffn_up", False))
+        else:
+            recomp = False
+        if precision == "fp8" and recomp:
+            # FP8 and recompute_ffn_up are mutually exclusive; demote auto FP8 cleanly to BF16.
+            precision = "bf16"
+        grad_ckpt = bool(rec.get("grad_ckpt", free_gib < 9.0)) if rec is not None else (free_gib < 9.0)
+        bwd_hint = 6 if (tot_gib < 10.0 and st in ("m2a", "m2b", "m3a", "m3b", "m4a")) else 0
+        pauc_bank = 32768 if free_gib >= 64.0 else (8192 if free_gib < 10.0 else 16384)
+        text_ring = bool(free_gib >= 28.0)
+        audio_ring = bool(free_gib >= 64.0)
+
+    # 2. Explicit env-var overrides (preserve user choice; still enforce v5.0.0 safety redlines on precision!).
+    env_prec = str(env_map.get("TENSORLEAP_MODE") or env_map.get("MEGUVIZ_TL_PRECISION") or "").strip().lower()
+    if env_prec:
+        if env_prec == "fp8":
+            if (not supported) or (not has_fp8) or (not pref_fp8) or is_qat or has_lora or base_frozen or (st in _FP8_BANNED_STAGES):
+                raise ValueError(
+                    f"Unsafe env override precision='fp8' rejected on {name} (sm_{maj}{minr}, "
+                    f"supported={supported}, fp8={has_fp8}, full_f32={full_f32}, stage='{st}', qat={is_qat}, lora={has_lora}, frozen={base_frozen})!"
+                )
+            precision = "fp8"
+        elif env_prec == "off":
+            backend = "pytorch_sdpa"
+            precision = "bf16" if (maj >= 8) else ("fp16" if maj >= 7 else "fp32")
+        elif env_prec in ("auto", "bf16", "fp32", "fp16"):
+            if env_prec == "auto":
+                precision = "bf16" if (supported and maj >= 8) else ("fp16" if maj >= 7 else "fp32")
+            else:
+                precision = env_prec
+        else:
+            raise ValueError(f"Unsupported env override precision='{env_prec}'!")
+        overridden.append("precision")
+
+    if "TENSORLEAP_RECOMPUTE_FFN_UP" in env_map and str(env_map["TENSORLEAP_RECOMPUTE_FFN_UP"]).strip() != "":
+        recomp = _parse_env_bool(env_map["TENSORLEAP_RECOMPUTE_FFN_UP"])
+        overridden.append("recompute_ffn_up")
+
+    _explicit_fp8 = env_prec == "fp8"
+    _recomp_env_raw = str(env_map.get("TENSORLEAP_RECOMPUTE_FFN_UP", "")).strip()
+    _explicit_recomp = bool(_recomp_env_raw != "" and _parse_env_bool(_recomp_env_raw))
+    if _explicit_fp8 and _explicit_recomp:
+        raise ValueError(
+            "Conflicting env overrides: TENSORLEAP_MODE=fp8 and TENSORLEAP_RECOMPUTE_FFN_UP=1 are mutually exclusive!"
+        )
+    if precision == "fp8" and recomp:
+        if _explicit_fp8 and not _explicit_recomp:
+            if free_gib < 10.0:
+                raise ValueError(
+                    f"Unsafe env override precision='fp8' on tight-VRAM {name} (free={free_gib:.1f} GiB requires recompute_ffn_up=True)!"
+                )
+            recomp = False
+        else:
+            precision = "bf16"
+
+    bs_env_key = f"MEGUVIZ_{st.upper()}_BS"
+    if bs_env_key in env_map and str(env_map[bs_env_key]).strip() != "":
+        micro_bs = int(env_map[bs_env_key])
+        if micro_bs <= 0:
+            raise ValueError(f"{bs_env_key} must be > 0, got {micro_bs}")
+        if "MEGUVIZ_GRAD_ACCUM" not in env_map:
+            ga = max(1, (target_eff_bs + micro_bs - 1) // micro_bs)
+        overridden.append("micro_bs")
+
+    if "MEGUVIZ_GRAD_ACCUM" in env_map and str(env_map["MEGUVIZ_GRAD_ACCUM"]).strip() != "":
+        ga = int(env_map["MEGUVIZ_GRAD_ACCUM"])
+        if ga <= 0:
+            raise ValueError(f"MEGUVIZ_GRAD_ACCUM must be > 0, got {ga}")
+        overridden.append("grad_accum")
+
+    if "MEGUVIZ_AUDIO_RING" in env_map and str(env_map["MEGUVIZ_AUDIO_RING"]).strip() != "":
+        audio_ring = _parse_env_bool(env_map["MEGUVIZ_AUDIO_RING"])
+        overridden.append("full_vram_ring_audio_i16")
+
+    if str(env_map.get("TENSORLEAP_FP8_BACKEND", "")).strip():
+        overridden.append("TENSORLEAP_FP8_BACKEND")
+
+    requires_scaler = precision == "fp16"
+    sm120_safety = maj == 12
+    out: Dict[str, Any] = {
+        "backend": backend,
+        "use_tensorleap": backend == "tensorleap_preln",
+        "supports_native_bridge": supported,
+        "tier": tier,
+        "name": name,
+        "sm": f"sm_{maj}{minr}",
+        "sm_count": int(prof["sm_count"]),
+        "total_vram_gib": round(tot_gib, 1),
+        "free_vram_gib": round(free_gib, 1),
+        "precision": precision,
+        "requires_grad_scaler": requires_scaler,
+        "fa_mode": fa_mode,
+        "supports_fp8": has_fp8,
+        "full_rate_f32_acc": full_f32,
+        "prefer_cublaslt_fp8": pref_fp8,
+        "fp8_max": float(prof.get("fp8_max", 0.0)),
+        "stage": st,
+        "target_effective_batch": target_eff_bs,
+        "micro_bs": micro_bs,
+        "grad_accum": ga,
+        "effective_batch_size": micro_bs * ga,
+        "recompute_ffn_up": bool(recomp),
+        "grad_ckpt": bool(grad_ckpt),
+        "bwd_start_layer_hint": int(bwd_hint),
+        "pauc_bank_cap": int(pauc_bank),
+        "full_vram_ring_text": bool(text_ring),
+        "full_vram_ring_audio_i16": bool(audio_ring),
+        "audio_i16_ring_gib": 42.915,
+        "min_free_vram_gib_for_audio_ring": 64.0,
+        "ddp": False,
+        "tp": 1,
+        "forbid_sub8": True,
+        "disable_inplace_bias_splitk": bool(prof.get("disable_inplace_bias_splitk", sm120_safety)),
+        "prefer_cuda12": bool(prof.get("prefer_cuda12", sm120_safety)),
+        "allow_bf16_reduced_precision_reduction": False if sm120_safety else True,
+        "cublas_workspace_bytes": int(rec["cublas_workspace_bytes"]) if (rec is not None and "cublas_workspace_bytes" in rec) else (32 * 1024 * 1024),
+        "fallback_reason": prof.get("fallback_reason"),
+        "overridden_keys": overridden,
+    }
+    ov_tag = f" overrides={overridden}" if overridden else ""
+    out["summary"] = (
+        f"[auto-gpu] {name} (sm_{maj}{minr}, {tot_gib:.0f}G/{free_gib:.0f}G free) -> "
+        f"backend={backend} prec={precision} scaler={requires_scaler} fa={fa_mode} "
+        f"bs={micro_bs}x{ga}={micro_bs * ga} recomp={recomp} audio_ring={audio_ring}{ov_tag}"
+    )
+    return out
 
 
 def _check_bridge_available(cls_name: str, cache: Dict[int, Tuple[bool, str]], device: Optional[torch.device]) -> Tuple[bool, str]:
@@ -3194,11 +3631,109 @@ def _run_self_check() -> None:
         except ValueError:
             pass
 
+    # W3: 20+ GPU auto_configure_backbone_for_gpu matrix + T4/V100 fallback + GA102/5090 + env overrides
+    assert is_tensorleap_supported_sm(8, 6) is True
+    assert is_tensorleap_supported_sm(8, 7) is True
+    assert is_tensorleap_supported_sm(13, 0) is True
+    assert is_tensorleap_fp8_supported_sm(8, 6) is False
+    assert _gpu_is_pro("NVIDIA GeForce RTX 4090", 8) is False
+    assert _gpu_is_pro("NVIDIA GeForce RTX 5090", 12) is False
+    assert _gpu_is_pro("NVIDIA A40", 8) is True
+    assert _gpu_is_pro("NVIDIA L4", 8) is True
+    assert _gpu_is_pro("NVIDIA H20", 9) is True
+
+    _GiB = 1024 ** 3
+    _gpu_cases = [
+        ("NVIDIA V100-SXM2-32GB", 7, 0, 80, 32 * _GiB, 30 * _GiB, "pytorch_sdpa", "fp16", True, False),
+        ("Tesla T4", 7, 5, 40, 16 * _GiB, 15 * _GiB, "pytorch_sdpa", "fp16", True, False),
+        ("NVIDIA GeForce RTX 3090", 8, 6, 82, 24 * _GiB, 23 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA A10", 8, 6, 72, 24 * _GiB, 23 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA A40", 8, 6, 84, 48 * _GiB, 46 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA RTX A6000", 8, 6, 84, 48 * _GiB, 46 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA A100-SXM4-40GB", 8, 0, 108, 40 * _GiB, 38 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA A100-SXM4-80GB", 8, 0, 108, 80 * _GiB, 78 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA GeForce RTX 4060 Ti", 8, 9, 34, 8 * _GiB, 7 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA GeForce RTX 4060 Ti", 8, 9, 34, 16 * _GiB, 15 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA GeForce RTX 4080", 8, 9, 76, 16 * _GiB, 15 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA GeForce RTX 4090", 8, 9, 128, 24 * _GiB, 23 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA L4", 8, 9, 58, 24 * _GiB, 23 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA L40S", 8, 9, 142, 48 * _GiB, 46 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA RTX 5880 Ada Generation", 8, 9, 110, 48 * _GiB, 46 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA RTX 2000 Ada Generation", 8, 9, 22, 16 * _GiB, 15 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA H20", 9, 0, 78, 96 * _GiB, 92 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA H100 80GB HBM3", 9, 0, 132, 80 * _GiB, 76 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA H200", 9, 0, 132, 141 * _GiB, 138 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA B200", 10, 0, 148, 180 * _GiB, 175 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA GeForce RTX 5080", 12, 0, 84, 16 * _GiB, 15 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA GeForce RTX 5090", 12, 0, 170, 32 * _GiB, 30 * _GiB, "tensorleap_preln", "bf16", False, False),
+        ("NVIDIA RTX PRO 6000 Blackwell", 12, 0, 188, 96 * _GiB, 94 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA Future NextGen", 13, 0, 200, 128 * _GiB, 124 * _GiB, "tensorleap_preln", "bf16", False, True),
+        ("NVIDIA Future GeForce RTX 6090", 13, 0, 200, 48 * _GiB, 46 * _GiB, "tensorleap_preln", "bf16", False, False),
+    ]
+    for _nm, _mj, _mn, _sm, _tb, _fb, _ebk, _epr, _esc, _ef8 in _gpu_cases:
+        _ov = {"name": _nm, "sm_major": _mj, "sm_minor": _mn, "sm_count": _sm, "total_vram_bytes": _tb, "free_vram_bytes": _fb}
+        _cfg = auto_configure_backbone_for_gpu(stage="stage0", hw_profile_override=_ov, env={})
+        assert _cfg["backend"] == _ebk, f"{_nm} backend={_cfg['backend']} != {_ebk}"
+        assert _cfg["precision"] == _epr, f"{_nm} prec={_cfg['precision']} != {_epr}"
+        assert _cfg["requires_grad_scaler"] is _esc, f"{_nm} scaler={_cfg['requires_grad_scaler']} != {_esc}"
+        assert _cfg["prefer_cublaslt_fp8"] is _ef8, f"{_nm} pref_fp8={_cfg['prefer_cublaslt_fp8']} != {_ef8}"
+        assert _cfg["effective_batch_size"] == 512, f"{_nm} eff_bs={_cfg['effective_batch_size']}"
+        assert _cfg["ddp"] is False and _cfg["tp"] == 1 and _cfg["forbid_sub8"] is True
+        if _mj == 8 and _mn in (6, 7):
+            assert _cfg["full_rate_f32_acc"] is False and _cfg["fa_mode"] == "fp16_acc"
+        if _mj == 12:
+            assert _cfg["disable_inplace_bias_splitk"] is True and _cfg["prefer_cuda12"] is True
+        if _mj >= 13:
+            assert _cfg["disable_inplace_bias_splitk"] is False and _cfg["prefer_cuda12"] is False and _cfg["allow_bf16_reduced_precision_reduction"] is True
+        if _tb == 8 * _GiB:
+            assert _cfg["recompute_ffn_up"] is True
+    # Gate-B2: T4/V100/sm_60 env=auto/off precision safety, tight-VRAM FP8 demotion, and explicit fp8+recomp conflict reject
+    _t4_ov = {"name": "Tesla T4", "sm_major": 7, "sm_minor": 5, "sm_count": 40, "total_vram_bytes": 16 * _GiB, "free_vram_bytes": 15 * _GiB}
+    assert auto_configure_backbone_for_gpu(stage="stage0", hw_profile_override=_t4_ov, env={"TENSORLEAP_MODE": "auto"})["precision"] == "fp16"
+    assert auto_configure_backbone_for_gpu(stage="stage0", hw_profile_override=_t4_ov, env={"TENSORLEAP_MODE": "off"})["precision"] == "fp16"
+    _p100_ov = {"name": "Tesla P100-PCIE-16GB", "sm_major": 6, "sm_minor": 0, "sm_count": 56, "total_vram_bytes": 16 * _GiB, "free_vram_bytes": 15 * _GiB}
+    assert auto_configure_backbone_for_gpu(stage="stage0", hw_profile_override=_p100_ov, env={"TENSORLEAP_MODE": "auto"})["precision"] == "fp32"
+    assert auto_configure_backbone_for_gpu(stage="stage0", hw_profile_override=_p100_ov, env={"TENSORLEAP_MODE": "off"})["precision"] == "fp32"
+    _l4_tight = {"name": "NVIDIA L4", "sm_major": 8, "sm_minor": 9, "sm_count": 58, "total_vram_bytes": 24 * _GiB, "free_vram_bytes": 8 * _GiB}
+    _l4_cfg = auto_configure_backbone_for_gpu(stage="stage0", allow_fp8_plateau=True, hw_profile_override=_l4_tight, env={})
+    assert not (_l4_cfg["precision"] == "fp8" and _l4_cfg["recompute_ffn_up"])
+    assert _l4_cfg["precision"] == "bf16" and _l4_cfg["recompute_ffn_up"] is True
+    # Multi-tenant low-free-VRAM H100 disables audio ring & enables recompute
+    _h100_low = auto_configure_backbone_for_gpu(
+        stage="stage0",
+        hw_profile_override={"name": "NVIDIA H100 80GB HBM3", "sm_major": 9, "sm_minor": 0, "sm_count": 132, "total_vram_bytes": 80 * _GiB, "free_vram_bytes": 9 * _GiB},
+        env={},
+    )
+    assert _h100_low["full_vram_ring_audio_i16"] is False and _h100_low["recompute_ffn_up"] is True
+    # Valid env override honored; unsafe FP8 override rejected cleanly!
+    _ov_pro = {"name": "NVIDIA RTX PRO 6000 Blackwell", "sm_major": 12, "sm_minor": 0, "sm_count": 188, "total_vram_bytes": 96 * _GiB, "free_vram_bytes": 94 * _GiB}
+    _c_env = auto_configure_backbone_for_gpu(stage="stage0", hw_profile_override=_ov_pro, env={"MEGUVIZ_STAGE0_BS": "128", "TENSORLEAP_RECOMPUTE_FFN_UP": "1"})
+    assert _c_env["micro_bs"] == 128 and _c_env["grad_accum"] == 4 and _c_env["recompute_ffn_up"] is True and "micro_bs" in _c_env["overridden_keys"]
+    try:
+        auto_configure_backbone_for_gpu(stage="stage0", hw_profile_override=_ov_pro, env={"TENSORLEAP_MODE": "fp8", "TENSORLEAP_RECOMPUTE_FFN_UP": "1"})
+        raise AssertionError("Conflicting fp8 + recompute_ffn_up=1 env overrides must fail!")
+    except ValueError:
+        pass
+    _c_auto_fp8_recomp = auto_configure_backbone_for_gpu(stage="stage0", allow_fp8_plateau=True, hw_profile_override=_ov_pro, env={"TENSORLEAP_RECOMPUTE_FFN_UP": "1"})
+    assert _c_auto_fp8_recomp["precision"] == "bf16" and _c_auto_fp8_recomp["recompute_ffn_up"] is True
+    for _bad_ov in (
+        {"name": "NVIDIA A100-SXM4-80GB", "sm_major": 8, "sm_minor": 0, "sm_count": 108, "total_vram_bytes": 80 * _GiB, "free_vram_bytes": 78 * _GiB},
+        {"name": "NVIDIA GeForce RTX 5090", "sm_major": 12, "sm_minor": 0, "sm_count": 170, "total_vram_bytes": 32 * _GiB, "free_vram_bytes": 30 * _GiB},
+        {"name": "Tesla T4", "sm_major": 7, "sm_minor": 5, "sm_count": 40, "total_vram_bytes": 16 * _GiB, "free_vram_bytes": 15 * _GiB},
+    ):
+        try:
+            auto_configure_backbone_for_gpu(stage="stage0", hw_profile_override=_bad_ov, env={"TENSORLEAP_MODE": "fp8"})
+            raise AssertionError(f"Unsafe FP8 env override must fail on {_bad_ov['name']}!")
+        except ValueError:
+            pass
+    # CPU-only path never throws
+    assert auto_configure_backbone_for_gpu(torch.device("cpu"), env={})["backend"] == "pytorch_cpu"
+
     # P2-1: cpu device does not trip CUDA path
     assert recommend_v500_hw_profile(torch.device("cpu"))["tier"] == "cpu"
     assert configure_blackwell_sm120_safety(torch.device("cpu"))["is_sm120"] is False
     assert is_tensorleap_available(torch.device("cpu"))[0] is False
-    print("[BACKBONE SELF-CHECK (g) PASS] P0-1..P0-3 | P1-2..P1-3 | P2-1/P2-3 | W2-12 LoRA/FP8/NoDecay/EngramRow0")
+    print("[BACKBONE SELF-CHECK (g) PASS] P0-1..P0-3 | P1-2..P1-3 | P2-1/P2-3 | W2-12 | W3 22-GPU AutoConfig")
 
 
 if __name__ == "__main__":
