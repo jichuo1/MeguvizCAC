@@ -1143,7 +1143,14 @@ def _apply_real_e1_batch_v500(
     rng: random.Random,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Re-tokenize `_apply_e1_text_aug_v500(raw_text)` when real tokenizer & `raw_text` exist."""
+    """Use worker-precomputed real E1 tensors when present, else re-tokenize `_apply_e1_text_aug_v500`."""
+    if "e1_token_ids" in batch and isinstance(batch["e1_token_ids"], torch.Tensor):
+        return (
+            batch["e1_token_ids"].to(device, dtype=torch.int32, non_blocking=True),
+            batch["e1_attn_mask"].to(device, dtype=torch.float32, non_blocking=True),
+            batch["e1_eg_ids"].to(device, dtype=torch.int32, non_blocking=True),
+            batch["e1_tok_side20"].to(device, dtype=torch.float32, non_blocking=True),
+        )
     raw_texts = batch.get("raw_text")
     if tok is None or not isinstance(raw_texts, (list, tuple)) or not raw_texts:
         return (
@@ -2045,9 +2052,10 @@ def _build_real_or_smoke_bundle(
     if not text_train_recs:
         raise ValueError("No text training records found (provide --text-train-jsonl or text rows in --splits-json).")
 
+    emit_e1_tr = str(getattr(args, "stage", "all")) in ("all", "m1-text")
     ds_t_tr = TextCommentDatasetV500(
         text_train_recs, max_len=cfg.max_len, engram_prime_mod=cfg.engram_prime_mod,
-        tokenizer_path=args.vocab_path, charlm_path=args.charlm_path,
+        tokenizer_path=args.vocab_path, charlm_path=args.charlm_path, emit_e1=emit_e1_tr,
     )
     pin_mem = torch.cuda.is_available()
     pw_kw = {"persistent_workers": True, "prefetch_factor": 2} if nw > 0 else {}

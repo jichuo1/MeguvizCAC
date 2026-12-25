@@ -3365,12 +3365,14 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         engram_prime_mod: int = ENGRAM_PRIME_MOD_V500,
         tokenizer_path: Optional[Path | str] = None,
         charlm_path: Optional[Path | str] = None,
+        emit_e1: bool = False,
     ) -> None:
         self.records = list(records)
         self.max_len = int(max_len)
         self.engram_prime_mod = int(engram_prime_mod)
         self.tokenizer_path = str(tokenizer_path) if tokenizer_path else None
         self.charlm_path = str(charlm_path) if charlm_path else None
+        self.emit_e1 = bool(emit_e1)
 
     def __len__(self) -> int:
         return len(self.records)
@@ -3460,7 +3462,7 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         cleanlab_w, _ = _safe_float(r.get("cleanlab_w"), 1.0)
         sample_w, _ = _safe_float(r.get("sample_weight", r.get("pair_weight")), 1.0)
 
-        return {
+        item: Dict[str, Any] = {
             "token_ids": ids,
             "attn_mask": mask,
             "eg_ids": compute_engram_ids_v500(ids, vocab_mod=self.engram_prime_mod),
@@ -3482,6 +3484,24 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
             "sample_weight": torch.tensor(sample_w, dtype=torch.float32),
             "raw_text": clean_text,
         }
+        if self.emit_e1 and self.tokenizer_path and raw_text_in:
+            r_e1 = float(np.random.random())
+            if r_e1 < 0.30:
+                aug_txt = clean_text.rstrip() + "。" if not clean_text.endswith("。") else clean_text[:-1]
+            elif r_e1 < 0.60:
+                aug_txt = re.sub(r"[，,。!！?？]+", " ", clean_text).strip() + " [doge]"
+            elif r_e1 < 0.85:
+                aug_txt = clean_text.rstrip() + " ✨"
+            else:
+                aug_txt = clean_text.rstrip() + " [笑哭]"
+            tok_e1 = _load_v500_tokenizer(self.tokenizer_path)
+            clm_e1 = _load_v500_charlm(self.charlm_path) if self.charlm_path else None
+            e1_ids, e1_msk, e1_side, _ = _encode_head_tail_side20_v500(aug_txt, L, tok_e1, clm_e1)
+            item["e1_token_ids"] = e1_ids
+            item["e1_attn_mask"] = e1_msk
+            item["e1_eg_ids"] = compute_engram_ids_v500(e1_ids, vocab_mod=self.engram_prime_mod)
+            item["e1_tok_side20"] = e1_side
+        return item
 
 
 class SyntheticTextSmokeDatasetV500(TextCommentDatasetV500):
