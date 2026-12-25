@@ -2587,7 +2587,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 sample_ob = next(iter(o_cal_eval))
                 f_chk_cpu = sample_ob["vis_images"][:1, :1].cpu().float().reshape(1, 3, *sample_ob["vis_images"].shape[-2:])
                 model_cpu_fold = model.b4_vis.cpu().float()
-                tie_cpu = model.b1_text.word_emb_a.detach().cpu().float()
+                tie_cpu = model.b1_text.word_emb_a.weight.detach().cpu().float()
                 with torch.no_grad():
                     v_pre = model_cpu_fold(f_chk_cpu, tie_word_emb=tie_cpu)["vis_tok"].float()
                 model_cpu_fold.reparameterize_inplace()
