@@ -46,6 +46,24 @@ _PRELN_ARCH_CHECK_CACHE: Dict[int, Tuple[bool, str]] = {}
 _SM120_SAFETY_APPLIED: Dict[int, Dict[str, Any]] = {}
 _CUDA13_WARNED_DEVICES: set = set()
 _EVAL_SAVED_ACTS_CACHE: Dict[Tuple[int, int], torch.Tensor] = {}
+# Version-keyed LoRA `W_eff` refresh signatures (zero tensor/module refs!) so `fuse_preln_lora_weff`
+# runs strictly 1x per optimizer step even if called before each microbatch / grad-accum forward.
+_LORA_WEFF_CACHE: Dict[int, Tuple[Any, ...]] = {}
+QAT_FLAG_NO_DECAY = 1
+_REQUIRED_OPTIM_PARAM_KEYS: Tuple[str, ...] = (
+    "lr",
+    "beta1",
+    "beta2",
+    "eps",
+    "weight_decay",
+    "inv_bias_corr1",
+    "inv_bias_corr2",
+    "max_grad_norm",
+    "ema_decay",
+    "use_ema",
+    "skip_update",
+    "grad_scale",
+)
 # Explicit scoped cache populated ONLY inside `with tensorleap_frozen_eval_weights(model):`
 # Keyed by `(dev_idx, tag, param_sig)` where `param_sig` captures `(data_ptr, _version)` per param
 # so even in-place `copy_()` / `add_()` inside a scope immediately invalidates stale slabs!
@@ -53,15 +71,32 @@ _SCOPED_EVAL_WEIGHT_CACHE: Dict[int, Dict[Tuple[Any, ...], Tuple[torch.Tensor, L
 
 
 def invalidate_scoped_eval_cache(model_or_blocks: Optional[Any] = None) -> None:
-    """Evict scoped BF16 eval slabs for a model/blocks (or all scopes if None)."""
+    """Evict scoped BF16 eval slabs & LoRA `W_eff` version tags for a model/blocks (or all scopes if None)."""
     if model_or_blocks is None:
         _SCOPED_EVAL_WEIGHT_CACHE.clear()
+        _LORA_WEFF_CACHE.clear()
         return
     if isinstance(model_or_blocks, nn.Module):
         for mod in model_or_blocks.modules():
-            _SCOPED_EVAL_WEIGHT_CACHE.pop(id(mod), None)
+            mid = id(mod)
+            _SCOPED_EVAL_WEIGHT_CACHE.pop(mid, None)
+            _LORA_WEFF_CACHE.pop(mid, None)
     else:
-        _SCOPED_EVAL_WEIGHT_CACHE.pop(id(model_or_blocks), None)
+        oid = id(model_or_blocks)
+        _SCOPED_EVAL_WEIGHT_CACHE.pop(oid, None)
+        _LORA_WEFF_CACHE.pop(oid, None)
+
+
+def _sig_has_kw(fn: Any, kw: str) -> bool:
+    if fn is None:
+        return False
+    try:
+        import inspect as _inspect
+
+        return kw in _inspect.signature(fn).parameters
+    except (ValueError, TypeError):
+        txt = getattr(fn, "__text_signature__", None) or ""
+        return (f"{kw}=" in txt) or (f"{kw}:" in txt) or (f"{kw}," in txt) or (f"{kw})" in txt)
 
 
 def _param_cache_signature(flat_params: Sequence[Optional[torch.Tensor]]) -> Tuple[Optional[Tuple[int, int]], ...]:
@@ -235,8 +270,15 @@ def resolve_tensorleap_precision(
     base_frozen: bool = False,
     stage: Optional[str] = None,
     for_preln: bool = False,
+    allow_sm89_fp8_test: bool = False,
 ) -> str:
-    """Resolve & validate TensorLeap precision mode (`bf16` unconditional default; hard-ban `fp8` on `sm_80`/PreLn/QAT/LoRA)."""
+    """Resolve & validate TensorLeap precision mode (`bf16` unconditional default).
+
+    Wave-2 `FP8` policy on `PreLnVarlenBridge`: strictly opt-in and restricted to `f32acc`
+    architectures (`sm_120`/`sm_90`/`sm_100` or pro workstation GPUs), hard-banned on `sm_80` A100,
+    consumer `sm_89` (`f16acc`, unless `allow_sm89_fp8_test=True` for isolated synthetic parity),
+    and all QAT / LoRA / frozen-base / M2..M4 / Soup stages.
+    """
     m = str(mode or "off").lower().strip()
     if m == "off":
         return "off"
@@ -245,8 +287,6 @@ def resolve_tensorleap_precision(
     if m not in ("fp32", "bf16", "fp8"):
         raise ValueError(f"Unsupported TensorLeap precision mode='{mode}'. Expected off/auto/fp32/bf16/fp8.")
     if m == "fp8":
-        if for_preln:
-            raise ValueError("PreLnVarlenBridge does not support mode='fp8'; use 'bf16' or 'fp32'.")
         if (device is None or device.type == "cuda") and torch.cuda.is_available():
             dev_idx = _active_dev_index(device)
             props = torch.cuda.get_device_properties(dev_idx)
@@ -255,11 +295,23 @@ def resolve_tensorleap_precision(
                 raise ValueError(
                     f"TensorLeap precision='fp8' is FORBIDDEN on {props.name} (sm_{maj}{minr}); use 'bf16' or 'fp32'."
                 )
+            if for_preln:
+                is_pro = _gpu_is_pro(str(props.name), maj)
+                full_rate_f32_acc = maj in (9, 10, 12) or is_pro
+                if not full_rate_f32_acc and not (allow_sm89_fp8_test and maj == 8 and minr == 9):
+                    raise ValueError(
+                        f"PreLnVarlenBridge precision='fp8' is FORBIDDEN on consumer {props.name} (sm_{maj}{minr}, f16acc); "
+                        "requires sm_90/sm_100/sm_120 f32acc (use 'bf16' or 'fp32')."
+                    )
+        elif for_preln and not allow_sm89_fp8_test:
+            raise ValueError("PreLnVarlenBridge precision='fp8' requires a verified sm_90/sm_100/sm_120 CUDA device.")
         st = str(stage or "").lower().strip()
         if any_qat or has_lora or base_frozen or st in _FP8_BANNED_STAGES:
             raise ValueError(
                 f"TensorLeap precision='fp8' is FORBIDDEN for QAT/LoRA/frozen-base/stage='{st}'; use 'bf16' or 'fp32'."
             )
+        if for_preln and _is_tracing_or_compiling():
+            raise ValueError("PreLnVarlenBridge precision='fp8' is FORBIDDEN during ONNX export / tracing / torch.compile.")
     return m
 
 
@@ -492,7 +544,7 @@ def recommend_v500_hw_profile(
         **common,
         "tier": "workstation-16g-24g",
         "supports_fp8": has_fp8,
-        "fp8_plateau_opt_in_only": has_fp8,
+        "fp8_plateau_opt_in_only": bool(has_fp8 and (is_pro or major in (9, 10, 12))),
         "full_rate_f32_acc": is_pro,
         "splitk_canary": True,
         "large_bias_canary": major == 12,
@@ -1305,7 +1357,12 @@ def get_or_create_preln_bridge(
     return bridge
 
 
-def _eff_preln_linear_weight(mod: Any, *, forbid_sub8: bool = True) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], bool]:
+def _eff_preln_linear_weight(
+    mod: Any,
+    *,
+    forbid_sub8: bool = True,
+    prefer_raw_for_lora: bool = False,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], bool]:
     """Return `(w_eff_or_base, lora_a, lora_b, is_qat)` while enforcing `forbid_sub8` (`ZERO U4` in v5.0.0)."""
     if mod is None:
         return None, None, None, False
@@ -1313,9 +1370,14 @@ def _eff_preln_linear_weight(mod: Any, *, forbid_sub8: bool = True) -> Tuple[Opt
     is_qat = bool(getattr(mod, "qat_active", False))
     if forbid_sub8 and qmode in _FORBIDDEN_SUB8_MODES:
         raise ValueError(f"Sub-8-bit quant_mode='{qmode}' is FORBIDDEN when forbid_sub8=True (v5.0.0 ZERO U4 rule)!")
-    w_eff = _eff_linear_weight(mod)
     lora_a = getattr(mod, "lora_a", None)
     lora_b = getattr(mod, "lora_b", None)
+    if prefer_raw_for_lora and lora_a is not None and lora_b is not None:
+        w_eff = getattr(mod, "w_eff", None)
+        if w_eff is None:
+            w_eff = getattr(mod, "weight", None)
+        return w_eff, lora_a, lora_b, is_qat
+    w_eff = _eff_linear_weight(mod)
     return w_eff, lora_a, lora_b, is_qat
 
 
@@ -1331,6 +1393,7 @@ def _extract_preln_flat_params(
     blocks: nn.ModuleList,
     *,
     forbid_sub8: bool = True,
+    prefer_raw_for_lora: bool = False,
 ) -> Tuple[List[Optional[torch.Tensor]], List[Optional[List[Tuple[Any, ...]]]], bool, bool]:
     """Flatten all 27 interleaved slots per Pre-LN block + separate optional 6-slot LoRA metadata."""
     flat: List[Optional[torch.Tensor]] = []
@@ -1350,7 +1413,7 @@ def _extract_preln_flat_params(
         layer_loras: List[Optional[Tuple[Any, ...]]] = []
         layer_has_lora = False
         for sm in slot_mods:
-            w, la, lb, qf = _eff_preln_linear_weight(sm, forbid_sub8=forbid_sub8)
+            w, la, lb, qf = _eff_preln_linear_weight(sm, forbid_sub8=forbid_sub8, prefer_raw_for_lora=prefer_raw_for_lora)
             ws.append(w)
             any_qat = any_qat or qf
             if la is not None and lb is not None:
@@ -1468,11 +1531,13 @@ def fuse_preln_lora_weff(
     lora_scale: float = 1.0,
     work_dtype: str = "bf16",
     raw_stream: Optional[int] = None,
+    force: bool = False,
 ) -> int:
     """Refresh fused `W_eff = (W_base_deq_f32 + scale * (B_f32 @ A_f32)).to(work_dtype)` ONCE per optimizer step.
 
-    SAFETY INVARIANT: NEVER invoke between `forward()` and `backward()` of the same microbatch / grad-accum window!
-    Reuses `bridge`'s own `CublasLt` + `KernelSuite` handle when available (zero per-call CUDA ctx creation).
+    Version-keyed on `(w_base.data_ptr(), w_base._version, a.data_ptr(), a._version, b.data_ptr(), b._version, w_eff.data_ptr(), work_dtype, scale, base_frozen)`
+    so repeated calls across microbatches (`ga > 1`) skip redundant GEMMs while `opt.step()` triggers an immediate refresh.
+    SAFETY INVARIANT: NEVER invoke with `force=True` between `forward()` and `backward()` of the same microbatch!
     """
     if torch.is_grad_enabled():
         raise RuntimeError("fuse_preln_lora_weff must run under torch.no_grad() outside fwd->bwd windows.")
@@ -1481,6 +1546,7 @@ def fuse_preln_lora_weff(
     fuse_fn = getattr(_tensorleap_py, "lora_weff_fuse_step", None) if _tensorleap_py is not None else None
     bridge_fuse = getattr(bridge, "refresh_lora_weff", None) if bridge is not None else None
     gpu_slots: List[Tuple[Any, ...]] = []
+    pending_sigs: List[Tuple[int, Tuple[Any, ...]]] = []
     stm: Optional[int] = None
     refreshed = 0
     for blk in blocks:
@@ -1495,12 +1561,38 @@ def fuse_preln_lora_weff(
             if la is None or lb is None or w_base is None or w_eff is None:
                 continue
             s_mod = float(getattr(mod, "lora_scale", scale))
+            bfz = bool(getattr(mod, "base_frozen", True))
+            sig = (
+                int(w_base.data_ptr()),
+                int(w_base._version),
+                int(la.data_ptr()),
+                int(la._version),
+                int(lb.data_ptr()),
+                int(lb._version),
+                int(w_eff.data_ptr()),
+                str(work_dtype),
+                s_mod,
+                bfz,
+            )
+            if (not force) and _LORA_WEFF_CACHE.get(id(mod)) == sig:
+                continue
             if bridge is not None and w_eff.is_cuda and (bridge_fuse is not None or fuse_fn is not None):
                 if stm is None:
                     stm = int(torch.cuda.current_stream(w_eff.device).cuda_stream) if raw_stream is None else int(raw_stream)
                 w_eff_f32 = getattr(mod, "w_eff_f32", None)
                 la_w = getattr(mod, "lora_a_work", None)
                 lb_w = getattr(mod, "lora_b_work", None)
+                if work_dtype == "bf16" and (la_w is None or lb_w is None):
+                    if la_w is None:
+                        la_w = la.detach().to(dtype=torch.bfloat16).contiguous()
+                        mod.lora_a_work = la_w
+                    else:
+                        la_w.copy_(la.detach().to(dtype=torch.bfloat16))
+                    if lb_w is None:
+                        lb_w = lb.detach().to(dtype=torch.bfloat16).contiguous()
+                        mod.lora_b_work = lb_w
+                    else:
+                        lb_w.copy_(lb.detach().to(dtype=torch.bfloat16))
                 gpu_slots.append(
                     (
                         int(w_base.data_ptr()),
@@ -1514,12 +1606,19 @@ def fuse_preln_lora_weff(
                         int(w_base.shape[1]),
                         int(la.shape[0]),
                         s_mod,
-                        bool(getattr(mod, "base_frozen", True)),
+                        bfz,
                     )
                 )
             else:
                 merged = w_base.float() + s_mod * (lb.float() @ la.float())
                 w_eff.copy_(merged.to(dtype=dt_torch))
+                la_w = getattr(mod, "lora_a_work", None)
+                lb_w = getattr(mod, "lora_b_work", None)
+                if la_w is not None:
+                    la_w.copy_(la.detach().to(dtype=dt_torch))
+                if lb_w is not None:
+                    lb_w.copy_(lb.detach().to(dtype=dt_torch))
+            pending_sigs.append((id(mod), sig))
             refreshed += 1
     if gpu_slots and stm is not None:
         if bridge_fuse is not None:
@@ -1527,12 +1626,26 @@ def fuse_preln_lora_weff(
         else:
             assert fuse_fn is not None
             fuse_fn(bridge, stm, work_dtype, gpu_slots)
-    invalidate_scoped_eval_cache(blocks)
+    if pending_sigs:
+        invalidate_scoped_eval_cache(blocks)
+        for mid, sig in pending_sigs:
+            _LORA_WEFF_CACHE[mid] = sig
     return refreshed
 
 
+_PRELN_LORA_TO_LAYER_SLOT: Tuple[int, ...] = (0, 2, 4, 6, 23, 25)
+
+
+def _bridge_supports_w2_zero_eval(bridge: Any) -> bool:
+    return bool(
+        hasattr(bridge, "grad_norm_sq_f32")
+        or _sig_has_kw(getattr(bridge, "forward", None), "recompute_ffn_up")
+        or _sig_has_kw(getattr(bridge, "forward", None), "skip_out_ptrs")
+    )
+
+
 class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
-    """Reentrant, zero-copy CUDA-stream autograd function for generic `PreLnVarlenBridge`."""
+    """Reentrant, zero-copy CUDA-stream autograd function for generic `PreLnVarlenBridge` (Wave-2)."""
 
     @staticmethod
     def forward(
@@ -1551,18 +1664,27 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
         total_tokens: int,
         max_seqlen: int,
         n_layers: int,
-        n_skips: int,
+        req_skips_t: Tuple[int, ...],
         bridge: Any,
         work_dtype_str: str,
         use_fp8_gemm: bool,
         eval_cache_tag: Optional[Tuple[Any, ...]],
         bridge_cfg_flags: Optional[Dict[str, Any]],
-        *flat_params: Optional[torch.Tensor],
+        recompute_ffn_up: bool,
+        lora_meta_slots: Optional[Tuple[Tuple[int, int, int, float, bool], ...]],
+        n_flat_params: int,
+        *all_tensors: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, ...]:
         if bwd_start_layer < 0 or bwd_start_layer > n_layers:
             raise ValueError(f"bwd_start_layer={bwd_start_layer} out of [0, {n_layers}]")
         if bwd_start_layer > 0 and ctx.needs_input_grad[0]:
             raise ValueError("bwd_start_layer > 0 requires dx_out disabled (input x must not require grad)")
+
+        flat_params = all_tensors[:n_flat_params]
+        lora_pack = all_tensors[n_flat_params:]
+        n_lora_slots = 0 if lora_meta_slots is None else len(lora_meta_slots)
+        if len(lora_pack) != n_lora_slots * 4:
+            raise ValueError(f"Expected {n_lora_slots * 4} trailing LoRA tensors (wb,w_eff_f32,a,b), got {len(lora_pack)}")
 
         torch_work_dtype = torch.bfloat16 if work_dtype_str == "bf16" else torch.float32
         elem_bytes = 2 if work_dtype_str == "bf16" else 4
@@ -1587,7 +1709,7 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
         def _is_fp32_pinned_slot(flat_idx: int) -> bool:
             return (flat_idx % _PRELN_LAYER_SLOTS) in _PRELN_FP32_PINNED_SLOTS
 
-        use_slab = work_dtype_str == "bf16"
+        use_slab = (work_dtype_str == "bf16") and (n_lora_slots == 0)
         w_slab: Optional[torch.Tensor] = None
         slot_offsets: Optional[List[Optional[int]]] = None
         fp32_pinned_work: Dict[int, torch.Tensor] = {}
@@ -1626,33 +1748,128 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
             w_work = [
                 None
                 if t is None
-                else (t.detach() if (t.dtype == torch_work_dtype and t.is_contiguous()) else t.detach().to(dtype=torch_work_dtype).contiguous())
-                for t in flat_params
+                else (
+                    (t.detach() if (t.dtype == torch.float32 and t.is_contiguous()) else t.detach().float().contiguous())
+                    if _is_fp32_pinned_slot(i)
+                    else (t.detach() if (t.dtype == torch_work_dtype and t.is_contiguous()) else t.detach().to(dtype=torch_work_dtype).contiguous())
+                )
+                for i, t in enumerate(flat_params)
             ]
             layer_ptrs = _build_strided_ptr_table(w_work, n_layers, _PRELN_LAYER_SLOTS)
 
-        out_hidden = torch.empty((B, L, D), dtype=torch_work_dtype, device=device)
+        lora_ptrs_arg: Optional[List[List[Optional[Tuple[Any, ...]]]]] = None
+        lora_save_tensors: List[torch.Tensor] = []
+        lora_orig_dtypes: List[Tuple[torch.dtype, torch.dtype]] = []
+        lora_orig_shapes: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = []
+        if n_lora_slots > 0 and lora_meta_slots is not None:
+            lora_ptrs_arg = [[None] * 6 for _ in range(n_layers)]
+            for k, (lid, s6, rank, s_mod, slot_frozen) in enumerate(lora_meta_slots):
+                wb_raw, weff_f32_raw, la_raw, lb_raw = lora_pack[k * 4 : k * 4 + 4]
+                if wb_raw is None or la_raw is None or lb_raw is None:
+                    raise ValueError(f"Active LoRA slot (layer={lid}, slot={s6}) missing w_base/lora_a/lora_b.")
+                wb_f32 = wb_raw.detach() if (wb_raw.dtype == torch.float32 and wb_raw.is_contiguous()) else wb_raw.detach().float().contiguous()
+                weff_f32_ptr = 0
+                weff_f32_t: Optional[torch.Tensor] = None
+                if weff_f32_raw is not None:
+                    weff_f32_t = weff_f32_raw.detach() if (weff_f32_raw.dtype == torch.float32 and weff_f32_raw.is_contiguous()) else weff_f32_raw.detach().float().contiguous()
+                    weff_f32_ptr = int(weff_f32_t.data_ptr())
+                af = la_raw.detach() if (la_raw.dtype == torch.float32 and la_raw.is_contiguous()) else la_raw.detach().float().contiguous()
+                bf = lb_raw.detach() if (lb_raw.dtype == torch.float32 and lb_raw.is_contiguous()) else lb_raw.detach().float().contiguous()
+                aw = af if work_dtype_str == "fp32" else af.to(dtype=torch_work_dtype).contiguous()
+                bw = bf if work_dtype_str == "fp32" else bf.to(dtype=torch_work_dtype).contiguous()
+                assert w_work is not None
+                w_eff_work_t = w_work[lid * _PRELN_LAYER_SLOTS + _PRELN_LORA_TO_LAYER_SLOT[s6]]
+                if w_eff_work_t is None:
+                    raise ValueError(f"Active LoRA slot (layer={lid}, slot={s6}) missing w_eff tensor.")
+                lora_ptrs_arg[lid][s6] = (
+                    int(wb_f32.data_ptr()),
+                    weff_f32_ptr,
+                    int(w_eff_work_t.data_ptr()),
+                    int(af.data_ptr()),
+                    int(bf.data_ptr()),
+                    int(aw.data_ptr()),
+                    int(bw.data_ptr()),
+                    int(wb_f32.shape[0]),
+                    int(wb_f32.shape[1]),
+                    int(rank),
+                    float(s_mod),
+                    bool(slot_frozen),
+                )
+                lora_orig_dtypes.append((la_raw.dtype, lb_raw.dtype))
+                lora_orig_shapes.append((tuple(la_raw.shape), tuple(lb_raw.shape)))
+                lora_save_tensors.extend([wb_f32, af, bf, aw, bw])
+                if weff_f32_t is not None:
+                    lora_save_tensors.append(weff_f32_t)
 
-        # `preln_varlen_bridge.rs` requires caller-owned `saved_acts` buffer sized to `saved_acts_bytes`
-        # even during eval forward (reuse per-(device, stream) buffer when `not need_bwd`!).
+        last_idx = n_layers - 1
+        out_hidden = torch.empty((B, L, D), dtype=torch_work_dtype, device=device)
+        skip_outs_by_layer: Dict[int, torch.Tensor] = {}
+        skip_out_ptrs_list: Optional[List[int]] = None
+        fwd_supports_skips = _sig_has_kw(bridge.forward, "skip_out_ptrs")
+        fwd_supports_recomp = _sig_has_kw(bridge.forward, "recompute_ffn_up")
+        fwd_supports_fp8 = _sig_has_kw(bridge.forward, "use_fp8_gemm")
+        if any(rid != last_idx for rid in req_skips_t):
+            if not fwd_supports_skips:
+                raise RuntimeError("PreLnVarlenBridge.forward does not accept skip_out_ptrs for intermediate skip_layers.")
+            skip_out_ptrs_list = [0] * n_layers
+            for rid in req_skips_t:
+                if rid == last_idx:
+                    skip_outs_by_layer[rid] = out_hidden
+                else:
+                    st = torch.empty((B, L, D), dtype=torch_work_dtype, device=device)
+                    skip_outs_by_layer[rid] = st
+                    skip_out_ptrs_list[rid] = int(st.data_ptr())
+        else:
+            skip_outs_by_layer[last_idx] = out_hidden
+
         cur_stream = torch.cuda.current_stream(device)
         raw_stream = int(cur_stream.cuda_stream)
-        act_bytes = int(bridge.saved_acts_bytes(int(total_tokens), int(B), work_dtype_str))
-        if need_bwd:
-            saved_acts = torch.empty((act_bytes,), dtype=torch.uint8, device=device)
+        use_zero_vram_eval = (not need_bwd) and _bridge_supports_w2_zero_eval(bridge)
+        if use_zero_vram_eval:
+            saved_acts: Optional[torch.Tensor] = None
+            act_bytes = 0
+            saved_acts_ptr = 0
         else:
-            saved_acts = _get_eval_saved_acts_buf(device, raw_stream, act_bytes)
-        saved_acts_ptr = int(saved_acts.data_ptr())
+            sab_kwargs: Dict[str, Any] = {}
+            if _sig_has_kw(bridge.saved_acts_bytes, "recompute_ffn_up"):
+                sab_kwargs["recompute_ffn_up"] = bool(recompute_ffn_up)
+            if _sig_has_kw(bridge.saved_acts_bytes, "bwd_start_layer_hint"):
+                sab_kwargs["bwd_start_layer_hint"] = int(bwd_start_layer)
+            act_bytes = int(bridge.saved_acts_bytes(int(total_tokens), int(B), work_dtype_str, **sab_kwargs))
+            if need_bwd:
+                saved_acts = torch.empty((act_bytes,), dtype=torch.uint8, device=device)
+            else:
+                saved_acts = _get_eval_saved_acts_buf(device, raw_stream, act_bytes)
+            saved_acts_ptr = int(saved_acts.data_ptr())
+
         x_w.record_stream(cur_stream)
         cu_i32.record_stream(cur_stream)
-        saved_acts.record_stream(cur_stream)
+        if saved_acts is not None:
+            saved_acts.record_stream(cur_stream)
         if w_slab is not None:
             w_slab.record_stream(cur_stream)
         for _pt in fp32_pinned_work.values():
             _pt.record_stream(cur_stream)
+        for _lt in lora_save_tensors:
+            _lt.record_stream(cur_stream)
+        for _st in skip_outs_by_layer.values():
+            _st.record_stream(cur_stream)
         for _mt in (pos_ids_c, pos_u_c, rope_mask_c, mod_id_c, causal_end_c):
             if _mt is not None:
                 _mt.record_stream(cur_stream)
+
+        fwd_kwargs: Dict[str, Any] = {}
+        if fwd_supports_skips and skip_out_ptrs_list is not None:
+            fwd_kwargs["skip_out_ptrs"] = skip_out_ptrs_list
+        if fwd_supports_recomp:
+            fwd_kwargs["recompute_ffn_up"] = bool(recompute_ffn_up)
+        if _sig_has_kw(bridge.forward, "bwd_start_layer_hint") and need_bwd:
+            fwd_kwargs["bwd_start_layer_hint"] = int(bwd_start_layer)
+        if fwd_supports_fp8:
+            fwd_kwargs["use_fp8_gemm"] = bool(use_fp8_gemm)
+
+        _is_causal_v = bool((bridge_cfg_flags or {}).get("is_causal", False))
+        _apply_rope_v = bool((bridge_cfg_flags or {}).get("apply_rope", True))
         bridge.forward(
             raw_stream,
             work_dtype_str,
@@ -1667,15 +1884,16 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
             int(total_tokens),
             int(max_seqlen),
             layer_ptrs,
-            None,
-            False,
+            lora_ptrs_arg,
+            _is_causal_v,
             0 if mod_id_c is None else int(mod_id_c.data_ptr()),
             int(allow_mask_u64),
             0 if causal_end_c is None else int(causal_end_c.data_ptr()),
             int(global_kv_prefix),
             0 if rope_mask_c is None else int(rope_mask_c.data_ptr()),
             0 if pos_u_c is None else int(pos_u_c.data_ptr()),
-            True,
+            _apply_rope_v,
+            **fwd_kwargs,
         )
 
         ctx.bridge = bridge
@@ -1689,12 +1907,14 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
         ctx.total_tokens = int(total_tokens)
         ctx.max_seqlen = int(max_seqlen)
         ctx.n_layers = int(n_layers)
-        ctx.n_skips = int(n_skips)
+        ctx.req_skips_t = tuple(int(r) for r in req_skips_t)
         ctx.act_bytes = int(act_bytes)
         ctx.allow_mask_u64 = int(allow_mask_u64)
         ctx.global_kv_prefix = int(global_kv_prefix)
         ctx.bwd_start_layer = int(bwd_start_layer)
         ctx.base_frozen = bool(base_frozen)
+        ctx.use_fp8_gemm = bool(use_fp8_gemm)
+        ctx.recompute_ffn_up = bool(recompute_ffn_up)
         ctx.orig_dtypes = orig_dtypes
         ctx.orig_shapes = orig_shapes
         ctx.non_null_indices = non_null_indices
@@ -1702,6 +1922,12 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
         ctx.slot_offsets = slot_offsets
         ctx.bridge_cfg_flags = bridge_cfg_flags
         ctx.fp32_pinned_indices = sorted(fp32_pinned_work.keys())
+        ctx.n_flat_params = int(n_flat_params)
+        ctx.lora_meta_slots = lora_meta_slots
+        ctx.lora_ptrs_arg = lora_ptrs_arg
+        ctx.lora_orig_dtypes = lora_orig_dtypes
+        ctx.lora_orig_shapes = lora_orig_shapes
+        ctx.n_lora_saved = len(lora_save_tensors)
 
         opt_meta = [t for t in (pos_ids_c, pos_u_c, rope_mask_c, mod_id_c, causal_end_c) if t is not None]
         ctx.opt_meta_present = (
@@ -1712,25 +1938,26 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
             causal_end_c is not None,
         )
         if need_bwd:
+            assert saved_acts is not None
             if cu_i32.is_inference():
                 cu_i32 = cu_i32.clone()
             opt_meta = [t.clone() if t.is_inference() else t for t in opt_meta]
             if use_slab and w_slab is not None:
                 pinned_tensors = [fp32_pinned_work[i] for i in ctx.fp32_pinned_indices]
-                ctx.save_for_backward(saved_acts, cu_i32, w_slab, *pinned_tensors, *opt_meta)
+                ctx.save_for_backward(saved_acts, cu_i32, w_slab, *pinned_tensors, *lora_save_tensors, *opt_meta)
             else:
                 assert w_work is not None
-                ctx.save_for_backward(saved_acts, cu_i32, *[w_work[i] for i in non_null_indices], *opt_meta)
+                ctx.save_for_backward(saved_acts, cu_i32, *[w_work[i] for i in non_null_indices], *lora_save_tensors, *opt_meta)
 
-        return (out_hidden,)
+        return tuple(skip_outs_by_layer[rid] for rid in req_skips_t)
 
     @staticmethod
-    def backward(ctx: Any, grad_out: Optional[torch.Tensor]) -> Tuple[Optional[torch.Tensor], ...]:
+    def backward(ctx: Any, *grad_outs: Optional[torch.Tensor]) -> Tuple[Optional[torch.Tensor], ...]:
         saved = ctx.saved_tensors
         saved_acts = saved[0]
         cu_i32 = saved[1]
         n_layers = ctx.n_layers
-        n_params = n_layers * _PRELN_LAYER_SLOTS
+        n_params = ctx.n_flat_params
         device = saved_acts.device
         work_dtype = ctx.torch_work_dtype
 
@@ -1751,6 +1978,9 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
                 w_work[idx] = t
             layer_ptrs = _build_strided_ptr_table(w_work, n_layers, _PRELN_LAYER_SLOTS)
 
+        if ctx.n_lora_saved:
+            cursor += ctx.n_lora_saved
+
         meta_ptrs: List[int] = []
         for present in ctx.opt_meta_present:
             if present:
@@ -1760,13 +1990,31 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
                 meta_ptrs.append(0)
         pos_ids_ptr, pos_u_ptr, rope_mask_ptr, mod_id_ptr, causal_end_ptr = meta_ptrs
 
+        last_idx = n_layers - 1
+        grad_by_layer = {int(rid): g for rid, g in zip(ctx.req_skips_t, grad_outs)}
+        g_last = grad_by_layer.get(last_idx)
         dy_work = (
             torch.zeros((ctx.B, ctx.L, ctx.D), dtype=work_dtype, device=device)
-            if grad_out is None
-            else (grad_out if (grad_out.dtype == work_dtype and grad_out.is_contiguous()) else grad_out.to(dtype=work_dtype).contiguous())
+            if g_last is None
+            else (g_last if (g_last.dtype == work_dtype and g_last.is_contiguous()) else g_last.to(dtype=work_dtype).contiguous())
         )
+        d_skip_tensors: List[torch.Tensor] = []
+        d_skip_ptrs_list: Optional[List[int]] = None
+        if any(rid != last_idx and grad_by_layer.get(rid) is not None for rid in ctx.req_skips_t):
+            if not _sig_has_kw(ctx.bridge.backward, "d_skip_ptrs"):
+                raise RuntimeError("PreLnVarlenBridge.backward does not accept d_skip_ptrs for intermediate skip_layers.")
+            d_skip_ptrs_list = [0] * n_layers
+            for rid in ctx.req_skips_t:
+                if rid == last_idx:
+                    continue
+                gs = grad_by_layer.get(rid)
+                if gs is None or rid < ctx.bwd_start_layer:
+                    continue
+                gs_w = gs if (gs.dtype == work_dtype and gs.is_contiguous()) else gs.to(dtype=work_dtype).contiguous()
+                d_skip_tensors.append(gs_w)
+                d_skip_ptrs_list[rid] = int(gs_w.data_ptr())
 
-        n_leading = 20
+        n_leading = 23
         compute_dw_base = not ctx.base_frozen
         grad_offsets: List[Optional[int]] = [None] * n_params
         cur = 0
@@ -1791,10 +2039,48 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
         g_slab = torch.zeros((max(16, (cur + 15) & ~15),), dtype=torch.float32, device=device)
         grad_ptrs = _build_strided_slab_ptr_table(int(g_slab.data_ptr()), 4, grad_offsets, n_layers, _PRELN_LAYER_SLOTS)
 
+        lora_g_ptrs: Optional[List[Optional[List[Optional[Tuple[int, int]]]]]] = None
+        lora_g_bufs: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
+        if ctx.lora_meta_slots is not None and ctx.lora_ptrs_arg is not None:
+            lora_g_ptrs = [[None] * 6 for _ in range(n_layers)]
+            for k, (lid, s6, _rank, _s_mod, _slot_frozen) in enumerate(ctx.lora_meta_slots):
+                if lid < ctx.bwd_start_layer:
+                    lora_g_bufs.append(None)
+                    continue
+                shp_a, shp_b = ctx.lora_orig_shapes[k]
+                da = torch.empty(shp_a, dtype=torch.float32, device=device)
+                db = torch.empty(shp_b, dtype=torch.float32, device=device)
+                lora_g_bufs.append((da, db))
+                lora_g_ptrs[lid][s6] = (int(da.data_ptr()), int(db.data_ptr()))
+
         dx_work = torch.empty((ctx.B, ctx.L, ctx.D), dtype=work_dtype, device=device) if ctx.needs_input_grad[0] else None
         dx_ptr = int(dx_work.data_ptr()) if dx_work is not None else 0
 
-        raw_stream = int(torch.cuda.current_stream(device).cuda_stream)
+        cur_stream = torch.cuda.current_stream(device)
+        raw_stream = int(cur_stream.cuda_stream)
+        dy_work.record_stream(cur_stream)
+        g_slab.record_stream(cur_stream)
+        if dx_work is not None:
+            dx_work.record_stream(cur_stream)
+        for _gs in d_skip_tensors:
+            _gs.record_stream(cur_stream)
+        for _pair in lora_g_bufs:
+            if _pair is not None:
+                _pair[0].record_stream(cur_stream)
+                _pair[1].record_stream(cur_stream)
+
+        bwd_kwargs: Dict[str, Any] = {}
+        if _sig_has_kw(ctx.bridge.backward, "d_skip_ptrs") and d_skip_ptrs_list is not None:
+            bwd_kwargs["d_skip_ptrs"] = d_skip_ptrs_list
+        if _sig_has_kw(ctx.bridge.backward, "recompute_ffn_up"):
+            bwd_kwargs["recompute_ffn_up"] = bool(ctx.recompute_ffn_up)
+        if _sig_has_kw(ctx.bridge.backward, "bwd_start_layer_hint"):
+            bwd_kwargs["bwd_start_layer_hint"] = int(ctx.bwd_start_layer)
+        if _sig_has_kw(ctx.bridge.backward, "use_fp8_gemm"):
+            bwd_kwargs["use_fp8_gemm"] = bool(ctx.use_fp8_gemm)
+
+        _is_causal_b = bool((ctx.bridge_cfg_flags or {}).get("is_causal", False))
+        _apply_rope_b = bool((ctx.bridge_cfg_flags or {}).get("apply_rope", True))
         ctx.bridge.backward(
             raw_stream,
             ctx.work_dtype_str,
@@ -1810,18 +2096,19 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
             ctx.max_seqlen,
             layer_ptrs,
             grad_ptrs,
-            None,
-            None,
-            False,
+            ctx.lora_ptrs_arg,
+            lora_g_ptrs,
+            _is_causal_b,
             mod_id_ptr,
             ctx.allow_mask_u64,
             causal_end_ptr,
             ctx.global_kv_prefix,
             rope_mask_ptr,
             pos_u_ptr,
-            True,
+            _apply_rope_b,
             int(ctx.bwd_start_layer),
             bool(compute_dw_base),
+            **bwd_kwargs,
         )
 
         dx_out = (dx_work if dx_work.dtype == ctx.x_orig_dtype else dx_work.to(dtype=ctx.x_orig_dtype)) if dx_work is not None else None
@@ -1839,7 +2126,19 @@ class _TensorLeapPreLnVarlenFn(torch.autograd.Function):
                 dt = ctx.orig_dtypes[idx]
                 param_grads.append(gb if gb.dtype == dt else gb.to(dtype=dt))
 
-        return (dx_out, *([None] * (n_leading - 1)), *param_grads)
+        lora_grads: List[Optional[torch.Tensor]] = []
+        if ctx.lora_meta_slots is not None:
+            for k, pair in enumerate(lora_g_bufs):
+                if pair is None:
+                    lora_grads.extend([None, None, None, None])
+                else:
+                    da, db = pair
+                    dt_a, dt_b = ctx.lora_orig_dtypes[k]
+                    ga_out = da if da.dtype == dt_a else da.to(dtype=dt_a)
+                    gb_out = db if db.dtype == dt_b else db.to(dtype=dt_b)
+                    lora_grads.extend([None, None, ga_out, gb_out])
+
+        return (dx_out, *([None] * (n_leading - 1)), *param_grads, *lora_grads)
 
 
 def run_tensorleap_preln_backbone(
@@ -1860,6 +2159,10 @@ def run_tensorleap_preln_backbone(
     base_frozen: bool = False,
     bwd_start_layer: int = 0,
     forbid_sub8: bool = True,
+    recompute_ffn_up: bool = False,
+    is_causal: Optional[bool] = None,
+    apply_rope: Optional[bool] = None,
+    allow_sm89_fp8_test: bool = False,
     precomputed_cu_seqlens: Optional[torch.Tensor] = None,
     precomputed_total_tokens: Optional[int] = None,
     precomputed_max_seqlen: Optional[int] = None,
@@ -1887,7 +2190,11 @@ def run_tensorleap_preln_backbone(
     if dev_idx not in _SM120_SAFETY_APPLIED:
         configure_blackwell_sm120_safety(x.device)
 
-    flat_params, _lora_meta, any_qat, has_lora = _extract_preln_flat_params(blocks, forbid_sub8=forbid_sub8)
+    flat_params, lora_meta, any_qat, has_lora = _extract_preln_flat_params(
+        blocks,
+        forbid_sub8=forbid_sub8,
+        prefer_raw_for_lora=True,
+    )
     m = resolve_tensorleap_precision(
         m_raw,
         x.device,
@@ -1896,21 +2203,35 @@ def run_tensorleap_preln_backbone(
         base_frozen=base_frozen,
         stage=stage,
         for_preln=True,
+        allow_sm89_fp8_test=allow_sm89_fp8_test,
     )
     if m == "off":
         return None
-    # `PreLnVarlenBridge` currently emits the final hidden tensor directly (no intermediate skip taps),
-    # and fused-LoRA `lora_ptrs` autograd wiring lands with the PyO3 `LoraSlotPtrs` binding; fail closed to PyTorch
-    # whenever intermediate skip taps or active LoRA slots are requested so no tap/grad is silently dropped!
     n_layers = len(blocks)
     last_idx = n_layers - 1
     orig_skips = [int(i) for i in getattr(model, "skip_layers", ())]
     t1_attr = getattr(model, "tier1_layers", None)
     t1_idx = (int(t1_attr) - 1) if (t1_attr is not None and 0 < int(t1_attr) <= n_layers) else None
+
+    lora_meta_slots: List[Tuple[int, int, int, float, bool]] = []
+    lora_tensors: List[Optional[torch.Tensor]] = []
     if has_lora:
-        return None
-    if any(i != last_idx for i in orig_skips) or (t1_idx is not None and t1_idx != last_idx):
-        return None
+        for lid, layer_loras in enumerate(lora_meta):
+            if not layer_loras:
+                continue
+            for s6, entry in enumerate(layer_loras):
+                if entry is None:
+                    continue
+                sm, la, lb = entry
+                wb = getattr(sm, "w_base_deq_f32", None)
+                weff = getattr(sm, "w_eff", None)
+                if wb is None or weff is None:
+                    return None
+                weff_f32 = getattr(sm, "w_eff_f32", None)
+                s_mod = float(getattr(sm, "lora_scale", 1.0))
+                slot_frozen = bool(getattr(sm, "base_frozen", base_frozen))
+                lora_meta_slots.append((lid, s6, int(la.shape[0]), s_mod, slot_frozen))
+                lora_tensors.extend([wb, weff_f32, la, lb])
 
     if precomputed_cu_seqlens is not None and precomputed_total_tokens is not None and precomputed_max_seqlen is not None:
         cu_seqlens = precomputed_cu_seqlens
@@ -1930,10 +2251,18 @@ def run_tensorleap_preln_backbone(
         if is_contig == 0 or total_tokens <= 0 or max_seqlen <= 0:
             return None
 
-    req_skips = [last_idx]
+    req_skips_set = set(orig_skips)
+    req_skips_set.add(last_idx)
+    if t1_idx is not None:
+        req_skips_set.add(t1_idx)
+    req_skips = tuple(sorted(req_skips_set))
 
     ov = dict(config_overrides or {})
     ov.setdefault("forbid_sub8", bool(forbid_sub8))
+    if is_causal is not None:
+        ov["is_causal"] = bool(is_causal)
+    if apply_rope is not None:
+        ov["apply_rope"] = bool(apply_rope)
     cfg = build_v500_preln_config(preset if preset is not None else model, **ov)
     if int(cfg["dim"]) != int(D) or int(cfg["n_layers"]) != int(n_layers):
         raise ValueError(f"PreLn config mismatch: cfg=(dim={cfg['dim']}, n_layers={cfg['n_layers']}) vs x/blocks=({D}, {n_layers})")
@@ -1970,7 +2299,25 @@ def run_tensorleap_preln_backbone(
         forbid_sub8=bool(cfg["forbid_sub8"]),
     )
 
-    eval_cache_tag = None if (any_qat or torch.is_grad_enabled()) else (id(blocks), dev_idx, work_dtype_str)
+    if any(r != last_idx for r in req_skips) and not (
+        _sig_has_kw(bridge.forward, "skip_out_ptrs") and _sig_has_kw(bridge.backward, "d_skip_ptrs")
+    ):
+        return None
+    if (is_causal is not None and not _sig_has_kw(bridge.forward, "is_causal")) or (
+        apply_rope is not None and not _sig_has_kw(bridge.forward, "apply_rope")
+    ):
+        return None
+
+    if has_lora:
+        with torch.no_grad():
+            fuse_preln_lora_weff(
+                blocks,
+                bridge=bridge,
+                lora_scale=1.0,
+                work_dtype=work_dtype_str,
+            )
+
+    eval_cache_tag = None if (any_qat or has_lora or torch.is_grad_enabled()) else (id(blocks), dev_idx, work_dtype_str)
     bridge_cfg_flags = {
         "l0_attn_norm_identity": bool(cfg["l0_attn_norm_identity"]),
         "norm_kind": str(cfg["norm_kind"]),
@@ -1979,6 +2326,8 @@ def run_tensorleap_preln_backbone(
         "headwise_gate": bool(cfg["headwise_gate"]),
         "value_residual_anchors": tuple(cfg["value_residual_anchors"]),
         "causal_dwconv_k": int(cfg["causal_dwconv_k"]),
+        "is_causal": bool(cfg.get("is_causal", False if is_causal is None else is_causal)),
+        "apply_rope": bool(cfg.get("apply_rope", True if apply_rope is None else apply_rope)),
     }
     outs = _TensorLeapPreLnVarlenFn.apply(
         x,
@@ -1995,13 +2344,17 @@ def run_tensorleap_preln_backbone(
         total_tokens,
         max_seqlen,
         n_layers,
-        len(req_skips),
+        req_skips,
         bridge,
         work_dtype_str,
         use_fp8,
         eval_cache_tag,
         bridge_cfg_flags,
+        bool(recompute_ffn_up and (not use_fp8)),
+        tuple(lora_meta_slots) if has_lora else None,
+        len(flat_params),
         *flat_params,
+        *lora_tensors,
     )
 
     in_bf16_amp = (
@@ -2022,6 +2375,221 @@ def run_tensorleap_preln_backbone(
         t1_norm = getattr(model, "t1_norm", None)
         h_t1 = (t1_norm(out_by_layer[t1_idx]) if t1_norm is not None else out_by_layer[t1_idx]) * m_tok
     return h_last, skip_toks, h_t1
+
+
+def classify_v500_no_decay_and_engram_row0(name: str, shape: Sequence[int]) -> Tuple[int, bool]:
+    """Return `(qat_flags, exclude_row0)` encoding MeguvizCAC v5.0.0 `#382` §5 optimizer rules.
+
+    `QAT_FLAG_NO_DECAY` (bit 0) applies to `g1_gate.{weight,bias}`, `resformer_g`/`vres_logit`,
+    `engram.gate`, `SubLN`/`LN`, `BN`, and biases. Narrow `engram.emb_*` tables additionally
+    exclude `row 0` (`+cols` offset) so `row 0 === +0.0f` never drifts under AdamW/QAT.
+    """
+    low = str(name or "").lower()
+    is_engram_emb = ("engram" in low) and ("emb" in low) and len(shape) == 2
+    no_decay = (
+        is_engram_emb
+        or low.endswith(".bias")
+        or ("bias" in low.split(".")[-1])
+        or ("g1_gate" in low)
+        or ("headwise_gate" in low)
+        or ("resformer_g" in low)
+        or ("resf_g" in low)
+        or ("vres_logit" in low)
+        or ("engram.gate" in low)
+        or ("sub_ln" in low)
+        or ("sub_o" in low)
+        or ("sub_down" in low)
+        or ("layernorm" in low)
+        or ("rmsnorm" in low)
+        or (".ln1" in low)
+        or (".ln2" in low)
+        or (".q_norm" in low)
+        or (".k_norm" in low)
+        or ("bn" in low.split("."))
+        or (len(shape) <= 1)
+    )
+    return (QAT_FLAG_NO_DECAY if no_decay else 0), is_engram_emb
+
+
+def build_v500_qat_row_spans(
+    entries: Sequence[Tuple[str, Sequence[int], int, int]],
+    *,
+    forbid_sub8: bool = True,
+) -> List[Tuple[int, int, int, int, int, int, int]]:
+    """Build packed 48B `QatRowSpanDesc` tuples `(elem_offset, len, row_cols, unit_start, unit_end, mode, flags)`.
+
+    Each entry is `(param_name, shape, base_elem_offset, quant_mode)`. Enforces `forbid_sub8=True`
+    (`ZERO U4` rule), attaches `QAT_FLAG_NO_DECAY`, and starts `engram.emb_*` spans at
+    `base_elem_offset + row_cols` so `row 0 === +0.0f` stays strictly frozen.
+    """
+    spans: List[Tuple[int, int, int, int, int, int, int]] = []
+    unit_cur = 0
+    for name, shape, base_off, mode in entries:
+        qmode = int(mode)
+        if qmode < 0 or qmode > 5:
+            raise ValueError(f"Unknown QAT mode={qmode} on '{name}' (expected 0..5)!")
+        if forbid_sub8 and qmode in (2, 3, 4):
+            raise ValueError(f"Sub-8-bit QAT mode={qmode} on '{name}' is FORBIDDEN when forbid_sub8=True!")
+        shp = tuple(int(s) for s in shape)
+        rows = shp[0] if len(shp) >= 2 else 1
+        cols = 1
+        for d in shp[1:]:
+            cols *= d
+        if len(shp) == 1:
+            cols = shp[0]
+        flags, excl_row0 = classify_v500_no_decay_and_engram_row0(name, shp)
+        elem_off = int(base_off)
+        eff_rows = rows
+        if excl_row0 and rows > 0:
+            elem_off += cols
+            eff_rows = rows - 1
+        if eff_rows <= 0 or cols <= 0:
+            continue
+        length = eff_rows * cols
+        span_units = ((length + cols - 1) // cols) if qmode == 5 else ((length + 63) // 64)
+        spans.append((elem_off, length, cols, unit_cur, unit_cur + span_units, qmode, flags))
+        unit_cur += span_units
+    return spans
+
+
+def validate_optim_params_dict(optim_params: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate all 12 required `adamw_fused_step_qat_w8row` keys (`#387` exact contract)."""
+    import math as _math
+
+    if not isinstance(optim_params, dict):
+        raise ValueError("optim_params must be a dict containing all 12 required keys.")
+    out: Dict[str, Any] = {}
+    for k in _REQUIRED_OPTIM_PARAM_KEYS:
+        if k not in optim_params:
+            raise ValueError(f"Missing required optim_params key: '{k}'")
+        v = optim_params[k]
+        if k in ("use_ema", "skip_update"):
+            out[k] = bool(v)
+        else:
+            fv = float(v)
+            if not _math.isfinite(fv):
+                raise ValueError(f"Non-finite optim_params['{k}']={v!r}")
+            out[k] = fv
+    if out["inv_bias_corr1"] <= 0.0 or out["inv_bias_corr2"] <= 0.0:
+        raise ValueError("optim_params inv_bias_corr1 and inv_bias_corr2 must be strictly > 0.")
+    if out["eps"] <= 0.0:
+        raise ValueError("optim_params eps must be strictly > 0.")
+    return out
+
+
+def fused_adamw_w8_per_row_step(
+    bridge: Any,
+    master_fp32: torch.Tensor,
+    grad_fp32: torch.Tensor,
+    m_fp32: torch.Tensor,
+    v_fp32: torch.Tensor,
+    work_weights: torch.Tensor,
+    spans_host: Sequence[Tuple[int, int, int, int, int, int, int]],
+    optim_params: Dict[str, Any],
+    *,
+    n_decay: int,
+    total_params: Optional[int] = None,
+    work_dtype: str = "bf16",
+    forbid_sub8: bool = True,
+    ema_fp32: Optional[torch.Tensor] = None,
+    spans_dev: Optional[torch.Tensor] = None,
+    norm_sq: Optional[torch.Tensor] = None,
+    out_grad_norm: Optional[torch.Tensor] = None,
+    err_flag: Optional[torch.Tensor] = None,
+    model: Optional[nn.Module] = None,
+    raw_stream: Optional[int] = None,
+) -> Tuple[Optional[torch.Tensor], int]:
+    """Run fused `grad_norm_sq_f32` + `adamw_fused_step_qat_w8row` over flat caller-owned VRAM slabs.
+
+    Enforces `forbid_sub8=True` (allows `mode=1` W8_gs64 & `mode=5` W8PerRow; bans sub-8 `2/3/4`),
+    validates all 12 `optim_params` keys (`eps > 0`), checks `err_flag == 0`, and invalidates
+    `_SCOPED_EVAL_WEIGHT_CACHE` / `_LORA_WEFF_CACHE` for `model` after updating weights (`P0-3`).
+    NOTE: `grad_norm_sq_f32` reduces `0..total_params` — callers with excluded `engram.emb_*`
+    `row 0` MUST use `padding_idx=0` or zero `grad[0]` beforehand so padded IDs never skew clip norm.
+    """
+    import struct as _struct
+
+    for sp in spans_host:
+        qm = int(sp[5])
+        if qm < 0 or qm > 5:
+            raise ValueError(f"Unknown QAT mode={qm} (expected 0..5)!")
+        if forbid_sub8 and qm in (2, 3, 4):
+            raise ValueError(f"Sub-8-bit QAT mode={qm} is FORBIDDEN when forbid_sub8=True!")
+    clean_op = validate_optim_params_dict(optim_params)
+    tot_p = int(master_fp32.numel() if total_params is None else total_params)
+    tot_units = sum(max(0, int(sp[4]) - int(sp[3])) for sp in spans_host)
+    if tot_p <= 0 or len(spans_host) == 0 or tot_units <= 0:
+        raise ValueError("fused_adamw_w8_per_row_step requires non-empty master slab and spans.")
+
+    device = master_fp32.device
+    cur_stream = torch.cuda.current_stream(device)
+    stm = int(cur_stream.cuda_stream) if raw_stream is None else int(raw_stream)
+    if spans_dev is None:
+        raw_bytes = b"".join(_struct.pack("<qqqqqiI", *(int(x) for x in sp)) for sp in spans_host)
+        spans_dev = torch.tensor(list(raw_bytes), dtype=torch.uint8, device=device)
+    if norm_sq is None:
+        norm_sq = torch.zeros((1,), dtype=torch.float32, device=device)
+    else:
+        norm_sq.zero_()
+    if out_grad_norm is None:
+        out_grad_norm = torch.zeros((2,), dtype=torch.float32, device=device)
+    if err_flag is None:
+        err_flag = torch.zeros((1,), dtype=torch.int32, device=device)
+    else:
+        err_flag.zero_()
+
+    pack_fn = getattr(_tensorleap_py, "pack_optim_params", None) if _tensorleap_py is not None else None
+    gn_fn = getattr(bridge, "grad_norm_sq_f32", None) or (
+        getattr(_tensorleap_py, "grad_norm_sq_f32", None) if _tensorleap_py is not None else None
+    )
+    opt_fn = getattr(bridge, "adamw_fused_step_qat_w8row", None) or (
+        getattr(_tensorleap_py, "adamw_fused_step_qat_w8row", None) if _tensorleap_py is not None else None
+    )
+    if gn_fn is None or opt_fn is None or pack_fn is None:
+        raise RuntimeError("Rebuilt Wave-2 tensorleap_py missing pack_optim_params / grad_norm_sq_f32 / adamw_fused_step_qat_w8row.")
+
+    params_bytes = pack_fn(clean_op)
+    params_dev = torch.tensor(list(params_bytes), dtype=torch.uint8, device=device)
+
+    if hasattr(bridge, "grad_norm_sq_f32"):
+        gn_fn(stm, int(grad_fp32.data_ptr()), int(norm_sq.data_ptr()), tot_p)
+    else:
+        gn_fn(bridge, stm, int(grad_fp32.data_ptr()), int(norm_sq.data_ptr()), tot_p)
+
+    ema_ptr = 0 if ema_fp32 is None else int(ema_fp32.data_ptr())
+    args_tail = (
+        stm,
+        str(work_dtype),
+        int(master_fp32.data_ptr()),
+        int(grad_fp32.data_ptr()),
+        int(m_fp32.data_ptr()),
+        int(v_fp32.data_ptr()),
+        int(work_weights.data_ptr()),
+        ema_ptr,
+        int(spans_dev.data_ptr()),
+        len(spans_host),
+        tot_units,
+        int(norm_sq.data_ptr()),
+        int(params_dev.data_ptr()),
+        int(out_grad_norm.data_ptr()),
+        int(n_decay),
+        tot_p,
+        bool(forbid_sub8),
+        int(err_flag.data_ptr()),
+        list(spans_host),
+        clean_op,
+    )
+    if hasattr(bridge, "adamw_fused_step_qat_w8row"):
+        opt_fn(*args_tail)
+    else:
+        opt_fn(bridge, *args_tail)
+
+    ec = int(err_flag.item())
+    if ec != 0:
+        raise RuntimeError(f"adamw_fused_step_qat_w8row failed with err_flag={ec}")
+    if model is not None:
+        invalidate_scoped_eval_cache(model)
+    return out_grad_norm, ec
 
 
 def prepare_model_for_cpu_onnx_export(model: nn.Module) -> nn.Module:
@@ -2498,12 +3066,35 @@ def _run_self_check() -> None:
         except ValueError:
             pass
 
-    # P1-2: fp8 explicitly rejected on PreLnVarlenBridge
-    try:
-        resolve_tensorleap_precision("fp8", for_preln=True)
-        raise AssertionError("fp8 on PreLnVarlenBridge must raise ValueError!")
-    except ValueError:
-        pass
+    # P1-2 + Wave-2 FP8 policy: consumer `sm_89` / `sm_80` / CPU rejected on PreLnVarlenBridge;
+    # only `f32acc` (`sm_90`/`sm_100`/`sm_120` or explicit `allow_sm89_fp8_test=True`) allowed when clean.
+    import unittest.mock as _mock
+
+    for _name, _maj, _minr, _expect_ok in (
+        ("NVIDIA A100-SXM4-80GB", 8, 0, False),
+        ("NVIDIA GeForce RTX 4060 Ti", 8, 9, False),
+        ("NVIDIA RTX PRO 6000 Blackwell", 12, 0, True),
+    ):
+        _fake_props = type("_P", (), {"name": _name, "major": _maj, "minor": _minr})()
+        with _mock.patch.object(torch.cuda, "is_available", return_value=True), _mock.patch.object(
+            torch.cuda, "get_device_properties", return_value=_fake_props
+        ), _mock.patch.object(torch.cuda, "current_device", return_value=0):
+            try:
+                got = resolve_tensorleap_precision("fp8", for_preln=True)
+                assert _expect_ok and got == "fp8", f"Expected fp8 reject on {_name}!"
+            except ValueError:
+                assert not _expect_ok, f"Expected fp8 allow on {_name}!"
+    _fake_4060 = type("_P", (), {"name": "NVIDIA GeForce RTX 4060 Ti", "major": 8, "minor": 9})()
+    with _mock.patch.object(torch.cuda, "is_available", return_value=True), _mock.patch.object(
+        torch.cuda, "get_device_properties", return_value=_fake_4060
+    ), _mock.patch.object(torch.cuda, "current_device", return_value=0):
+        assert resolve_tensorleap_precision("fp8", for_preln=True, allow_sm89_fp8_test=True) == "fp8"
+        try:
+            resolve_tensorleap_precision("fp8", for_preln=True, allow_sm89_fp8_test=True, any_qat=True)
+            raise AssertionError("FP8 + QAT must raise ValueError!")
+        except ValueError:
+            pass
+    assert resolve_tensorleap_precision("auto", for_preln=True) == "bf16"
 
     # P0-1: frozen-base skip set & active-config grad gating
     assert all(s in _PRELN_BASE_FROZEN_SKIP_SLOTS for s in (0, 1, 2, 3, 4, 5, 6, 7, 18, 21, 22, 23, 24, 25, 26))
@@ -2546,11 +3137,68 @@ def _run_self_check() -> None:
     assert id(m.blocks) not in _SCOPED_EVAL_WEIGHT_CACHE
     assert m._tensorleap_mode == "bf16" and mc._tensorleap_mode == "off"
 
+    # W2-12: version-keyed LoRA `W_eff` refresh + v5.0.0 no-decay/engram-row0 + optim_params validation
+    class _LoRAMod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w_base_deq_f32 = nn.Parameter(torch.eye(4, dtype=torch.float32), requires_grad=False)
+            self.w_eff = torch.zeros((4, 4), dtype=torch.float32)
+            self.lora_a = nn.Parameter(torch.ones((2, 4), dtype=torch.float32) * 0.25)
+            self.lora_b = nn.Parameter(torch.ones((4, 2), dtype=torch.float32) * 0.5)
+            self.lora_scale = 1.0
+            self.base_frozen = True
+
+    class _LoRABlk(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_proj = _LoRAMod()
+
+    blks_l = nn.ModuleList([_LoRABlk()])
+    with torch.no_grad():
+        assert fuse_preln_lora_weff(blks_l, work_dtype="fp32") == 1
+        assert fuse_preln_lora_weff(blks_l, work_dtype="fp32") == 0, "Version-keyed cache failed to skip redundant refresh!"
+        blks_l[0].q_proj.lora_a.add_(0.125)
+        assert fuse_preln_lora_weff(blks_l, work_dtype="fp32") == 1, "Version bump did not trigger W_eff refresh!"
+    invalidate_scoped_eval_cache(blks_l)
+    assert classify_v500_no_decay_and_engram_row0("blocks.0.g1_gate.weight", (6, 384))[0] == QAT_FLAG_NO_DECAY
+    assert classify_v500_no_decay_and_engram_row0("blocks.0.vres_logit", (6,))[0] == QAT_FLAG_NO_DECAY
+    assert classify_v500_no_decay_and_engram_row0("engram.gate.weight", (1, 384))[0] == QAT_FLAG_NO_DECAY
+    assert classify_v500_no_decay_and_engram_row0("blocks.0.ln1.weight", (384,))[0] == QAT_FLAG_NO_DECAY
+    assert classify_v500_no_decay_and_engram_row0("blocks.0.q_proj.bias", (384,))[0] == QAT_FLAG_NO_DECAY
+    assert classify_v500_no_decay_and_engram_row0("blocks.0.q_proj.weight", (384, 384))[0] == 0
+    _ef, _er0 = classify_v500_no_decay_and_engram_row0("engram.emb_0.weight", (16382, 32))
+    assert _ef == QAT_FLAG_NO_DECAY and _er0 is True
+    _sp = build_v500_qat_row_spans(
+        [("blocks.0.q_proj.weight", (8, 32), 0, 5), ("engram.emb_0.weight", (10, 32), 256, 5)],
+        forbid_sub8=True,
+    )
+    assert _sp[1][0] == 256 + 32 and _sp[1][1] == 9 * 32 and (_sp[1][6] & QAT_FLAG_NO_DECAY) == QAT_FLAG_NO_DECAY
+    # mode=1 (W8_gs64, 8-bit) MUST pass under forbid_sub8=True; sub-8 (2/3/4) & unknown (-1/6) MUST raise!
+    _sp_w8gs = build_v500_qat_row_spans(
+        [("blocks.0.q_proj.weight", (8, 64), 0, 1), ("blocks.0.empty.weight", (4, 0), 512, 5)],
+        forbid_sub8=True,
+    )
+    assert len(_sp_w8gs) == 1 and _sp_w8gs[0] == (0, 512, 64, 0, 8, 1, 0)
+    for _bad_mode in (-1, 2, 3, 4, 6):
+        try:
+            build_v500_qat_row_spans([("blocks.0.q_proj.weight", (4, 32), 0, _bad_mode)], forbid_sub8=True)
+            raise AssertionError(f"forbid_sub8/mode check must reject mode={_bad_mode}!")
+        except ValueError:
+            pass
+    _valid_op = {k: 1.0 for k in _REQUIRED_OPTIM_PARAM_KEYS}
+    validate_optim_params_dict(_valid_op)
+    for _bad_op_kw in ({"inv_bias_corr1": 0.0}, {"eps": 0.0}):
+        try:
+            validate_optim_params_dict(dict(_valid_op, **_bad_op_kw))
+            raise AssertionError(f"{_bad_op_kw} must raise ValueError!")
+        except ValueError:
+            pass
+
     # P2-1: cpu device does not trip CUDA path
     assert recommend_v500_hw_profile(torch.device("cpu"))["tier"] == "cpu"
     assert configure_blackwell_sm120_safety(torch.device("cpu"))["is_sm120"] is False
     assert is_tensorleap_available(torch.device("cpu"))[0] is False
-    print("[BACKBONE SELF-CHECK (g) PASS] P0-1..P0-3 | P1-2..P1-3 | P2-1/P2-3")
+    print("[BACKBONE SELF-CHECK (g) PASS] P0-1..P0-3 | P1-2..P1-3 | P2-1/P2-3 | W2-12 LoRA/FP8/NoDecay/EngramRow0")
 
 
 if __name__ == "__main__":
