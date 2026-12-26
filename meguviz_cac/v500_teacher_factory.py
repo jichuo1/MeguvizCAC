@@ -3134,11 +3134,11 @@ def _execute_offline_mode_shards(
 
         sp = SamplingParams(temperature=0.0, max_tokens=256)
         cbm_schema_str = ",".join(CBM_V5_14D)
-        vllm_bs = max(1, int(os.environ.get("V500_VLLM_BATCH", "24")))
+        vllm_bs = max(1, int(os.environ.get("V500_VLLM_BATCH", "96")))
+        prep_workers = max(2, int(os.environ.get("V500_M3_PREP_WORKERS", "16")))
         t_m3 = time.perf_counter()
         n_m3_skip = 0
-        pending_meta: List[Tuple[str, Path]] = []
-        pending_reqs: List[Dict[str, Any]] = []
+        n_json_ok = 0
 
         def _format_m3_prompt(text_body: str, n_imgs: int, has_aud: bool) -> str:
             content_blocks: List[Dict[str, Any]] = []
@@ -3160,11 +3160,64 @@ def _execute_offline_mode_shards(
                     p_str = p_str + "<think>\n</think>\n"
             return p_str
 
-        def _flush_m3_batch() -> None:
-            nonlocal n_written
-            if not pending_reqs:
+        def _load_one_m3_raw(item: Tuple[Dict[str, Any], str, Path]) -> Tuple[str, Path, str, Dict[str, Any], int, bool]:
+            rec_i, wid_i, spath_i = item
+            bvid_i = str(rec_i.get("bvid") or wid_i)
+            cid_i = int(rec_i.get("cid") or 0)
+            pkt_i = build_blind_window_packet_v500(
+                rec_i, window_id=wid_i, asr_text=str(rec_i.get("asr_text", "")),
+                ocr_lines=ocr_by_wid.get(wid_i) or ocr_by_wid.get(bvid_i) or (),
+            )
+            text_body_i = (
+                f"Analyze blindly for sponsored content and return ONLY strict JSON {{\"cbm14\":[14 floats in [-4,4] for {cbm_schema_str}],\"rationale\":\"short neutral evidence\"}}. "
+                f"Packet: {json.dumps(pkt_i, ensure_ascii=False)}"
+            )
+            mm_i: Dict[str, Any] = {}
+            n_imgs_i = 0
+            has_aud_i = False
+            if hasattr(tar_idx, "read_native_frames"):
+                vm_i = rec_i.get("vshot_meta") or backfill_map.get(bvid_i)
+                raw_fr = tar_idx.read_native_frames(bvid_i, cid=cid_i, vshot_meta=vm_i, max_frames=max_mm_imgs)
+                pil_fr = [_PILImage.fromarray(np.asarray(fr, dtype=np.uint8)).convert("RGB") for fr in raw_fr if np.asarray(fr).ndim == 3]
+                if pil_fr:
+                    mm_i["image"] = pil_fr if len(pil_fr) > 1 else pil_fr[0]
+                    n_imgs_i = len(pil_fr)
+            if use_audio and hasattr(tar_idx, "read_audio_16k"):
+                wav_i = _unwrap_audio_16k(tar_idx.read_audio_16k(bvid_i, cid=cid_i))
+                mm_i["audio"] = (wav_i, AUDIO_SAMPLE_RATE)
+                has_aud_i = True
+            return wid_i, spath_i, text_body_i, mm_i, n_imgs_i, has_aud_i
+
+        # Fast scan of already-completed shards for instant resume
+        todo_items: List[Tuple[Dict[str, Any], str, Path]] = []
+        for rec in matched:
+            wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
+            safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
+            shard_p = out_dir / f"{safe_key}.mvzt"
+            if shard_p.is_file() and shard_p.stat().st_size > 40:
+                n_written += 1
+                n_m3_skip += 1
+            else:
+                todo_items.append((rec, wid, shard_p))
+
+        chunks_m3: List[List[Tuple[Dict[str, Any], str, Path]]] = [
+            todo_items[i : i + vllm_bs] for i in range(0, len(todo_items), vllm_bs)
+        ]
+
+        def _flush_m3_chunk(prepared_rows: List[Tuple[str, Path, str, Dict[str, Any], int, bool]]) -> None:
+            nonlocal n_written, n_json_ok
+            if not prepared_rows:
                 return
-            gen_outs = llm.generate(pending_reqs, sp)
+            pending_meta_c: List[Tuple[str, Path]] = []
+            pending_reqs_c: List[Dict[str, Any]] = []
+            for wid_i, spath_i, tbody_i, mm_i, n_imgs_i, has_aud_i in prepared_rows:
+                prompt_i = _format_m3_prompt(tbody_i, n_imgs_i, has_aud_i)
+                req_obj_i: Dict[str, Any] = {"prompt": prompt_i}
+                if mm_i:
+                    req_obj_i["multi_modal_data"] = mm_i
+                pending_meta_c.append((wid_i, spath_i))
+                pending_reqs_c.append(req_obj_i)
+            gen_outs = llm.generate(pending_reqs_c, sp)
             cleaned_list: List[str] = []
             cbm_list: List[np.ndarray] = []
             for g_item in gen_outs:
@@ -3180,6 +3233,7 @@ def _execute_offline_mode_shards(
                         raw_c = parsed.get("cbm14") if isinstance(parsed, Mapping) else None
                         if isinstance(raw_c, list) and len(raw_c) == len(CBM_V5_14D):
                             cbm_vec = np.asarray([float(v) for v in raw_c], dtype=np.float32)
+                            n_json_ok += 1
                     except Exception:
                         pass
                 cbm_list.append(enforce_cbm14_constraints_v500(cbm_vec))
@@ -3190,7 +3244,7 @@ def _execute_offline_mode_shards(
                 ehs = eo.last_hidden_state.float()
                 am = tok_in["attention_mask"].float().unsqueeze(-1)
                 pooled = ((ehs * am).sum(dim=1) / am.sum(dim=1).clamp_min(1.0)).cpu().numpy()
-            for idx_b, ((wid_i, spath_i), cbm_i) in enumerate(zip(pending_meta, cbm_list)):
+            for idx_b, ((wid_i, spath_i), cbm_i) in enumerate(zip(pending_meta_c, cbm_list)):
                 emb = _project_semantic_emb_256(pooled[idx_b])
                 NvmeTeacherShardStoreV500.write_shard(
                     spath_i,
@@ -3198,57 +3252,29 @@ def _execute_offline_mode_shards(
                     t12=750,
                 )
                 n_written += 1
-            pending_meta.clear()
-            pending_reqs.clear()
 
-        for idx_3, rec in enumerate(matched, 1):
-            wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
-            bvid = str(rec.get("bvid") or wid)
-            cid = int(rec.get("cid") or 0)
-            safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
-            shard_p = out_dir / f"{safe_key}.mvzt"
-            if shard_p.is_file() and shard_p.stat().st_size > 40:
-                n_written += 1
-                n_m3_skip += 1
-                continue
-            pkt = build_blind_window_packet_v500(
-                rec, window_id=wid, asr_text=str(rec.get("asr_text", "")),
-                ocr_lines=ocr_by_wid.get(wid) or ocr_by_wid.get(bvid) or (),
-            )
-            text_body = (
-                f"Analyze blindly for sponsored content and return ONLY strict JSON {{\"cbm14\":[14 floats in [-4,4] for {cbm_schema_str}],\"rationale\":\"short neutral evidence\"}}. "
-                f"Packet: {json.dumps(pkt, ensure_ascii=False)}"
-            )
-            mm_data: Dict[str, Any] = {}
-            n_imgs_cur = 0
-            has_aud_cur = False
-            if hasattr(tar_idx, "read_native_frames"):
-                vm = rec.get("vshot_meta") or backfill_map.get(bvid)
-                raw_frames = tar_idx.read_native_frames(bvid, cid=cid, vshot_meta=vm, max_frames=max_mm_imgs)
-                pil_frames = [_PILImage.fromarray(np.asarray(fr, dtype=np.uint8)).convert("RGB") for fr in raw_frames if np.asarray(fr).ndim == 3]
-                if pil_frames:
-                    mm_data["image"] = pil_frames if len(pil_frames) > 1 else pil_frames[0]
-                    n_imgs_cur = len(pil_frames)
-            if use_audio and hasattr(tar_idx, "read_audio_16k"):
-                wav_np = _unwrap_audio_16k(tar_idx.read_audio_16k(bvid, cid=cid))
-                mm_data["audio"] = (wav_np, AUDIO_SAMPLE_RATE)
-                has_aud_cur = True
-            prompt = _format_m3_prompt(text_body, n_imgs_cur, has_aud_cur)
-            req_obj: Dict[str, Any] = {"prompt": prompt}
-            if mm_data:
-                req_obj["multi_modal_data"] = mm_data
-            pending_meta.append((wid, shard_p))
-            pending_reqs.append(req_obj)
-            if len(pending_reqs) >= vllm_bs or idx_3 == len(matched):
-                _flush_m3_batch()
-                if (idx_3 % max(vllm_bs * 4, 96) < vllm_bs) or idx_3 == len(matched):
-                    dt = max(1e-3, time.perf_counter() - t_m3)
-                    done_new = max(1, n_written - n_m3_skip)
-                    rate = done_new / dt
-                    rem_m = max(0, len(matched) - idx_3) / max(rate, 1e-3) / 60.0
-                    print(f"[{mode}] {idx_3}/{len(matched)} (new={done_new}, skip={n_m3_skip}) | {rate:.2f} vid/s | ETA={rem_m:.1f}m", flush=True)
-        _flush_m3_batch()
-        return {"n_written": n_written, "n_skipped": n_m3_skip, "cot_slot": slot_key}
+        # Double-buffered 16-thread MM decode overlapped with continuous-batching vLLM GPU inference!
+        with ThreadPoolExecutor(max_workers=prep_workers) as prep_pool:
+            next_futs = [prep_pool.submit(_load_one_m3_raw, it) for it in chunks_m3[0]] if chunks_m3 else []
+            for ci in range(len(chunks_m3)):
+                cur_rows = [f.result() for f in next_futs]
+                # Start decoding chunk ci+1 across 16 CPU threads BEFORE launching GPU llm.generate on chunk ci!
+                if ci + 1 < len(chunks_m3):
+                    next_futs = [prep_pool.submit(_load_one_m3_raw, it) for it in chunks_m3[ci + 1]]
+                else:
+                    next_futs = []
+                _flush_m3_chunk(cur_rows)
+                dt = max(1e-3, time.perf_counter() - t_m3)
+                done_new = max(1, n_written - n_m3_skip)
+                rate = done_new / dt
+                rem_m = max(0, len(matched) - n_written) / max(rate, 1e-3) / 60.0
+                j_pct = 100.0 * n_json_ok / max(1, done_new)
+                print(
+                    f"[{mode}] {n_written}/{len(matched)} (new={done_new}, skip={n_m3_skip}, json_ok={j_pct:.1f}%) "
+                    f"| {rate:.2f} vid/s | ETA={rem_m:.1f}m",
+                    flush=True,
+                )
+        return {"n_written": n_written, "n_skipped": n_m3_skip, "n_json_ok": n_json_ok, "cot_slot": slot_key}
 
     try:
         rcpt = ws.run_sequential_slot(mode, model_path, _extract_fn, cleanup_model_dir=False, fp32_extract=True)
