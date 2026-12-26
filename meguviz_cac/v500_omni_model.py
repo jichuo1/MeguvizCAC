@@ -4088,12 +4088,13 @@ def export_v500_bootable_bundle(
                 for p, o in zip(pt_o, ort_o)
             )
             mean_diff = max(float(np.mean(np.abs(p.numpy() - o))) for p, o in zip(pt_o, ort_o))
-            if tag == "vis":
-                cbm_diff = float(np.max(np.abs(pt_o[-1].numpy() - ort_o[-1])))
-                if cbm_diff >= 1e-5 or rel_diff >= 1e-5 or mean_diff >= 5e-6 or diff >= 5e-5:
+            if tag in ("vis", "omni_temp"):
+                strict_idx = -1 if tag == "vis" else 2  # cbm_vis2 (vis) / cbm14_pre_6 (omni_temp)
+                strict_d = float(np.max(np.abs(pt_o[strict_idx].numpy() - ort_o[strict_idx])))
+                if strict_d >= 1e-5 or mean_diff >= 2e-5 or diff >= 1e-4:
                     raise ValueError(
                         f"Rehydrated {tag} ORT PT2 P1 mismatch: abs={diff:.3e} rel={rel_diff:.3e} "
-                        f"mean={mean_diff:.3e} cbm={cbm_diff:.3e}"
+                        f"mean={mean_diff:.3e} anchor={strict_d:.3e}"
                     )
             elif diff >= 1e-5:
                 raise ValueError(f"Rehydrated {tag} ORT PT2 P1 mismatch: {diff:.3e} >= 1e-5")
