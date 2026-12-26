@@ -663,7 +663,10 @@ def is_v500_decay_matrix_weight(name: str, p: torch.Tensor, dw_ids: Optional[Set
 
 def space_to_depth_4d_2x(x: torch.Tensor) -> torch.Tensor:
     """Bit-exact F.pixel_unshuffle(x, 2) using strictly <= 4D tensors (5 ops, 0 Where)."""
-    B, C, H2, W2 = x.shape
+    B = x.shape[0]
+    C = int(x.shape[1])
+    H2 = int(x.shape[2])
+    W2 = int(x.shape[3])
     H, W = H2 // 2, W2 // 2
     t1 = x.reshape(B * C, H, 2, W2)
     t2 = t1.permute(0, 2, 1, 3)
@@ -674,8 +677,10 @@ def space_to_depth_4d_2x(x: torch.Tensor) -> torch.Tensor:
 
 def pixel_shuffle_4d_2x(x: torch.Tensor) -> torch.Tensor:
     """Bit-exact F.pixel_shuffle(x, 2) using strictly <= 4D tensors (5 ops, 0 Where)."""
-    B, C4, Hh, Wh = x.shape
-    C_out = int(C4) // 4
+    B = x.shape[0]
+    C_out = int(x.shape[1]) // 4
+    Hh = int(x.shape[2])
+    Wh = int(x.shape[3])
     t1 = x.reshape(B * C_out * 2, 2, Hh, Wh)
     t2 = t1.permute(0, 2, 3, 1)
     t3 = t2.reshape(B * C_out, 2, Hh, 2 * Wh)
@@ -712,24 +717,25 @@ def _sdpa_gqa_4d(
     n_kv_heads: int = 1,
 ) -> torch.Tensor:
     """Strict-4D GQA scaled dot-product attention (0 5D, 0 head-repeat)."""
-    n_heads = q.shape[1]
-    hd = q.shape[-1]
+    n_heads = int(q.shape[1])
+    hd = int(q.shape[-1])
+    n_kv = int(n_kv_heads)
     scale = 1.0 / math.sqrt(float(hd))
-    if n_kv_heads == n_heads:
+    if n_kv == n_heads:
         scores = torch.matmul(q, k.transpose(-2, -1)) * scale
         if attn_bias is not None:
             scores = scores + attn_bias
         probs = F.softmax(scores.float(), dim=-1).to(q.dtype)
         return torch.matmul(probs, v)
-    if n_kv_heads == 1:
+    if n_kv == 1:
         scores = torch.matmul(q, k.transpose(-2, -1)) * scale
         if attn_bias is not None:
             scores = scores + attn_bias
         probs = F.softmax(scores.float(), dim=-1).to(q.dtype)
         return torch.matmul(probs, v)
-    g = n_heads // n_kv_heads
+    g = n_heads // n_kv
     outs: List[torch.Tensor] = []
-    for kv_i in range(n_kv_heads):
+    for kv_i in range(n_kv):
         qg = q[:, kv_i * g : (kv_i + 1) * g, :, :]
         kg = k[:, kv_i : kv_i + 1, :, :]
         vg = v[:, kv_i : kv_i + 1, :, :]
