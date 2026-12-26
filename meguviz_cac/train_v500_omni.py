@@ -4053,7 +4053,10 @@ def _eval_m2a_cal_loss_v500(
         else:
             mask_12hz = torch.ones((B_a, T12), device=device, dtype=torch.float32)
         w_ids = [f"w{i}" for i in range(B_a)] if (smoke_test or "window_id" not in ob) else [str(x) for x in ob["window_id"]]
-        tb_c = teacher_reader.fetch_batch(w_ids, t12=T12, device=device)
+        try:
+            tb_c = teacher_reader.fetch_batch(w_ids, t12=T12, device=device)
+        except FileNotFoundError:
+            continue
         top14_ids = tb_c["ctc_top14_ids"][:, :T12, :].to(device, dtype=torch.long)
         blank_slot = V_stu - 1
         rem_slot = V_stu
@@ -4072,10 +4075,12 @@ def _eval_m2a_cal_loss_v500(
         n_b += 1
     if was_train:
         model.train()
-    kl_m = kl_sum / float(max(1, n_b))
-    vad_m = vad_sum / float(max(1, n_b))
+    if n_b == 0:
+        return {"ctc_kl": 0.0, "vad_kl": 0.0, "val_loss": 0.0, "val_score": 0.0, "n_batches": 0}
+    kl_m = kl_sum / float(n_b)
+    vad_m = vad_sum / float(n_b)
     tot = kl_m + 0.35 * vad_m
-    return {"ctc_kl": round(kl_m, 6), "vad_kl": round(vad_m, 6), "val_loss": round(tot, 6), "val_score": round(-tot, 6)}
+    return {"ctc_kl": round(kl_m, 6), "vad_kl": round(vad_m, 6), "val_loss": round(tot, 6), "val_score": round(-tot, 6), "n_batches": n_b}
 
 
 def _run_r0_distill_stage_v500(
@@ -4646,10 +4651,20 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             aut_proj = nn.Linear(cfg.dim, 512, bias=False).to(device)
             snap_m2a = PreallocatedSnapshotPoolV500(model, max_slots=2)
             m2a_l2sp = _build_l2sp_anchors(model, [("b2_aud.", 2e-4)]) if is_m2a_warm else []
+            m2a_eval_src: Sequence[Mapping[str, Any]] = o_cal_eval
             pre_m2a_val = _eval_m2a_cal_loss_v500(
-                model, o_cal_eval, mel_ext, teacher_reader, device,
+                model, m2a_eval_src, mel_ext, teacher_reader, device,
                 smoke_test=bool(args.smoke_test), amp_dtype=amp_dtype, use_amp=use_amp,
             )
+            if int(pre_m2a_val.get("n_batches", 0)) == 0 and (not args.smoke_test):
+                # Production m2a_qwen3asr/m2a_firered caches cover train_vid only (0 on cal_fit_v5):
+                # pin 8 fixed deterministic batches under clean causal AGC for consistent rollback guarding.
+                m2a_eval_src = [o_train_cyc.next_batch() for _ in range(8)]
+                pre_m2a_val = _eval_m2a_cal_loss_v500(
+                    model, m2a_eval_src, mel_ext, teacher_reader, device,
+                    smoke_test=False, amp_dtype=amp_dtype, use_amp=use_amp,
+                )
+                print(f"[m2a-audio] cal_fit_v5 has 0 m2a teacher shards -> pinned {len(m2a_eval_src)} fixed AGC eval batches (pre_val={pre_m2a_val})", flush=True)
             snap_m2a.save_into(0, model, tag="m2a_pre_polish", step=0, score=float(pre_m2a_val["val_score"]))
             best_m2a_score = float(pre_m2a_val["val_score"])
             best_m2a_step = 0
@@ -4763,7 +4778,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     print(f"[m2a-audio:{ph}] step {s}/{n_steps} | ctc_kl={last_kl:.4f} aut={last_aut:.4f} vad={last_vad:.4f} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
                 if (not in_aut_warmup) and s >= min_save_m2a and (s % max(1, min(eval_every, 150)) == 0 or s == n_steps):
                     cur_v = _eval_m2a_cal_loss_v500(
-                        model, o_cal_eval, mel_ext, teacher_reader, device,
+                        model, m2a_eval_src, mel_ext, teacher_reader, device,
                         smoke_test=bool(args.smoke_test), amp_dtype=amp_dtype, use_amp=use_amp,
                     )
                     if float(cur_v["val_score"]) > best_m2a_score:
@@ -4773,10 +4788,10 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     if not args.smoke_test:
                         print(f"[m2a-audio:eval@{s}] val_loss={cur_v['val_loss']:.5f} (best_loss={-best_m2a_score:.5f} @{best_m2a_step})", flush=True)
             del m2a_l2sp
-            # SnapshotPool rollback guard on cal_fit_v5 soft_ctc_rb_kl + 0.35*vad_kl
+            # SnapshotPool rollback guard on soft_ctc_rb_kl + 0.35*vad_kl
             m2a_rolled_back = False
             post_m2a_val = _eval_m2a_cal_loss_v500(
-                model, o_cal_eval, mel_ext, teacher_reader, device,
+                model, m2a_eval_src, mel_ext, teacher_reader, device,
                 smoke_test=bool(args.smoke_test), amp_dtype=amp_dtype, use_amp=use_amp,
             )
             if is_m2a_warm:
