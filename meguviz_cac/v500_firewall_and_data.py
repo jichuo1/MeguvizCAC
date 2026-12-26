@@ -3452,7 +3452,12 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         t_pr_s012, _ = _safe_float(r.get("t_pr_s012"), 0.0)
         has_st, _ = _safe_float(r.get("has_st"), 0.0)
         is_soft_t2, _ = _safe_float(r.get("is_soft_t2"), 0.0)
-        is_q3, _ = _safe_float(r.get("is_q3", r.get("has_quoted_ai")), 0.0)
+        if "is_q3" in r and r.get("is_q3") is not None:
+            is_q3, _ = _safe_float(r.get("is_q3"), 0.0)
+        else:
+            st_low = str(r.get("slice_tag") or "").lower()
+            is_hu_promo_q3 = (has_ai > 0.5 and y_ai_i == 0 and has_pr > 0.5 and y_pr_i >= 1)
+            is_q3 = 1.0 if (is_hu_promo_q3 or ("_q3" in st_low) or st_low.startswith("q3")) else 0.0
         if has_ai <= 0.5:
             is_hu_clean = 0.0
         else:
