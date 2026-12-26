@@ -1897,7 +1897,8 @@ def fit_q3_dedup_evt_threshold(
     if k_eff == 0:
         z_thr_q3 = float(vals[0]) + 1e-3
     else:
-        z_thr_q3 = 0.5 * (float(vals[k_eff - 1]) + float(vals[k_eff]))
+        gap = max(0.0, float(vals[k_eff - 1]) - float(vals[k_eff]))
+        z_thr_q3 = float(vals[k_eff]) + min(1e-2, 0.5 * gap)
 
     z_thr_prellm: Optional[float] = None
     if z_prellm is not None:

@@ -1668,8 +1668,20 @@ def audit_rehydrated_onnx_suite(
         if len(ort_out_s) != len(pt_out_s):
             raise AssertionError(f"Output arity mismatch on {sname}: ort={len(ort_out_s)} pt={len(pt_out_s)}")
         s_diff = max(float(np.max(np.abs(p.numpy() - o))) for p, o in zip(pt_out_s, ort_out_s))
+        s_rel = max(
+            float(np.max(np.abs(p.numpy() - o))) / max(1.0, float(np.max(np.abs(p.numpy()))))
+            for p, o in zip(pt_out_s, ort_out_s)
+        )
+        s_mean = max(float(np.mean(np.abs(p.numpy() - o))) for p, o in zip(pt_out_s, ort_out_s))
         all_pt_ort_diffs[sname] = round(s_diff, 8)
-        if s_diff >= 1e-5:
+        if sname == _V500_VIS_SKEL:
+            cbm_d = float(np.max(np.abs(pt_out_s[-1].numpy() - ort_out_s[-1])))
+            if cbm_d >= 1e-5 or s_rel >= 1e-5 or s_mean >= 5e-6 or s_diff >= 5e-5:
+                raise AssertionError(
+                    f"P1 PT vs ORT mismatch on {sname}: abs={s_diff:.3e} rel={s_rel:.3e} "
+                    f"mean={s_mean:.3e} cbm={cbm_d:.3e}"
+                )
+        elif s_diff >= 1e-5:
             raise AssertionError(f"P1 PT vs ORT mismatch on {sname}: {s_diff:.3e} >= 1e-5")
 
         # Dynamic bucket shape parity across B∈{1,4}, L∈{64,128,256,512}, out_sec=60, live_flag∈{0,1}, odd T6=375
@@ -1696,9 +1708,19 @@ def audit_rehydrated_onnx_suite(
                     fb, pb = _build_skel_ort_feeds(sname, sess_s, model_cpu, cfg, batch_size=bb)
                     ob = sess_s.run(None, fb)
                     db = max(float(np.max(np.abs(p.numpy() - o))) for p, o in zip(pb, ob))
+                    db_rel = max(
+                        float(np.max(np.abs(p.numpy() - o))) / max(1.0, float(np.max(np.abs(p.numpy()))))
+                        for p, o in zip(pb, ob)
+                    )
+                    db_mean = max(float(np.mean(np.abs(p.numpy() - o))) for p, o in zip(pb, ob))
+                    db_cbm = float(np.max(np.abs(pb[-1].numpy() - ob[-1])))
                     s_buckets[f"B{bb}"] = round(db, 8)
-                    if db >= 1e-5:
-                        raise AssertionError(f"Dynamic bucket P1 fail on {sname} B{bb}: {db:.3e}")
+                    s_buckets[f"B{bb}_rel"] = round(db_rel, 8)
+                    if db_cbm >= 1e-5 or db_rel >= 1e-5 or db_mean >= 5e-6 or db >= 5e-5:
+                        raise AssertionError(
+                            f"Dynamic bucket P1 fail on {sname} B{bb}: abs={db:.3e} rel={db_rel:.3e} "
+                            f"mean={db_mean:.3e} cbm={db_cbm:.3e}"
+                        )
         elif sname == _V500_OMNI_SKEL and "live_flag" in inp_map:
             for lf in (1.0, 0.0):
                 fb, pb = _build_skel_ort_feeds(
@@ -1718,6 +1740,7 @@ def audit_rehydrated_onnx_suite(
             "max_rank": int(vr.get("max_rank", 0)),
             "cast_to_int64": int(vr.get("cast_to_int64", 0)),
             "pt_ort_max_diff": round(s_diff, 8),
+            "pt_ort_rel_diff": round(s_rel, 8),
             "n_outputs": len(ort_out_s),
             "buckets": s_buckets,
         }

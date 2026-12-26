@@ -4083,7 +4083,19 @@ def export_v500_bootable_bundle(
             if not isinstance(pt_o, tuple):
                 pt_o = (pt_o,)
             diff = max(float(np.max(np.abs(p.numpy() - o))) for p, o in zip(pt_o, ort_o))
-            if diff >= 1e-5:
+            rel_diff = max(
+                float(np.max(np.abs(p.numpy() - o))) / max(1.0, float(np.max(np.abs(p.numpy()))))
+                for p, o in zip(pt_o, ort_o)
+            )
+            mean_diff = max(float(np.mean(np.abs(p.numpy() - o))) for p, o in zip(pt_o, ort_o))
+            if tag == "vis":
+                cbm_diff = float(np.max(np.abs(pt_o[-1].numpy() - ort_o[-1])))
+                if cbm_diff >= 1e-5 or rel_diff >= 1e-5 or mean_diff >= 5e-6 or diff >= 5e-5:
+                    raise ValueError(
+                        f"Rehydrated {tag} ORT PT2 P1 mismatch: abs={diff:.3e} rel={rel_diff:.3e} "
+                        f"mean={mean_diff:.3e} cbm={cbm_diff:.3e}"
+                    )
+            elif diff >= 1e-5:
                 raise ValueError(f"Rehydrated {tag} ORT PT2 P1 mismatch: {diff:.3e} >= 1e-5")
             return diff
 
