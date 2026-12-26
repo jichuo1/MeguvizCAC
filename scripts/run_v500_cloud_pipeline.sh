@@ -18,16 +18,26 @@ VIDEO_META_BACKFILL="${VIDEO_META_BACKFILL:-${ASSETS_DIR}/v500_all_video_metadat
 TEXT_V320_DIR="${TEXT_V320_DIR:-${WORK_DIR}/text_v320}"
 TEXT_TRAIN_JSONL="${TEXT_TRAIN_JSONL:-${TEXT_V320_DIR}/v320_master_train_512k_clean.jsonl.gz}"
 TEXT_CAL_JSONL="${TEXT_CAL_JSONL:-${TEXT_V320_DIR}/v320_cal_clean.jsonl.gz}"
-TEXT_CF_JSONL="${TEXT_CF_JSONL:-${ASSETS_DIR}/text_v320/v320_cf.jsonl.gz}"
-TEXT_META_JSONL="${TEXT_META_JSONL:-${ASSETS_DIR}/text_v320/v320_meta.jsonl.gz}"
+TEXT_CF_JSONL="${TEXT_CF_JSONL:-${TEXT_V320_DIR}/v320_cf_pairs_21k_clean.jsonl.gz}"
+TEXT_META_JSONL="${TEXT_META_JSONL:-${TEXT_V320_DIR}/v320_meta_v25_train_unseen_clean.jsonl.gz}"
 TEACHER_CACHE_DIR="${TEACHER_CACHE_DIR:-${WORK_DIR}/teacher_cache_v500}"
 OUT_BUNDLE_DIR="${OUT_BUNDLE_DIR:-${WORK_DIR}/release_v500}"
+DRIVE_RUN_DIR="${DRIVE_RUN_DIR:-/content/drive/MyDrive/MeguvizOmni_Data/v500_run}"
+ENABLE_DRIVE_SYNC="${ENABLE_DRIVE_SYNC:-1}"
 CALIB_OOF_NPZ="${CALIB_OOF_NPZ:-}"
 CAL_CERT_JSON="${CAL_CERT_JSON:-}"
 CACBENCH_SRC="${CACBENCH_SRC:-}"
+TEXT_TRAIN_VIDS="${TEXT_TRAIN_VIDS:-}"
+REF_BY_UP_JSON="${REF_BY_UP_JSON:-}"
 MAX_EVAL_ITEMS="${MAX_EVAL_ITEMS:-0}"
 EVAL_EVERY="${EVAL_EVERY:-500}"
-NUM_WORKERS="${NUM_WORKERS:-0}"
+NUM_WORKERS="${NUM_WORKERS:-8}"
+BATCH_SIZE="${BATCH_SIZE:-128}"
+STEPS="${STEPS:-}"
+QAT_STEPS="${QAT_STEPS:-}"
+LR="${LR:-}"
+INIT_CKPT="${INIT_CKPT:-}"
+RESUME="${RESUME:-0}"
 SENTINEL_DIR="${WORK_DIR}/sentinels"
 SHM_STAGE_DIR="/dev/shm/mvz_v500_stage"
 
@@ -107,6 +117,54 @@ mark_done() {
     date -u +%Y-%m-%dT%H:%M:%SZ > "${SENTINEL_DIR}/${name}.done"
   fi
   log "STAGE COMPLETE: ${name}"
+  sync_to_drive "${name}"
+}
+
+atomic_copy_file() {
+  local src="$1"
+  local dst="$2"
+  [[ -f "${src}" ]] || return 0
+  mkdir -p "$(dirname "${dst}")"
+  local tmp="${dst}.tmp.$$"
+  cp -f "${src}" "${tmp}"
+  mv -f "${tmp}" "${dst}"
+}
+
+sync_to_drive() {
+  local tag="$1"
+  [[ "${ENABLE_DRIVE_SYNC}" == "1" && "${DRY_RUN}" != "1" ]] || return 0
+  local drive_parent
+  drive_parent="$(dirname "${DRIVE_RUN_DIR}")"
+  [[ -d "${drive_parent}" ]] || return 0
+  mkdir -p "${DRIVE_RUN_DIR}/sentinels" "${DRIVE_RUN_DIR}/release_v500"
+  log "Syncing artifacts atomically to Drive (${tag}): ${DRIVE_RUN_DIR}"
+  local f
+  for f in "${SENTINEL_DIR}"/*.done; do
+    [[ -f "${f}" ]] && atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/sentinels/$(basename "${f}")"
+  done
+  for f in "${WORK_DIR}"/handoff_*.pt "${WORK_DIR}"/*_fp16_master.pt "${WORK_DIR}"/calib_oof_v500.npz "${WORK_DIR}"/r0_routing.json "${WORK_DIR}"/oof_mgvz_sha256.txt "${WORK_DIR}"/handoff_meta.json "${WORK_DIR}"/RUN_COMPLETE.json; do
+    [[ -f "${f}" ]] && atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/$(basename "${f}")"
+  done
+  for f in "${OUT_BUNDLE_DIR}"/meguviz_cac_v500_bootable.zip "${OUT_BUNDLE_DIR}"/eval_v500_comprehensive.json "${OUT_BUNDLE_DIR}"/manifest_v500.json; do
+    [[ -f "${f}" ]] && atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/release_v500/$(basename "${f}")"
+  done
+}
+
+restore_from_drive() {
+  [[ "${ENABLE_DRIVE_SYNC}" == "1" && "${DRY_RUN}" != "1" ]] || return 0
+  [[ -d "${DRIVE_RUN_DIR}" ]] || return 0
+  log "Restoring existing sentinels/checkpoints from Drive: ${DRIVE_RUN_DIR}"
+  local f dst
+  for f in "${DRIVE_RUN_DIR}/sentinels"/*.done; do
+    [[ -f "${f}" ]] || continue
+    dst="${SENTINEL_DIR}/$(basename "${f}")"
+    [[ -f "${dst}" ]] || atomic_copy_file "${f}" "${dst}"
+  done
+  for f in "${DRIVE_RUN_DIR}"/handoff_*.pt "${DRIVE_RUN_DIR}"/*_fp16_master.pt "${DRIVE_RUN_DIR}"/calib_oof_v500.npz "${DRIVE_RUN_DIR}"/r0_routing.json "${DRIVE_RUN_DIR}"/oof_mgvz_sha256.txt "${DRIVE_RUN_DIR}"/handoff_meta.json; do
+    [[ -f "${f}" ]] || continue
+    dst="${WORK_DIR}/$(basename "${f}")"
+    [[ -f "${dst}" ]] || atomic_copy_file "${f}" "${dst}"
+  done
 }
 
 while [[ $# -gt 0 ]]; do
@@ -129,6 +187,15 @@ while [[ $# -gt 0 ]]; do
     --firered-encoder-module) FIRERED_ENCODER_MODULE="$2"; shift 2 ;;
     --eval-every) EVAL_EVERY="$2"; shift 2 ;;
     --num-workers) NUM_WORKERS="$2"; shift 2 ;;
+    --batch-size) BATCH_SIZE="$2"; shift 2 ;;
+    --steps) STEPS="$2"; shift 2 ;;
+    --qat-steps) QAT_STEPS="$2"; shift 2 ;;
+    --lr) LR="$2"; shift 2 ;;
+    --init-ckpt) INIT_CKPT="$2"; shift 2 ;;
+    --resume) RESUME=1; shift ;;
+    --drive-run-dir) DRIVE_RUN_DIR="$2"; shift 2 ;;
+    --text-train-vids) TEXT_TRAIN_VIDS="$2"; shift 2 ;;
+    --ref-by-up-json) REF_BY_UP_JSON="$2"; shift 2 ;;
     --max-eval-items) MAX_EVAL_ITEMS="$2"; shift 2 ;;
     --teacher-cache-dir) TEACHER_CACHE_DIR="$2"; shift 2 ;;
     --out-bundle-dir) OUT_BUNDLE_DIR="$2"; shift 2 ;;
@@ -160,7 +227,16 @@ Usage: scripts/run_v500_cloud_pipeline.sh [options]
   --vad-model-dir DIR       Optional offline FireRedVAD model path
   --firered-encoder-module M Optional pkg.mod:factory for real FireRedASR2 encoder
   --eval-every N            Periodic cal_fit evaluation interval (default: 500)
-  --num-workers N           DataLoader worker count (default: 0)
+  --num-workers N           DataLoader worker count (default: 8)
+  --batch-size N            Training batch size override (default: 128)
+  --steps N                 Training step count override
+  --qat-steps N             QAT step count override
+  --lr RATE                 Learning rate override
+  --init-ckpt FILE          Warm-start checkpoint forwarded to all stages
+  --resume                  Resume stage from latest checkpoint
+  --drive-run-dir DIR       Atomic Google Drive resume/sync directory
+  --text-train-vids FILE    Optional t_tr video ID list for clean/overlap stratification
+  --ref-by-up-json FILE     Optional baseline UP scores JSON for paired bootstrap
   --max-eval-items N        Optional cap for final eval items (default: 0 = all)
   --teacher-cache-dir DIR   Teacher cache root
   --out-bundle-dir DIR      Output bundle & eval directory
@@ -462,16 +538,40 @@ run_teachers() {
 run_train_stage() {
   local stg="$1"
   local tf32_flag="$2"
+  local stg_steps="${3:-}"
+  local stg_qat_steps="${4:-}"
+  local stg_lr="${5:-}"
+  local explicit_init="${6:-}"
   if stage_done "train_${stg}"; then
     log "Skipping already-completed train_${stg}"
     return 0
+  fi
+  # Consume global INIT_CKPT STRICTLY ONCE on the first executed stage so downstream
+  # stages chain via handoff_*.pt instead of wiping upstream weights!
+  local stg_init="${explicit_init}"
+  local used_global_init="0"
+  if [[ -z "${stg_init}" && -n "${INIT_CKPT}" ]]; then
+    stg_init="${INIT_CKPT}"
+    used_global_init="1"
   fi
   local -a extra_train_args=()
   if [[ "${stg}" == "m4b-calib-meta" ]]; then
     extra_train_args+=(--calib-oof-npz "${CALIB_OOF_NPZ:-${WORK_DIR}/calib_oof_v500.npz}")
   fi
-  if [[ -n "${INIT_CKPT:-}" && "${stg}" == "stage0-pretrain" ]]; then
-    extra_train_args+=(--init-ckpt "${INIT_CKPT}")
+  if [[ -n "${stg_init}" ]]; then
+    extra_train_args+=(--init-ckpt "${stg_init}")
+  fi
+  if [[ -n "${stg_steps}" ]]; then
+    extra_train_args+=(--steps "${stg_steps}")
+  fi
+  if [[ -n "${stg_qat_steps}" ]]; then
+    extra_train_args+=(--qat-steps "${stg_qat_steps}")
+  fi
+  if [[ -n "${stg_lr}" ]]; then
+    extra_train_args+=(--lr "${stg_lr}")
+  fi
+  if [[ "${RESUME}" == "1" ]]; then
+    extra_train_args+=(--resume)
   fi
   if [[ -n "${TEXT_CF_JSONL}" && -f "${TEXT_CF_JSONL}" ]]; then
     extra_train_args+=(--text-cf-jsonl "${TEXT_CF_JSONL}")
@@ -495,11 +595,16 @@ run_train_stage() {
     --radio-v4-dir "${RADIO_V4_DIR}" \
     --siglip2-dir "${SIGLIP2_DIR}" \
     --eval-every "${EVAL_EVERY}" \
+    --batch-size "${BATCH_SIZE}" \
     --num-workers "${NUM_WORKERS}" \
     --teacher-cache-dir "${TEACHER_CACHE_DIR}" \
     --out-dir "${OUT_BUNDLE_DIR}" \
     --min-save-step "${MIN_SAVE_STEP}" \
     ${extra_train_args[@]+"${extra_train_args[@]}"}
+  if [[ "${used_global_init}" == "1" ]]; then
+    log "Global INIT_CKPT consumed by ${stg}; downstream stages will chain via handoff_*.pt"
+    INIT_CKPT=""
+  fi
   clean_shm_stage "train_${stg}"
   mark_done "train_${stg}"
 }
@@ -518,7 +623,14 @@ run_final_eval() {
   [[ -n "${CAL_CERT_JSON}" ]] && extra_args+=(--cal-cert "${CAL_CERT_JSON}")
   [[ -n "${TEXT_CAL_JSONL}" && -f "${TEXT_CAL_JSONL}" ]] && extra_args+=(--text-cal-jsonl "${TEXT_CAL_JSONL}")
   [[ -f "${VIDEO_META_BACKFILL}" ]] && extra_args+=(--video-meta-backfill "${VIDEO_META_BACKFILL}")
-  [[ -n "${CACBENCH_SRC}" ]] && extra_args+=(--cacbench-src "${CACBENCH_SRC}")
+  [[ -n "${TEXT_TRAIN_VIDS}" && -f "${TEXT_TRAIN_VIDS}" ]] && extra_args+=(--text-train-vids "${TEXT_TRAIN_VIDS}")
+  [[ -n "${REF_BY_UP_JSON}" && -f "${REF_BY_UP_JSON}" ]] && extra_args+=(--ref-by-up-json "${REF_BY_UP_JSON}")
+  if [[ -n "${CACBENCH_SRC}" ]]; then
+    if [[ "${DRY_RUN}" != "1" && ! -d "${CACBENCH_SRC}" ]]; then
+      die "CACBENCH_SRC directory not found: ${CACBENCH_SRC}"
+    fi
+    extra_args+=(--cacbench-src "${CACBENCH_SRC}")
+  fi
   run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.eval_v500_comprehensive \
     --zip-path "${zip_path}" \
     --vocab-path "${VOCAB_JSON}" \
@@ -565,6 +677,7 @@ print(f"[done] Wrote {receipt_p}")
 PY
   fi
   clean_shm_stage "final"
+  sync_to_drive "final"
   log "=== RUN_COMPLETE ==="
   log "IMPORTANT (L24): Download & verify deliverables locally, then IMMEDIATELY stop the GPU instance:"
   if [[ -n "${COMPSHARE_INSTANCE_ID}" ]]; then
@@ -577,7 +690,8 @@ PY
 # ---------------------------------------------------------------------------
 # Main Foreground Execution
 # ---------------------------------------------------------------------------
-log "Starting MeguvizCAC v5.0.0 Cloud Pipeline (repo=${REPO_DIR}, work=${WORK_DIR}, smoke_only=${SMOKE_ONLY}, dry_run=${DRY_RUN})"
+log "Starting MeguvizCAC v5.0.0 Cloud Pipeline (repo=${REPO_DIR}, work=${WORK_DIR}, drive=${DRIVE_RUN_DIR}, smoke_only=${SMOKE_ONLY}, dry_run=${DRY_RUN})"
+restore_from_drive
 step0_build_and_verify
 
 if [[ "${SMOKE_ONLY}" == "1" ]]; then
@@ -588,15 +702,20 @@ fi
 pull_and_verify_v405_shards
 run_teachers
 
-run_train_stage "stage0-pretrain" "1"
-run_train_stage "m1-text" "1"
-run_train_stage "m2a-audio" "1"
-run_train_stage "m2b-vision" "1"
-run_train_stage "m3a-omni" "1"
-run_train_stage "m4a-lardo-qat" "1"
-run_train_stage "m3b-sys2" "1"
+# Strict zero-drift stage order:
+#   stage0-pretrain -> m1-text -> r0-distill -> m2a-audio -> m2b-vision
+#   -> m3a-omni -> m4a-lardo-qat -> m3b-sys2 -> m4b-calib-meta (TF32=0) -> eval+cacbench
+# Never broadcast global STEPS/QAT_STEPS/LR/INIT_CKPT blindly across heterogeneous stages.
+run_train_stage "stage0-pretrain" "1" "${STAGE0_STEPS:-}" "" "${STAGE0_LR:-}" "${STAGE0_INIT_CKPT:-}"
+run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS}}" "${M1_QAT_STEPS:-}" "${M1_LR:-${LR}}" "${M1_INIT_CKPT:-}"
+run_train_stage "r0-distill" "1" "${R0_STEPS:-}" "" "${R0_LR:-}" "${R0_INIT_CKPT:-}"
+run_train_stage "m2a-audio" "1" "${M2A_STEPS:-}" "" "${M2A_LR:-}" "${M2A_INIT_CKPT:-}"
+run_train_stage "m2b-vision" "1" "${M2B_STEPS:-}" "" "${M2B_LR:-}" "${M2B_INIT_CKPT:-}"
+run_train_stage "m3a-omni" "1" "${M3A_STEPS:-}" "" "${M3A_LR:-}" "${M3A_INIT_CKPT:-}"
+run_train_stage "m4a-lardo-qat" "1" "${M4A_STEPS:-}" "${M4A_QAT_STEPS:-${QAT_STEPS}}" "${M4A_LR:-}" "${M4A_INIT_CKPT:-}"
+run_train_stage "m3b-sys2" "1" "${M3B_STEPS:-}" "" "${M3B_LR:-}" "${M3B_INIT_CKPT:-}"
 # Strict FP32 / TF32=0 for BN-fold/calib/Meta/export invariance!
-run_train_stage "m4b-calib-meta" "0"
+run_train_stage "m4b-calib-meta" "0" "" "" "" "${M4B_INIT_CKPT:-}"
 
 run_final_eval
 write_completion_receipt

@@ -30,8 +30,10 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import math
 from pathlib import Path
+import re
 import struct
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+import unicodedata
 
 import numpy as np
 import torch
@@ -1361,24 +1363,172 @@ class ReplyMetaScrubbedV5:
         return cls(*REPLY_META_SCRUBBED_STRUCT.unpack(bytes(buf[:20])))
 
 
+_Q3_URL_STRIP_RE = re.compile(r"https?://[^\s<>\"']+|www\.[^\s<>\"']+|b23\.tv/\S+", re.IGNORECASE)
+_Q3_BV_STRIP_RE = re.compile(r"\b(?:BV[0-9A-Za-z]{10}|av\d{1,12})\b", re.IGNORECASE)
+_Q3_REPLY_HDR_RE = re.compile(r"^\s*(?:回复|覆)\s*[@＠][^:：,，。!！?？;\n]{1,48}\s*[:：]\s*")
+_Q3_MENTION_RE = re.compile(r"[@＠][^\s@＠:：,，。!！?？;；\)\]]{1,48}")
+_Q3_WS_COLLAPSE_RE = re.compile(r"\s+")
+
+
+def _strip_q3_invisibles_v500(text: str) -> str:
+    """Layer-0 zero-import invisible/BiDi/soft-hyphen/stacked-combining strip."""
+    out: List[str] = []
+    comb_run = 0
+    last_base_is_latin = False
+    for ch in text:
+        cp = ord(ch)
+        if cp == 0x00AD:
+            continue
+        if (0x202A <= cp <= 0x202E) or (0x2066 <= cp <= 0x2069):
+            continue
+        if (
+            cp in (0x034F, 0x061C, 0x115F, 0x1160, 0x180E, 0x2800, 0x3164, 0xFEFF, 0xFFA0)
+            or (0x200B <= cp <= 0x200F)
+            or (0x2028 <= cp <= 0x2029)
+            or (0x2060 <= cp <= 0x206F)
+            or (0xFE00 <= cp <= 0xFE0F)
+            or (0xE0000 <= cp <= 0xE007F)
+            or (0xE0100 <= cp <= 0xE01EF)
+            or (0x2FF0 <= cp <= 0x2FFF)
+            or unicodedata.category(ch) == "Cf"
+        ):
+            continue
+        if unicodedata.combining(ch) != 0:
+            comb_run += 1
+            if last_base_is_latin and comb_run == 1:
+                out.append(ch)
+            continue
+        comb_run = 0
+        out.append(ch)
+        last_base_is_latin = ch.isascii() and ch.isalpha()
+    return "".join(out)
+
+
+def canonical_q3_template_key_v500(text: str) -> str:
+    """Unified Q3 template deduplication key (`L25–L27` SSOT across train & eval).
+
+    Layer-0 self-contained (zero `meguviz_cac.*` imports):
+    NFKC -> strip URL/BV -> canonicalize (invisibles/reply-header/mention scrub) ->
+    collapse ws/lower -> `blake2b(t[:96].encode("utf-8"), digest_size=12).hexdigest()`.
+    """
+    raw = str(text or "")
+    raw_b = raw.encode("utf-8", errors="ignore")
+    if len(raw_b) > 65536:
+        raw = raw_b[:65536].decode("utf-8", errors="ignore")
+    t = unicodedata.normalize("NFKC", raw)
+    t = _Q3_URL_STRIP_RE.sub("", t)
+    t = _Q3_BV_STRIP_RE.sub("", t)
+    t = _strip_q3_invisibles_v500(t)
+    if len(t) > 2048:
+        t = t[:2048]
+    t = _Q3_REPLY_HDR_RE.sub("<REPLY_HDR> ", t, count=1)
+    t = _Q3_MENTION_RE.sub("@U", t)
+    t = _Q3_WS_COLLAPSE_RE.sub(" ", t).strip().lower()
+    return hashlib.blake2b(t[:96].encode("utf-8"), digest_size=12).hexdigest()
+
+
+_CRF3_DEFAULT_PARAMS_12: Tuple[float, ...] = (
+    5.5, 4.5, 0.0, 0.50, 1.739, 2.0976, 1.0, 5.0, 4.0, 0.45, 7.5, 0.33,
+)
+
+
 @dataclass
 class Crf3ConfigV5:
     """196-byte 3-State/2-State Semi-Markov Viterbi + `AUDIO_MUTE_GLIDE` config."""
     magic: bytes = b"MVZCRF3\x01"
     version: int = 1
-    params: Tuple[float, ...] = field(default_factory=lambda: (
-        5.5, 4.5, 0.0, 0.50, 1.739, 2.0976, 1.0, 5.0, 4.0, 0.45, 7.5, 0.33,
-    ) + (0.0,) * 34)
+    params: Tuple[float, ...] = field(default_factory=lambda: _CRF3_DEFAULT_PARAMS_12 + (0.0,) * 34)
+    # Named Live / VOD multi-head Viterbi calibration fields (backwards-compatible defaults;
+    # serialized into reserved wire slots 12..21 with sentinel params[22] = 1.0).
+    thr: float = 0.0
+    alpha_core: float = 0.0
+    c_01: float = 2.0
+    c_12: float = 2.5
+    c_02: float = 4.0
+    c_20: float = 4.0
+    gap_merge_s: int = 4
+    min_dur_s: int = 5
+    beta_sys2: float = 0.0
+    beta_def: float = 0.0
 
     def pack_bytes(self) -> bytes:
         if len(self.params) != 46:
             raise ValueError(f"Crf3ConfigV5 expects 46 floats, got {len(self.params)}")
-        return CRF3_CONFIG_STRUCT.pack(self.magic, self.version, *(float(x) for x in self.params))
+        p = [float(x) for x in self.params]
+        p[12] = float(self.thr)
+        p[13] = float(self.alpha_core)
+        p[14] = float(self.c_01)
+        p[15] = float(self.c_12)
+        p[16] = float(self.c_02)
+        p[17] = float(self.c_20)
+        p[18] = float(int(self.gap_merge_s))
+        p[19] = float(int(self.min_dur_s))
+        p[20] = float(self.beta_sys2)
+        p[21] = float(self.beta_def)
+        p[22] = 1.0
+        return CRF3_CONFIG_STRUCT.pack(self.magic, self.version, *p)
 
     @classmethod
     def from_bytes(cls, buf: bytes) -> "Crf3ConfigV5":
         unpacked = CRF3_CONFIG_STRUCT.unpack(bytes(buf[:196]))
-        return cls(magic=unpacked[0], version=unpacked[1], params=unpacked[2:])
+        raw_p = tuple(float(x) for x in unpacked[2:])
+        if raw_p[22] >= 0.5:
+            return cls(
+                magic=unpacked[0],
+                version=unpacked[1],
+                params=raw_p,
+                thr=float(raw_p[12]),
+                alpha_core=float(raw_p[13]),
+                c_01=float(raw_p[14]),
+                c_12=float(raw_p[15]),
+                c_02=float(raw_p[16]),
+                c_20=float(raw_p[17]),
+                gap_merge_s=int(round(raw_p[18])),
+                min_dur_s=int(round(raw_p[19])),
+                beta_sys2=float(raw_p[20]),
+                beta_def=float(raw_p[21]),
+            )
+        return cls(magic=unpacked[0], version=unpacked[1], params=raw_p)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "version": int(self.version),
+            "thr": float(self.thr),
+            "alpha_core": float(self.alpha_core),
+            "c_01": float(self.c_01),
+            "c_12": float(self.c_12),
+            "c_02": float(self.c_02),
+            "c_20": float(self.c_20),
+            "gap_merge_s": int(self.gap_merge_s),
+            "min_dur_s": int(self.min_dur_s),
+            "beta_sys2": float(self.beta_sys2),
+            "beta_def": float(self.beta_def),
+            "params": [float(x) for x in self.params],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Mapping[str, Any]]) -> "Crf3ConfigV5":
+        if not isinstance(data, Mapping):
+            return cls()
+        raw_params = data.get("params")
+        if isinstance(raw_params, (list, tuple)) and len(raw_params) == 46:
+            params_t = tuple(float(x) for x in raw_params)
+        else:
+            params_t = _CRF3_DEFAULT_PARAMS_12 + (0.0,) * 34
+        return cls(
+            version=int(data.get("version", 1)),
+            params=params_t,
+            thr=float(data.get("thr", 0.0)),
+            alpha_core=float(data.get("alpha_core", 0.0)),
+            c_01=float(data.get("c_01", 2.0)),
+            c_12=float(data.get("c_12", 2.5)),
+            c_02=float(data.get("c_02", 4.0)),
+            c_20=float(data.get("c_20", 4.0)),
+            gap_merge_s=int(round(float(data.get("gap_merge_s", 4)))),
+            min_dur_s=int(round(float(data.get("min_dur_s", 5)))),
+            beta_sys2=float(data.get("beta_sys2", 0.0)),
+            beta_def=float(data.get("beta_def", 0.0)),
+        )
 
 
 @dataclass
@@ -1468,7 +1618,7 @@ class CalibBundleV5:
     theta_auto: float = 1.739
     theta_cons: float = 2.10
     theta_live: float = 2.0976
-    cp_bonferroni_m: int = 4
+    cp_bonferroni_m: int = 1
     cp_k_max: int = -1
     ivap: IvapLutF32 = field(default_factory=IvapLutF32)
     lut_knots_z: List[float] = field(default_factory=list)
@@ -1683,11 +1833,17 @@ def classify_v500_conv_codec(
 ) -> str:
     """Authoritative v5.0.0 Opt-2 per-module codec rule (`ZERO U4`, `CATCH-S1-7B2`).
 
+    Works identically on standard `nn.Conv1d`/`nn.Conv2d` AND custom `nn.Module`
+    conv wrappers (`QConv1dV500`/`QConv2dV500`):
     - Any banned sub-8 codec raises `ValueError`.
-    - Depthwise / grouped convs (`groups > 1`) and tiny tensors (`numel < 4096`) -> `'fp16'`.
-    - Prime Engram tables (`engram` in name, or `[16382, 32]`) -> `'w8_cout'`.
-    - ALL non-stem `b4_vis` dense `Conv2d` (`groups == 1`, both `1x1` PW and
-      `2x2 s=2` `s2_to_s3`!) unconditionally -> `'w8_cout'`.
+    - ZCA whitening matrices (`*.zca_w`) -> `'f32_exact'`.
+    - Depthwise / grouped convs (`w.ndim in (3, 4)` and `groups > 1`) and tiny
+      tensors (`w.ndim < 2` or `numel < 4096`) -> `'fp16'`.
+    - LoRA adapters (`.lora_a`/`.lora_b`) and `b5_sys2.*` -> `'fp16'`.
+    - Prime Engram embedding tables (`[16382, 32]` or `engram.emb_*`) -> `'w8_cout'`.
+    - Explicit `'fp16'`/`'fp16_bp2'`/`'f32_exact'` requests are never downgraded.
+    - Non-stem `b4_vis` dense 4D convs (`w.ndim == 4` and `groups == 1`, both `1x1` PW
+      and `2x2 s=2` `s2_to_s3`) -> `'w8_cout'` when quantized in the W8 family.
     - Non-multiple-of-64 `row_len` or `in_features` -> `'w8_cout'`.
     """
     codec = validate_no_u4_codec(requested_codec)
@@ -1695,25 +1851,35 @@ def classify_v500_conv_codec(
     if w is None or not isinstance(w, torch.Tensor):
         return "fp16"
     low = name.lower()
+    if low.endswith(".zca_w") or low == "zca_w" or ".zca_w." in low:
+        return "f32_exact"
+    if codec == "f32_exact":
+        return "f32_exact"
     if w.ndim < 2 or w.numel() < 4096:
         return "fp16"
-    if isinstance(mod, (nn.Conv1d, nn.Conv2d)) and int(mod.groups) > 1:
+    groups = int(getattr(mod, "groups", 1))
+    if (isinstance(mod, (nn.Conv1d, nn.Conv2d)) or w.ndim in (3, 4)) and groups > 1:
         return "fp16"
-    if "engram" in low or tuple(w.shape) == (ENGRAM_BUCKETS_V500, ENGRAM_DIM_V500):
-        return "w8_cout"
     if ".lora_a" in low or ".lora_b" in low or low.endswith(("lora_a", "lora_b")):
         return "fp16"
     if "sys2" in low or low.startswith("b5_sys2."):
         return "fp16"
-    if isinstance(mod, nn.Conv2d) and int(mod.groups) == 1:
+    is_engram_emb = (
+        tuple(w.shape) == (ENGRAM_BUCKETS_V500, ENGRAM_DIM_V500)
+        or (("engram" in low) and ("proj" not in low) and ("gate" not in low))
+    )
+    if is_engram_emb:
+        return "w8_cout"
+    if codec in ("fp16", "fp16_bp2"):
+        return "fp16"
+    is_dense_4d = (isinstance(mod, nn.Conv2d) or w.ndim == 4) and groups == 1
+    if is_dense_4d:
         is_stem = ("stem" in low) and ("b4_vis" in low or "vision" in low)
         if not is_stem and ("b4_vis" in low or "vision" in low):
             return "w8_cout"
     row_len = w.numel() // max(1, int(w.shape[0]))
     if codec in ("w8", "w8_sc_bp2") and (row_len % 64 != 0):
         return "w8_cout"
-    if codec == "fp16_bp2":
-        return "fp16"
     if codec == "w8_sc_bp2":
         return "w8"
     if codec == "w8_cout_sc_bp2":
@@ -1721,54 +1887,276 @@ def classify_v500_conv_codec(
     return codec
 
 
+_B2_AUD_PW_CONV_RE = re.compile(r"^b2_aud\.blocks\.(\d+)\.pw_conv\.weight$")
+_B4_VIS_DEAD_PW_MIX_RE = re.compile(r"^b4_vis\.s[23]\.\d+\.pw_mix\.weight$")
+_FFN_WEIGHT_SUBSTRS: Tuple[str, ...] = (
+    ".ffn_up.",
+    ".ffn_down.",
+    ".ffn_gate.",
+    ".ffn1.",
+    ".ffn2.",
+    ".w1.",
+    ".w2.",
+    ".w3.",
+    ".up_proj.",
+    ".down_proj.",
+    ".gate_proj.",
+)
+_B2_AUD_STEM_PW_KEYS: frozenset[str] = frozenset({
+    "b2_aud.sub1_pw.weight",
+    "b2_aud.sub2_pw.weight",
+    "b2_aud.sub3_pw.weight",
+    "b2_aud.down2_pw.weight",
+})
+
+
+def _classify_plan_a_rev_tensor(
+    name: str,
+    tensor: torch.Tensor,
+    mod: Optional[nn.Module],
+    state_dict_keys: Mapping[str, Any],
+    *,
+    max_aud_blk_idx: int,
+    peak_fill: bool,
+    promote_aud_stem_pw: bool,
+) -> str:
+    """Classify one tensor under Peak v5.0.0 Opt-2 LARDO `Plan A+ rev (+ Peak-Fill)`."""
+    low = name.lower()
+    ndim = int(tensor.ndim)
+    numel = int(tensor.numel())
+
+    # 1. Exact IEEE FP32 ZCA whitening matrices (3 tensors, 49,152 params)
+    if low.endswith(".zca_w") or low == "zca_w":
+        return "f32_exact"
+
+    # 2. Prime Engram embedding tables -> w8_cout (4 tensors, 2,096,896 params)
+    if tuple(tensor.shape) == (ENGRAM_BUCKETS_V500, ENGRAM_DIM_V500) or (
+        low.startswith("b0_r0.engram.emb_") and ndim >= 2
+    ):
+        return "w8_cout"
+
+    # 3. 0D/1D or tiny tensors -> fp16
+    if ndim < 2 or numel < 4096:
+        return "fp16"
+
+    # 4. Universal groups > 1 -> fp16 (zero exceptions, covers b2_aud DW & b4_vis.s3.*.dw)
+    if mod is not None and ndim in (3, 4) and int(getattr(mod, "groups", 1)) > 1:
+        return "fp16"
+
+    # 5. All 72 Omni-LoRA tensors -> fp16
+    if ".lora_a" in low or ".lora_b" in low or low.endswith(("lora_a", "lora_b")):
+        return "fp16"
+
+    # 6. Dead placeholders kept in w8 (saves 0.93M raw without breaking strict=True)
+    if low == "b2_aud.ctc_han_proj.weight" or low == "b1_text.ai_raid32.weight":
+        return "w8"
+    if _B4_VIS_DEAD_PW_MIX_RE.match(low):
+        # Post-reparameterize (`fused_pw.weight` present), `pw_mix` is a dead placeholder -> w8.
+        # Pre-reparameterize (during training/QAT), `pw_mix` is active -> keep fp16 to match fused_pw.
+        fused_pw_key = name[: -len("pw_mix.weight")] + "fused_pw.weight"
+        if fused_pw_key in state_dict_keys:
+            return "w8"
+        return "fp16"
+
+    # 7. b1_text 12L FFN & b2_aud 8L FFN -> w8
+    if (low.startswith("b1_text.blocks.") or low.startswith("b2_aud.blocks.")) and any(
+        sub in low for sub in _FFN_WEIGHT_SUBSTRS
+    ):
+        row_len = numel // max(1, int(tensor.shape[0]))
+        return "w8" if (row_len % 64 == 0) else "w8_cout"
+
+    # 8. b2_aud Conformer pw_conv: Peak-Fill promotes entry/exit blocks.{0, last} to fp16; middle stay w8
+    m_pw = _B2_AUD_PW_CONV_RE.match(low)
+    if m_pw:
+        blk_idx = int(m_pw.group(1))
+        if peak_fill and blk_idx in (0, max_aud_blk_idx):
+            return "fp16"
+        row_len = numel // max(1, int(tensor.shape[0]))
+        return "w8" if (row_len % 64 == 0) else "w8_cout"
+
+    # 9. b2_aud mel-stem PW convs: Plan A+ rev promotes to fp16; conservative keeps in w8/w8_cout
+    if low in _B2_AUD_STEM_PW_KEYS:
+        if promote_aud_stem_pw:
+            return "fp16"
+        row_len = numel // max(1, int(tensor.shape[0]))
+        return "w8" if (row_len % 64 == 0) else "w8_cout"
+
+    # 10. All remaining active layers (`b0_r0.r0.*`, `b0_r0.engram.proj.*`, `b1_text` emb/attn/heads/misc,
+    #     `b2_aud` attn/dw/ctc_bot/pair/pre_l6/vad, `b3_omni_tmp.*`, active `b4_vis.*`, `b5_sys2.*`,
+    #     `meta_head.*`) -> fp16!
+    return "fp16"
+
+
+def _summarize_plan_overrides(
+    sd: Mapping[str, torch.Tensor],
+    overrides: Mapping[str, str],
+) -> Tuple[Dict[str, int], Dict[str, Any]]:
+    counts: Dict[str, int] = {"fp16": 0, "w8": 0, "w8_cout": 0, "f32_exact": 0}
+    w8_p = w8c_p = w8c_rows = fp16_p = f32_p = 0
+    for nm, t in sd.items():
+        codec = overrides.get(nm, "fp16")
+        if codec == "fp16_bp2":
+            codec = "fp16"
+        elif codec == "w8_sc_bp2":
+            codec = "w8"
+        elif codec == "w8_cout_sc_bp2":
+            codec = "w8_cout"
+        n = int(t.numel())
+        counts[codec] = counts.get(codec, 0) + 1
+        if codec == "w8":
+            w8_p += n
+        elif codec == "w8_cout":
+            w8c_p += n
+            w8c_rows += int(t.shape[0]) if t.ndim >= 1 else 1
+        elif codec == "f32_exact":
+            f32_p += n
+        else:
+            fp16_p += n
+    bud = estimate_v500_bootable_budget(
+        w8_params=w8_p,
+        w8_cout_params=w8c_p,
+        w8_cout_rows=w8c_rows,
+        fp16_params=fp16_p,
+        f32_params=f32_p,
+    )
+    return counts, bud
+
+
 def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, Dict[str, Any]]:
-    """Return canonical Opt-2 LARDO plans (`ZERO U4`, `B_M1=6.0M`, `B_M4=9.0M`, LoRA->FP16)."""
-    plans: Dict[str, Dict[str, Any]] = {
-        "opt2_b6m_9m": {
-            "b_m1_fp16": OPT2_M1_FP16_BUDGET,
-            "b_m4_fp16": OPT2_M4_FP16_BUDGET,
-            "default_linear": "w8",
-            "default_conv_pw": "w8_cout",
-            "dw_conv": "fp16",
-            "engram": "w8_cout",
-            "lora": "fp16",
-            "sys2": "fp16",
-            "l32_max_mib": OPT2_L32_MAX_MIB,
-            "d9_max_mib": OPT2_D9_MAX_MIB,
-            "zero_u4": True,
-        },
-        "opt2_base_w8": {
-            "b_m1_fp16": 0,
-            "b_m4_fp16": 0,
-            "default_linear": "w8",
-            "default_conv_pw": "w8_cout",
-            "dw_conv": "fp16",
-            "engram": "w8_cout",
-            "lora": "fp16",
-            "sys2": "fp16",
-            "l32_max_mib": OPT2_L32_MAX_MIB,
-            "d9_max_mib": OPT2_D9_MAX_MIB,
-            "zero_u4": True,
-        },
+    """Return canonical Peak v5.0.0 Opt-2 LARDO plans (`Plan A+ rev + Peak-Fill`, `ZERO U4`).
+
+    - `opt2_b6m_9m` / `opt2_v500`: Full `Plan A+ rev + Peak-Fill` (`78.2142 MiB <= 78.50 MiB`,
+      `f32_exact` on `*.zca_w`, `w8_cout` on `engram.emb_*`, FP16 on `b0.r0`, `engram.proj`,
+      `b1.{word_emb_a, 12L_attn, heads, misc}`, all 72 `*.lora_{a,b}`, `b2.{8L_attn, dw,
+      sub1..3_pw, down2_pw, blocks.{0,7}.pw_conv, ctc_bot, pair, pre_l6, vad}`, `b3.all`,
+      active `b4.all` + `groups>1` `dw`, `b5_sys2.all`, `meta_head.*`; W8 on `b1` 12L FFN,
+      `b2` 8L FFN + `blocks.{1..6}.pw_conv`, and dead placeholders).
+    - `opt2_b6m_9m_conservative`: Same without `b2_aud.{sub1..3,down2}_pw` & `blocks.{0,7}.pw_conv`
+      promoted to FP16 (`77.5044 MiB <= 78.50 MiB`).
+    - `opt2_base_w8`: Safe conservative W8 baseline respecting `QConv` `groups>1`, `zca_w`,
+      `engram.emb_*`, `b4_vis` 4D dense `w8_cout`, `lora`, and `b5_sys2`.
+    """
+    plan_peak_meta: Dict[str, Any] = {
+        "plan_variant": "plan_a_plus_rev_peak_fill",
+        "b_m1_fp16": OPT2_M1_FP16_BUDGET,
+        "b_m4_fp16": OPT2_M4_FP16_BUDGET,
+        "default_linear": "w8",
+        "default_conv_pw": "w8_cout",
+        "dw_conv": "fp16",
+        "engram": "w8_cout",
+        "zca_w": "f32_exact",
+        "lora": "fp16",
+        "sys2": "fp16",
+        "l32_max_mib": OPT2_L32_MAX_MIB,
+        "d9_max_mib": OPT2_D9_MAX_MIB,
+        "zero_u4": True,
     }
-    # Friendly alias expected by some exporters
-    plans["opt2_v500"] = dict(plans["opt2_b6m_9m"])
+    plan_cons_meta: Dict[str, Any] = dict(plan_peak_meta, plan_variant="plan_a_plus_rev_conservative")
+    plan_base_meta: Dict[str, Any] = {
+        "plan_variant": "opt2_base_w8",
+        "b_m1_fp16": 0,
+        "b_m4_fp16": 0,
+        "default_linear": "w8",
+        "default_conv_pw": "w8_cout",
+        "dw_conv": "fp16",
+        "engram": "w8_cout",
+        "zca_w": "f32_exact",
+        "lora": "fp16",
+        "sys2": "fp16",
+        "l32_max_mib": OPT2_L32_MAX_MIB,
+        "d9_max_mib": OPT2_D9_MAX_MIB,
+        "zero_u4": True,
+    }
+    plans: Dict[str, Dict[str, Any]] = {
+        "opt2_b6m_9m": dict(plan_peak_meta),
+        "opt2_b6m_9m_conservative": dict(plan_cons_meta),
+        "opt2_base_w8": dict(plan_base_meta),
+        "opt2_v500": dict(plan_peak_meta),
+    }
+
     if model is not None:
-        overrides: Dict[str, str] = {}
-        for mname, mod in model.named_modules():
-            w = getattr(mod, "weight", None)
-            if isinstance(w, torch.Tensor) and w.ndim >= 2:
-                overrides[f"{mname}.weight" if mname else "weight"] = classify_v500_conv_codec(mod, "w8", mname)
-        for pname, _p in model.named_parameters():
-            pl = pname.lower()
-            if pl.endswith((".lora_a", ".lora_b")) or ".lora_a." in pl or ".lora_b." in pl:
-                overrides[pname] = "fp16"
-        plans["opt2_b6m_9m"]["codec_overrides"] = dict(overrides)
-        plans["opt2_b6m_9m"]["codec_overrides_count"] = len(overrides)
-        plans["opt2_base_w8"]["codec_overrides"] = dict(overrides)
-        plans["opt2_base_w8"]["codec_overrides_count"] = len(overrides)
-        plans["opt2_v500"]["codec_overrides"] = dict(overrides)
-        plans["opt2_v500"]["codec_overrides_count"] = len(overrides)
+        sd = model.state_dict()
+        mod_by_name = dict(model.named_modules())
+
+        # Include any named parameters not present in state_dict (defensive)
+        all_tensors: Dict[str, torch.Tensor] = dict(sd)
+        for pname, p in model.named_parameters():
+            if pname not in all_tensors:
+                all_tensors[pname] = p
+
+        # Dynamically find last b2_aud block index (7 for opt2_full 8L; 1 for smoke_d64 2L)
+        max_aud_blk_idx = 7
+        aud_blk_indices = [
+            int(m.group(1))
+            for k in all_tensors.keys()
+            for m in (_B2_AUD_PW_CONV_RE.match(k.lower()),)
+            if m is not None
+        ]
+        if aud_blk_indices:
+            max_aud_blk_idx = max(aud_blk_indices)
+
+        ov_peak: Dict[str, str] = {}
+        ov_cons: Dict[str, str] = {}
+        ov_base: Dict[str, str] = {}
+
+        for tname, t in all_tensors.items():
+            parent_name = tname[: -len(".weight")] if tname.endswith(".weight") else ""
+            mod = mod_by_name.get(parent_name) if parent_name else None
+
+            ov_peak[tname] = _classify_plan_a_rev_tensor(
+                tname,
+                t,
+                mod,
+                all_tensors,
+                max_aud_blk_idx=max_aud_blk_idx,
+                peak_fill=True,
+                promote_aud_stem_pw=True,
+            )
+            ov_cons[tname] = _classify_plan_a_rev_tensor(
+                tname,
+                t,
+                mod,
+                all_tensors,
+                max_aud_blk_idx=max_aud_blk_idx,
+                peak_fill=False,
+                promote_aud_stem_pw=False,
+            )
+
+            # Safe conservative W8 baseline (`opt2_base_w8`)
+            low = tname.lower()
+            if low.endswith(".zca_w") or low == "zca_w":
+                ov_base[tname] = "f32_exact"
+            elif ".lora_a" in low or ".lora_b" in low or low.endswith(("lora_a", "lora_b")):
+                ov_base[tname] = "fp16"
+            elif low.startswith("b5_sys2.") or "sys2" in low:
+                ov_base[tname] = "fp16"
+            elif t.ndim < 2 or t.numel() < 4096:
+                ov_base[tname] = "fp16"
+            elif mod is not None and tname.endswith(".weight"):
+                ov_base[tname] = classify_v500_conv_codec(mod, "w8", parent_name)
+            elif tuple(t.shape) == (ENGRAM_BUCKETS_V500, ENGRAM_DIM_V500) or (
+                low.startswith("b0_r0.engram.emb_") and t.ndim >= 2
+            ):
+                ov_base[tname] = "w8_cout"
+            else:
+                row_len = int(t.numel()) // max(1, int(t.shape[0]))
+                ov_base[tname] = "w8" if (row_len % 64 == 0) else "w8_cout"
+
+        cnt_peak, bud_peak = _summarize_plan_overrides(all_tensors, ov_peak)
+        cnt_cons, bud_cons = _summarize_plan_overrides(all_tensors, ov_cons)
+        cnt_base, bud_base = _summarize_plan_overrides(all_tensors, ov_base)
+
+        for key, ov, cnt, bud in (
+            ("opt2_b6m_9m", ov_peak, cnt_peak, bud_peak),
+            ("opt2_v500", ov_peak, cnt_peak, bud_peak),
+            ("opt2_b6m_9m_conservative", ov_cons, cnt_cons, bud_cons),
+            ("opt2_base_w8", ov_base, cnt_base, bud_base),
+        ):
+            plans[key]["codec_overrides"] = dict(ov)
+            plans[key]["codec_overrides_count"] = len(ov)
+            plans[key]["codec_counts"] = dict(cnt)
+            plans[key]["budget_est"] = dict(bud)
+
     return plans
 
 
@@ -1797,15 +2185,19 @@ def estimate_v500_bootable_budget(
     else:
         mgvz_d9_est_mib = float(mgvz_zip_mib)
     est_boot_mib = mgvz_d9_est_mib + float(non_mgvz_mib)
+    l32_max_mib = float(OPT2_L32_MAX_MIB)
+    d9_max_mib = float(OPT2_D9_MAX_MIB)
     return {
         "l32_strict_mib": round(l32_strict_mib, 4),
+        "l32_max_mib": l32_max_mib,
         "mgvz_d9_mib": round(mgvz_d9_est_mib, 4),
         "non_mgvz_mib": round(float(non_mgvz_mib), 4),
         "est_boot_mib": round(est_boot_mib, 4),
+        "d9_max_mib": d9_max_mib,
         "bp2_l32_credit_mib": 0.0,
-        "passes_l32": l32_strict_mib <= OPT2_L32_MAX_MIB,
-        "passes_d9": mgvz_d9_est_mib <= OPT2_D9_MAX_MIB,
-        "passes_boot_zip": est_boot_mib <= MAX_PLUGIN_ZIP_MIB,
+        "passes_l32": l32_strict_mib <= l32_max_mib,
+        "passes_d9": est_boot_mib <= d9_max_mib,
+        "passes_boot_zip": (est_boot_mib <= d9_max_mib) and (est_boot_mib <= MAX_PLUGIN_ZIP_MIB),
         "passes_mgvz_cap": mgvz_d9_est_mib <= MAX_MGVZ_FILE_MIB,
     }
 
@@ -2154,6 +2546,7 @@ def build_asymmetric_onset_targets_v500(
     hn4_sp_mask = np.zeros((T,), dtype=np.float32)
     hn4_int_mask = np.zeros((T,), dtype=np.float32)
     onset_seg_mask = np.zeros((T,), dtype=np.float32)
+    pre_onset_hinge_mask = np.zeros((T,), dtype=np.float32)
 
     valid_segs: List[Tuple[float, float, float, float, int]] = []
     extra_ignores: List[Tuple[float, float]] = list(ignore_segments)
@@ -2191,6 +2584,7 @@ def build_asymmetric_onset_targets_v500(
 
     pos_mask = np.zeros((T,), dtype=bool)
     ig_mask = np.zeros((T,), dtype=bool)
+    pre_neg_mask = np.zeros((T,), dtype=bool)
     pos_w = np.zeros((T,), dtype=np.float32)
     c_pos_mask = np.zeros((T,), dtype=bool)
     c_ig_mask = np.zeros((T,), dtype=bool)
@@ -2223,7 +2617,7 @@ def build_asymmetric_onset_targets_v500(
                 end_y = np.maximum(end_y, np.where(np.abs(t_grid - ed) <= 3.0 * sig_e, g_e, 0.0))
             continue
 
-        # TIER1_BSB_GOLD (no 1.25x segue brake!)
+        # TIER1_BSB_GOLD (Peak v5.0.0 Pre-Onset Blind-Spot Closure; no 1.25x segue brake!)
         if ed + max(2.0, 0.75 * ej) < win_start_sec or max(0.0, st - max(6.0, 3.0 * max(1.0, sj))) > win_end_sec:
             continue
         if st < win_end_sec and ed > win_start_sec:
@@ -2231,17 +2625,22 @@ def build_asymmetric_onset_targets_v500(
 
         sig_s = max(1.0, min(3.0, 0.6 * sj))
         sig_e = max(0.8, min(1.5, 0.5 * ej))
-        ig_lo = max(0.0, st - max(3.0, 0.9 * sj)) if sj <= 2.0 else max(0.0, st - min(6.0, 0.9 * sj))
         post_pad = max(1.5, 0.5 * ej)
+        sharp_onset = (nag >= 2) and (sj <= 2.0)
 
-        if sj <= 2.0 and nag >= 2:
+        if sharp_onset:
+            ig_lo = max(0.0, st - max(1.2, 0.75 * sj))
+            pre_neg_lo = max(0.0, st - 5.0)
+            pre_neg_zone = (t_grid >= pre_neg_lo) & (t_grid < ig_lo)
+            pre_neg_mask |= pre_neg_zone
             onset_hi = min(st + 2.5, ed - 0.5)
             pre_ig = (t_grid >= ig_lo) & (t_grid < st)
             onset_zone = (t_grid >= st) & (t_grid <= onset_hi)
             body_zone = (t_grid > onset_hi) & (t_grid < ed - 1.0)
             post_ig = (t_grid >= max(onset_hi, ed - 1.0)) & (t_grid <= ed + post_pad)
-            onset_w = 1.15
+            onset_w = 2.50
         else:
+            ig_lo = max(0.0, st - max(3.0, 0.9 * sj)) if sj <= 2.0 else max(0.0, st - min(6.0, 0.9 * sj))
             ambig_hi = min(st + min(max(1.0, 0.6 * sj), 0.30 * seg_dur), ed - 0.5)
             pre_ig = (t_grid >= ig_lo) & (t_grid < ambig_hi)
             onset_zone = np.zeros((T,), dtype=bool)
@@ -2276,11 +2675,15 @@ def build_asymmetric_onset_targets_v500(
             core_y[c_zone] = 1.0
             c_pos_w[c_zone] = np.maximum(c_pos_w[c_zone], 1.0)
 
-        # Asymmetric two-sided start Gaussian compensating click reaction lag
+        # Start Gaussian: zero leftward bleed for sharp TIER1 (`nag >= 2 & sj <= 2.0`)
         if win_start_sec <= st < win_end_sec and sj <= 7.0:
-            mu_lag = 0.0 if (not train_mu_lag_shift or (sj <= 1.0 and nag >= 3)) else (0.5 if sj <= 2.0 else 1.0)
+            if sharp_onset:
+                mu_lag = 0.0
+                sig_l = 0.85 * sig_s
+            else:
+                mu_lag = 0.0 if (not train_mu_lag_shift) else (0.5 if sj <= 2.0 else 1.0)
+                sig_l = 1.6 * sig_s
             st_peak = max(float(win_start_sec), st - mu_lag)
-            sig_l = 1.6 * sig_s
             sig_r = 0.85 * sig_s
             dt = t_grid - st_peak
             sig_side = np.where(dt < 0.0, sig_l, sig_r)
@@ -2288,7 +2691,7 @@ def build_asymmetric_onset_targets_v500(
             g_st = peak_val * np.exp(-0.5 * (dt / sig_side) ** 2)
             in_supp = np.where(dt < 0.0, -dt <= 3.0 * sig_l, dt <= 3.0 * sig_r)
             start_y = np.maximum(start_y, np.where(in_supp, g_st, 0.0))
-            sw_cur = 1.0 if (sj <= 2.0 and nag >= 2) else (0.5 if sj <= 4.0 else 0.25)
+            sw_cur = 1.0 if sharp_onset else (0.5 if sj <= 4.0 else 0.25)
             best_start_w = max(best_start_w, sw_cur)
 
         # End Gaussian + dt_end regression (strictly nag >= 2 & ej <= 0.8)
@@ -2312,6 +2715,9 @@ def build_asymmetric_onset_targets_v500(
             c_ig_mask |= (t_grid >= g_lo) & (t_grid <= g_hi)
 
     promo_w[:] = nw
+    eff_pre_neg = pre_neg_mask & (~ig_mask) & (~pos_mask)
+    promo_w[eff_pre_neg] = 0.75 * nw
+    pre_onset_hinge_mask[eff_pre_neg] = 1.0
     promo_w[ig_mask & (~pos_mask)] = 0.0
     promo_w[pos_mask] = pos_w[pos_mask]
 
@@ -2324,8 +2730,11 @@ def build_asymmetric_onset_targets_v500(
             end_w[:] = 0.5
     else:
         near_any = np.zeros((T,), dtype=bool)
-        for (st_a, ed_a, sj_a, ej_a, _nag) in valid_segs:
-            pre_a = max(3.0, 0.9 * sj_a) if sj_a <= 2.0 else min(6.0, 0.9 * sj_a)
+        for (st_a, ed_a, sj_a, ej_a, nag_a) in valid_segs:
+            if nag_a >= 2 and sj_a <= 2.0:
+                pre_a = max(1.2, 0.75 * sj_a)
+            else:
+                pre_a = max(3.0, 0.9 * sj_a) if sj_a <= 2.0 else min(6.0, 0.9 * sj_a)
             post_a = max(1.5, 0.5 * ej_a)
             near_any |= (t_grid >= max(0.0, st_a - pre_a - 5.0)) & (t_grid <= (ed_a + post_a + 5.0))
         if best_start_w > 0.0:
@@ -2346,6 +2755,7 @@ def build_asymmetric_onset_targets_v500(
         start_w[im] = 0.0
         end_w[im] = 0.0
         dt_end_w[im] = 0.0
+        pre_onset_hinge_mask[im] = 0.0
 
     for (h_lo, h_hi) in hn4_sp_segments:
         hn4_sp_mask[(t_grid >= float(h_lo)) & (t_grid <= float(h_hi))] = 1.0
@@ -2369,9 +2779,13 @@ def build_asymmetric_onset_targets_v500(
         "hn4_int_mask_1hz": hn4_int_mask,
         "onset_any_mask": onset_any_mask,
         "onset_seg_mask": onset_seg_mask,
+        "pre_onset_hinge_mask": pre_onset_hinge_mask,
         "has_seg_in_win": has_seg_in_win,
         "has_end_in_win": has_end_in_win,
     }
+
+
+build_video_targets_v500 = build_asymmetric_onset_targets_v500
 
 
 def _self_test() -> Dict[str, Any]:
@@ -2398,7 +2812,12 @@ def _self_test() -> Dict[str, Any]:
     assert CanonCfgV5.from_bytes(CanonCfgV5().pack_bytes()).canon_ver == 5
     assert CanonMeta9.from_bytes(CanonMeta9(spoof_any=1.0).pack_bytes()).spoof_any == 1.0
     assert ReplyMetaScrubbedV5.from_bytes(ReplyMetaScrubbedV5(local_idx=7, jump_link_class=1).pack_bytes()).local_idx == 7
-    assert Crf3ConfigV5.from_bytes(Crf3ConfigV5().pack_bytes()).version == 1
+    _crf_rt = Crf3ConfigV5.from_bytes(Crf3ConfigV5(thr=1.25, alpha_core=0.35, c_02=3.5, beta_sys2=0.2).pack_bytes())
+    assert _crf_rt.version == 1 and abs(_crf_rt.thr - 1.25) < 1e-5 and abs(_crf_rt.alpha_core - 0.35) < 1e-5
+    assert Crf3ConfigV5.from_dict(_crf_rt.to_dict()).c_02 == _crf_rt.c_02
+    assert CalibBundleV5().cp_bonferroni_m == 1
+    assert canonical_q3_template_key_v500("好赞 https://b23.tv/abc BV1xx411c7mD") == canonical_q3_template_key_v500("好赞  BV1yy411c7mE")
+    assert len(canonical_q3_template_key_v500("test")) == 24
     assert IvapLutF32.from_bytes(IvapLutF32().pack_bytes()).knots_x.shape == (256,)
     assert DriftCanaryState8K.from_bytes(DriftCanaryState8K().pack_bytes()).fsm_state == 0
 
@@ -2439,10 +2858,13 @@ def _self_test() -> Dict[str, Any]:
     bud = estimate_v500_bootable_budget(w8_params=40_000_000, w8_cout_params=700_000, w8_cout_rows=2000, fp16_params=16_720_000, bp2_saved_d9_mib=2.164)
     assert bud["passes_l32"] and bud["passes_boot_zip"] and bud["bp2_l32_credit_mib"] == 0.0
 
-    # Onset target self-check (no 1.25x brake!)
+    # Onset target self-check (Peak v5.0.0 pre-onset blind-spot closure; no 1.25x segue brake!)
+    assert build_video_targets_v500 is build_asymmetric_onset_targets_v500
     tgt = build_asymmetric_onset_targets_v500([(20.0, 35.0, 0.5, 0.5, 3), (45.0, 48.0, 0.5, 0.5, 3)], 0.0, 60)
-    assert tgt["promo_w"].max() <= 1.1501 and tgt["sponsor_ignore_mask"][46] == 1.0 and tgt["promo_w"][46] == 0.0
-    assert tgt["promo_w"][10] == 1.0  # no 1.25x segue brake!
+    assert abs(float(tgt["promo_w"].max()) - 2.50) < 1e-5 and tgt["sponsor_ignore_mask"][46] == 1.0 and tgt["promo_w"][46] == 0.0
+    assert float(tgt["promo_w"][10]) == 1.0  # no 1.25x segue brake!
+    assert abs(float(tgt["promo_w"][16]) - 0.75) < 1e-5 and float(tgt["pre_onset_hinge_mask"][16]) == 1.0
+    assert float(tgt["promo_w"][19]) == 0.0 and float(tgt["pre_onset_hinge_mask"][19]) == 0.0
 
     # MGVZ12-A v2.1 pack/unpack Mode A == Mode B + ZERO U4 + CRC32C tamper check
     torch.manual_seed(7)

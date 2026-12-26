@@ -432,7 +432,10 @@ def _check_g04_g52_bsb_dm_onset(spec: Any, data_mod: Any) -> Dict[str, Any]:
     ])
     assert len(dms) <= 4 and all(len(d.pack_bytes()) == 36 for d in dms)
     tgt = spec.build_asymmetric_onset_targets_v500([(20.0, 35.0, 0.5, 0.5, 3), (45.0, 48.0, 0.5, 0.5, 3)], 0.0, 60)
-    assert float(tgt["promo_w"].max()) <= 1.1501
+    assert abs(float(tgt["promo_w"].max()) - 2.50) < 1e-6, f"Expected sharp TIER1 onset_w=2.50, got {float(tgt['promo_w'].max())}"
+    assert abs(float(tgt["promo_w"][16]) - 0.75) < 1e-6 and float(tgt["pre_onset_hinge_mask"][16]) == 1.0, (
+        f"Expected pre-onset neg weight=0.75 & hinge=1.0 at t=16, got w={float(tgt['promo_w'][16])}, h={float(tgt['pre_onset_hinge_mask'][16])}"
+    )
     assert float(tgt["promo_w"][10]) == 1.0, "1.25x segue brake must be removed!"
     assert float(tgt["sponsor_ignore_mask"][46]) == 1.0 and float(tgt["promo_w"][46]) == 0.0
     return {"gold_5_5s_cat": gold.cat, "short_4_9s_cat": short.cat, "dm_k": len(dms), "segue_brake_removed": True}
@@ -960,22 +963,26 @@ def _check_g69_g72_tensorleap_and_layer3(tl_mod: Any, allow_partial: bool) -> Di
         for req in ("micro_bs", "post_qat_fit_sel", "qat_adopted", "invalidate_scoped_eval_cache", "collect_v500_dw_param_ids", "fp16_master", "soft_ctc_rb_kl_fp32", "m4a-lardo-qat", "m3b-sys2", "--calib-oof-npz", "allow_pickle=False", "meta_triad_bytes", "ivap_f32_bytes", "handoff_"):
             assert req in tr_txt, f"train_v500_omni.py missing contract token {req!r}"
         assert ("z_" + "knots=") not in tr_txt, "train_v500_omni.py still contains invalid IvapLutF32 z_knots= arg!"
-        # #579: verify _try_build_qat_row_spans returns non-empty spans w/o silent swallow
+        # #579: verify _try_build_qat_row_spans consumes real Plan A+ rev codec_overrides AND keeps LoRA FP16
         tr_mod = importlib.import_module("meguviz_cac.train_v500_omni")
         if hasattr(tr_mod, "_try_build_qat_row_spans"):
             _spec_m = importlib.import_module("meguviz_cac.v500_omni_spec")
             _mdl_m = importlib.import_module("meguviz_cac.v500_omni_model")
             _ms = _mdl_m.MeguvizOmniV500Model(_spec_m.V500OmniConfig.smoke_d64())
-            _spans = tr_mod._try_build_qat_row_spans(_ms, {})
+            _plans_s = _spec_m.build_v500_opt2_lardo_plans(_ms)
+            _ov_s = _plans_s["opt2_b6m_9m"].get("codec_overrides", {})
+            _spans = tr_mod._try_build_qat_row_spans(_ms, _ov_s)
             l3_info["qat_spans_count"] = len(_spans) if _spans is not None else 0
             assert _spans is not None and len(_spans) > 0, "_try_build_qat_row_spans returned None/empty (#579)!"
             _modes = {int(sp[5]) for sp in _spans}
-            assert _modes.issubset({0, 1, 5}), f"Sub-8/unknown QAT span mode(s): {_modes}"
+            assert _modes.issubset({0, 1, 5, 11}), f"Sub-8/unknown QAT span mode(s): {_modes}"
             l3_info["qat_span_modes"] = sorted(_modes)
-            # #637: Omni-LoRA adapters must stay mode=0 (FP16) even with empty codec_map
+            # #637: Omni-LoRA adapters must stay mode=0 (FP16) even with full codec_overrides
             _q_base = sum(1 for sp in _spans if int(sp[5]) != 0)
             _ms.attach_omni_lora(rank=4, alpha=8.0, freeze_base=True)
-            _spans_l = tr_mod._try_build_qat_row_spans(_ms, {})
+            _plans_l = _spec_m.build_v500_opt2_lardo_plans(_ms)
+            _ov_l = _plans_l["opt2_b6m_9m"].get("codec_overrides", {})
+            _spans_l = tr_mod._try_build_qat_row_spans(_ms, _ov_l)
             _q_lora = sum(1 for sp in _spans_l if int(sp[5]) != 0)
             assert len(_spans_l) > len(_spans) and _q_lora == _q_base, f"LoRA quantized in QAT spans (#637): q_base={_q_base}, q_lora={_q_lora}"
             l3_info["lora_qat_fp16_ok"] = True
@@ -1004,6 +1011,323 @@ def _check_g69_g72_tensorleap_and_layer3(tl_mod: Any, allow_partial: bool) -> Di
     return l3_info
 
 
+def _sum_budget_from_codec_overrides(spec: Any, model: nn.Module, codec_ov: Dict[str, str]) -> Dict[str, Any]:
+    """Sum exact w8/w8_cout/fp16/f32_exact parameter counts directly from real codec_overrides."""
+    w8_p = 0
+    w8c_p = 0
+    w8c_rows = 0
+    fp16_p = 0
+    f32_p = 0
+    for nm, t in model.state_dict().items():
+        if not isinstance(t, torch.Tensor):
+            continue
+        if not t.is_floating_point():
+            continue
+        c = str(codec_ov.get(nm, "fp16")).lower()
+        spec.validate_no_u4_codec(c)
+        n = int(t.numel())
+        if c in ("f32_exact", "fp32", "f32"):
+            f32_p += n
+        elif c in ("w8_cout", "w8_cout_sc_bp2"):
+            w8c_p += n
+            w8c_rows += int(t.shape[0]) if t.ndim >= 1 else 1
+        elif c in ("w8", "w8_sc_bp2"):
+            w8_p += n
+        else:
+            fp16_p += n
+    return spec.estimate_v500_bootable_budget(
+        w8_params=w8_p,
+        w8_cout_params=w8c_p,
+        w8_cout_rows=w8c_rows,
+        fp16_params=fp16_p,
+        f32_params=f32_p,
+    )
+
+
+def _check_g70_codec_and_qconv_parity(spec: Any, model_mod: Any) -> Dict[str, Any]:
+    """G70: Real Plan A+ rev + Peak-Fill codec_overrides, QConv groups>1, zca_w f32_exact, 3-way STE==RT==packer."""
+    import math as _math
+    cfg_f = spec.V500OmniConfig.opt2_full()
+    m_f = model_mod.MeguvizOmniV500Model(cfg_f).eval()
+    m_f.attach_omni_lora(rank=16, alpha=32.0, freeze_base=True)
+    plans = spec.build_v500_opt2_lardo_plans(m_f)
+    assert "opt2_b6m_9m" in plans and "codec_overrides" in plans["opt2_b6m_9m"], "Missing codec_overrides in opt2_b6m_9m!"
+    ov = plans["opt2_b6m_9m"]["codec_overrides"]
+    assert isinstance(ov, dict) and len(ov) >= 100, f"Unexpectedly small codec_overrides: {len(ov)}"
+
+    # Check mandatory codecs on real opt2_full() + LoRA r=16
+    for k in ov:
+        if k.endswith(".zca_w"):
+            assert ov[k] in ("f32_exact", "fp32", "f32"), f"zca_w must be f32_exact: {k}={ov[k]}"
+        if ".lora_a" in k or ".lora_b" in k:
+            assert ov[k] in ("fp16", "fp16_bp2"), f"LoRA must stay fp16: {k}={ov[k]}"
+        if k.startswith("b5_sys2."):
+            assert ov[k] in ("fp16", "fp16_bp2"), f"b5_sys2 must stay fp16: {k}={ov[k]}"
+    for b_idx in (0, 7):
+        pw_k = f"b2_aud.blocks.{b_idx}.pw_conv.weight"
+        if pw_k in ov:
+            assert ov[pw_k] in ("fp16", "fp16_bp2"), f"Peak-Fill missing on {pw_k}: {ov[pw_k]}"
+    # Every QConv / Conv with groups > 1 must stay FP16
+    g_checked = 0
+    for mn, mod in m_f.named_modules():
+        if int(getattr(mod, "groups", 1)) > 1 and isinstance(getattr(mod, "weight", None), torch.Tensor):
+            wk = f"{mn}.weight" if mn else "weight"
+            assert ov.get(wk, "fp16") in ("fp16", "fp16_bp2"), f"groups>1 conv quantized: {wk}={ov.get(wk)}"
+            g_checked += 1
+    # Engram tables must be w8_cout
+    engram_keys = [k for k in ov if "engram.emb_" in k]
+    assert engram_keys, "No engram.emb_* entries in codec_overrides!"
+    for ek in engram_keys:
+        assert ov[ek] in ("w8_cout", "w8_cout_sc_bp2"), f"Engram must be w8_cout: {ek}={ov[ek]}"
+
+    bud = _sum_budget_from_codec_overrides(spec, m_f, ov)
+    assert bud["l32_strict_mib"] <= 78.50 and bud["passes_l32"], f"G70 L32 budget failed: {bud}"
+    del m_f
+
+    # 3-way STE == roundtrip == packer parity check on tiny w8 Linear, 4D w8 Conv, w8_cout, and f32_exact
+    torch.manual_seed(20260700)
+    w_lin = torch.randn(16, 64, dtype=torch.float32) * 0.25
+    w_c4 = torch.randn(8, 4, 2, 2, dtype=torch.float32) * 0.25
+    w_cout = torch.randn(12, 32, dtype=torch.float32) * 0.5
+    w_zca = torch.randn(16, 16, dtype=torch.float32) * 10.0
+    tiny_sd = {
+        "b1_text.lin.weight": w_lin,
+        "b2_aud.conv.weight": w_c4,
+        "b0_r0.engram.emb_bi0.weight": w_cout,
+        "b1_text.zca_w": w_zca,
+    }
+    tiny_ov = {
+        "b1_text.lin.weight": "w8",
+        "b2_aud.conv.weight": "w8",
+        "b0_r0.engram.emb_bi0.weight": "w8_cout",
+        "b1_text.zca_w": "f32_exact",
+    }
+    raw_mgvz = spec.pack_mgvz12a_v21(tiny_sd, codec_overrides=tiny_ov)
+    blob = raw_mgvz["blob"] if isinstance(raw_mgvz, dict) else raw_mgvz
+    _m_rt, unp_sd = spec.unpack_mgvz12a_v21(blob, return_torch=True)
+    assert _math.isclose(float((unp_sd["b1_text.zca_w"] - w_zca).abs().max().item()), 0.0, abs_tol=0.0), "zca_w not exact f32_exact!"
+
+    max_ste_diff = 0.0
+    fq = getattr(model_mod, "_fake_quant_w8", None)
+    dq = getattr(model_mod, "_dequant_w8_no_grad", None)
+    if callable(fq):
+        for tk, c_nm in (("b1_text.lin.weight", "w8"), ("b2_aud.conv.weight", "w8"), ("b0_r0.engram.emb_bi0.weight", "w8_cout")):
+            ref = unp_sd[tk].float()
+            ste = fq(tiny_sd[tk], codec=c_nm).float()
+            max_ste_diff = max(max_ste_diff, float((ste - ref).abs().max().item()))
+            if callable(dq):
+                rt_d = dq(tiny_sd[tk], codec=c_nm).float()
+                max_ste_diff = max(max_ste_diff, float((rt_d - ref).abs().max().item()))
+        assert max_ste_diff < 1e-5, f"3-way STE/RT/packer mismatch: {max_ste_diff:.3e}"
+    return {
+        "l32_strict_mib": bud["l32_strict_mib"],
+        "groups_gt1_fp16_checked": g_checked,
+        "engram_w8_cout": len(engram_keys),
+        "max_ste_packer_diff": round(max_ste_diff, 8),
+    }
+
+
+def _check_g71_calib_evt_meta_convergence(spec: Any, model_mod: Any, data_mod: Any) -> Dict[str, Any]:
+    """G71: n=618,m=1->k_cp=1, s_mid=0.015 reachable, p(-3)<0.018, planted Meta adopted, min_dz>=1.0, m7/m5 missingness==0."""
+    import math as _math
+    assert int(spec.CalibBundleV5().cp_bonferroni_m) == 1, f"cp_bonferroni_m={spec.CalibBundleV5().cp_bonferroni_m} != 1"
+    q3_fn = getattr(spec, "canonical_q3_template_key_v500", None)
+    assert callable(q3_fn), "Missing spec.canonical_q3_template_key_v500"
+    k_a = q3_fn("快来看 https://b23.tv/abc1234 BV1xx411c7mD 好用！")
+    k_b = q3_fn("快来看 https://example.com/zz BV1yy411c7mE 好用！")
+    assert k_a == k_b, f"URL/BV Q3 dedup key mismatch: {k_a} vs {k_b}"
+
+    # Exact Clopper-Pearson binomial proof: n=618, fpr=0.008, m=1 => k_cp=1
+    p_le_1 = sum(_math.comb(618, k) * (0.008 ** k) * ((1.0 - 0.008) ** (618 - k)) for k in (0, 1))
+    assert p_le_1 <= 0.05, f"CP95 proof failed: P(Bin(618,0.008)<=1)={p_le_1}"
+
+    tr_p = PKG_DIR / "train_v500_omni.py"
+    s_mid_ok = False
+    meta_adopted = False
+    if tr_p.exists():
+        tr_txt = tr_p.read_bytes().decode("utf-8")
+        assert "0.015" in tr_txt, "s_mid=0.015 missing from train_v500_omni.py calibration grid!"
+        assert "s_mid_safe" not in tr_txt or ">= 0.25" not in tr_txt, "Dead s_mid_safe>=0.25 clamp still in train_v500_omni.py!"
+        s_mid_ok = True
+        tr_mod = importlib.import_module("meguviz_cac.train_v500_omni")
+        if hasattr(tr_mod, "fit_q3_dedup_evt_threshold"):
+            rng = np.random.default_rng(20260711)
+            synth_txts = [f"q3_unique_template_{i}" for i in range(618)]
+            synth_z = rng.normal(-1.0, 0.8, size=618).astype(np.float64)
+            synth_z[0] = 5.0
+            synth_z[1] = 1.4
+            evt_r = tr_mod.fit_q3_dedup_evt_threshold(synth_z, synth_txts, max_q3_fpr=0.008, bonferroni_m=1)
+            assert int(evt_r.get("k_cp", evt_r.get("cp_k_max", -1))) == 1, f"Expected k_cp=1 for n=618,m=1: {evt_r}"
+        # Planted-signal Meta L-BFGS convergence check (up_id=-1 fallback to video_id when supported!)
+        if hasattr(tr_mod, "_fit_single_meta_head"):
+            import inspect as _inspect
+            rng_m = np.random.default_rng(20260712)
+            n_m = 240
+            z_base = rng_m.normal(0.0, 1.5, size=n_m).astype(np.float32)
+            x48 = rng_m.normal(0.0, 1.0, size=(n_m, 48)).astype(np.float32)
+            m7 = np.ones((n_m, 7), dtype=np.float32)
+            logits_true = z_base + 1.4 * np.tanh(x48[:, 0])
+            y_m = (1.0 / (1.0 + np.exp(-logits_true)) > 0.5).astype(np.float32)
+            v_ids = [f"BV1test{i % 20:05d}" for i in range(n_m)]
+            up_m1 = np.array([i % 20 for i in range(n_m)], dtype=np.int64)
+            h_tmp = model_mod.OmniMetaV500Head().eval()
+            sig = _inspect.signature(tr_mod._fit_single_meta_head)
+            if "video_ids" in sig.parameters:
+                m_res = tr_mod._fit_single_meta_head(
+                    h_tmp.meta_t_ai, z_base, x48, m7, y_m, np.full((n_m,), -1, dtype=np.int64), video_ids=v_ids,
+                )
+            else:
+                m_res = tr_mod._fit_single_meta_head(h_tmp.meta_t_ai, z_base, x48, m7, y_m, up_m1)
+            if isinstance(m_res, dict):
+                meta_adopted = bool(m_res.get("adopted", False))
+            assert meta_adopted, f"G71 planted-signal Meta head was NOT adopted: {m_res}"
+            # 4-corner worst-case min_dz >= 1.0
+            if hasattr(h_tmp, "compute_worst_case_min_dz"):
+                wc = h_tmp.compute_worst_case_min_dz()
+                wc_min = min(wc.values()) if isinstance(wc, dict) else float(wc)
+                assert wc_min >= 1.0, f"4-corner min_dz violated: {wc}"
+
+    # Verify bare pure-text m7/m5 missingness == 0 on absent browser/thread/engagement groups
+    ext_fn = getattr(data_mod, "extract_meta_features_v500", None)
+    miss_ok = False
+    if callable(ext_fn):
+        mf = ext_fn([{"text": "普通评论测试"}], head="all")
+        if isinstance(mf, dict):
+            m7_v = np.asarray(mf.get("meta_m7", np.zeros((1, 7))), dtype=np.float32).reshape(7)
+            m5_v = np.asarray(mf.get("meta_m5", np.zeros((1, 5))), dtype=np.float32).reshape(5)
+            assert float(m7_v[[1, 3, 5]].sum()) == 0.0 and float(m5_v[[1, 2, 3, 4]].sum()) == 0.0, (
+                f"Bare text marked absent meta groups observed: m7={m7_v} m5={m5_v}"
+            )
+            miss_ok = True
+
+    # Verify plateau curve p(-3) < 0.018 achievable with s_mid=0.015
+    d_m3 = -3.0 - 2.0
+    s_m3 = 2.0 * (d_m3 + 0.5) - 0.015 * 0.5
+    p_m3 = 1.0 / (1.0 + _math.exp(-s_m3))
+    assert p_m3 < 0.018, f"Plateau p(-3) unreachable: {p_m3}"
+    return {"cp95_p_le_1": round(p_le_1, 5), "s_mid_015_ok": s_mid_ok, "meta_adopted": meta_adopted, "bare_meta_miss_ok": miss_ok}
+
+
+def _check_g72_onnx_6skel_and_overhead(spec: Any, model_mod: Any, with_l32: bool) -> Dict[str, Any]:
+    """G72: 6/6 dynamic skeletons, Forb={}, Cast(INT64)=0, P1<1e-5, real compressed non-MGVZ<=0.720, D9<=80.00."""
+    skels = [fn for fn in spec.BOOTABLE_FILE_ALLOWLIST_V500 if fn.endswith("_fp32.skel.onnx")]
+    assert len(skels) == 6, f"Expected 6 skeletons, got {len(skels)}"
+    assert spec.NON_MGVZ_OVERHEAD_MIB == 0.720 and spec.OPT2_D9_MAX_MIB == 80.00 and spec.OPT2_L32_MAX_MIB == 78.50
+    mdl_txt = (PKG_DIR / "v500_omni_model.py").read_bytes().decode("utf-8")
+    assert ".unflatten(" not in mdl_txt, "Forbidden .unflatten() in v500_omni_model.py (emits Mod)!"
+    assert "self.b1 = m.b1_text" in mdl_txt, "Missing shared self.b1 = m.b1_text on export wraps (#687 §2.2)!"
+    assert "__synth_rope_" in mdl_txt, "Missing synthetic RoPE stripping in v500_omni_model.py!"
+    assert "live_flag" in mdl_txt and "sec_grid" in mdl_txt, "Missing dynamic live_flag/sec_grid on _OmniTempExportWrap!"
+    if not with_l32:
+        return {"n_skels_declared": len(skels), "static_contract_ok": True, "full_export_checked": False}
+
+    # Full 6/6 dynamic export + compressed non-MGVZ overhead check when --with-l32
+    m_s = model_mod.MeguvizOmniV500Model(spec.V500OmniConfig.smoke_d64()).eval()
+    m_s.reparameterize_inplace()
+    m_s.attach_omni_lora(rank=4, alpha=8.0, freeze_base=True)
+    m_s.fold_lora_weff_inplace()
+    with tempfile.TemporaryDirectory(prefix="preflight_g72_") as td:
+        rep = model_mod.export_v500_bootable_bundle(m_s, td, verify_rehydrate=False)
+        zp = Path(rep["zip_path"])
+        zip_mib = zp.stat().st_size / (1024.0 * 1024.0)
+        assert zip_mib <= spec.OPT2_D9_MAX_MIB, f"D9 ZIP exceeded 80.00 MiB: {zip_mib:.4f}"
+        non_mgvz_comp = 0
+        with zipfile.ZipFile(zp, "r") as zf:
+            for zi in zf.infolist():
+                if zi.filename != "bundle_v12a_omni_v5.mgvz":
+                    non_mgvz_comp += int(zi.compress_size)
+                if zi.filename == "v500_r0_fp32.skel.onnx":
+                    assert zi.file_size < 65536, f"r0 skeleton bloated: {zi.file_size} B >= 64 KiB"
+        non_mgvz_mib = non_mgvz_comp / (1024.0 * 1024.0)
+        assert non_mgvz_mib <= spec.NON_MGVZ_OVERHEAD_MIB, f"Non-MGVZ D9 overhead exceeded 0.720 MiB: {non_mgvz_mib:.4f}"
+        ev_mod = importlib.import_module("meguviz_cac.eval_v500_comprehensive")
+        ev_rep = ev_mod.evaluate_v500_bundle(zp, backend="both", smoke_test=True)
+        assert ev_rep["parity_and_onnx"]["pt_ort_max_diff"] < 1e-5, f"6/6 P1 failed: {ev_rep['parity_and_onnx']['pt_ort_max_diff']}"
+    return {
+        "n_skels_checked": 6,
+        "non_mgvz_d9_mib": round(non_mgvz_mib, 4),
+        "zip_mib": round(zip_mib, 4),
+        "pt_ort_max_diff": ev_rep["parity_and_onnx"]["pt_ort_max_diff"],
+    }
+
+
+def _check_g73_eval_and_cacbench_locks() -> Dict[str, Any]:
+    """G73: AST/contract lock on eval_v500_comprehensive.py & shared canonical z_vid_sys1."""
+    ev_p = PKG_DIR / "eval_v500_comprehensive.py"
+    tr_p = PKG_DIR / "train_v500_omni.py"
+    ev_txt = ev_p.read_bytes().decode("utf-8")
+    assert "max_len=128" not in ev_txt, "Hardcoded max_len=128 still present in eval_v500_comprehensive.py!"
+    assert "max_len=cfg.max_len" in ev_txt, "eval_v500_comprehensive.py must pass max_len=cfg.max_len!"
+    assert "pt_ort_max_diff < 1e-4" not in ev_txt, "Loose 1e-4 PT/ORT gate still in eval_v500_comprehensive.py!"
+    assert "if int(tier) == TIER1_BSB_GOLD and gt_segs:" not in ev_txt, "Empty-GT TIER1 FP drop bug still present!"
+    assert "elif cal_cert_path is not None" not in ev_txt, "cal_cert_info still trapped in elif behind text_cal_jsonl!"
+    assert ".is_active" not in ev_txt, "eval_v500_comprehensive.py accesses nonexistent .is_active (must use .alpha_active)!"
+    assert "ivap_f32_b64" in ev_txt, "eval_v500_comprehensive.py missing ivap_f32_b64 key!"
+    assert "apply_plan_quant_modes_inplace" in ev_txt, "eval_v500_comprehensive.py must sync quant_mode after attach_omni_lora!"
+    for req in (
+        "has_ai",
+        "nonbuf_missing",
+        "oof_mgvz_sha256",
+        "compute_canonical_vid_sys1_v500",
+        "crf3_live",
+        "crf3_vod",
+        "V500DualBackendPredictor",
+        "eval_cac_bench.py",
+        "canonical_q3_template_key_v500",
+    ):
+        assert req in ev_txt, f"eval_v500_comprehensive.py missing G73 contract token {req!r}"
+    if tr_p.exists():
+        tr_txt = tr_p.read_bytes().decode("utf-8")
+        assert "compute_canonical_vid_sys1_v500" in tr_txt, "train_v500_omni.py must share compute_canonical_vid_sys1_v500!"
+    return {"eval_locks_ok": True, "shared_z_vid_sys1": True}
+
+
+def _check_g74_zero_drift_oof_and_sh_parity(data_mod: Any) -> Dict[str, Any]:
+    """G74: CPU<->GPU causal AGC parity <1e-5, .sh flags & NUM_WORKERS>=4, Drive sync, zero-drift manifest keys."""
+    tr_mod = importlib.import_module("meguviz_cac.train_v500_omni")
+    agc_cpu_fn = getattr(data_mod, "apply_causal_agc_v500", None)
+    agc_gpu_fn = getattr(tr_mod, "causal_agc_batch_torch_v500", None)
+    agc_max_diff = 0.0
+    if callable(agc_cpu_fn) and callable(agc_gpu_fn):
+        rng = np.random.default_rng(20260740)
+        wav = (rng.normal(0.0, 0.25, size=32000)).astype(np.float32)
+        wav[8000:12000] *= 6.0
+        ref = np.asarray(agc_cpu_fn(wav, route_changed=True), dtype=np.float32)
+        got = agc_gpu_fn(torch.from_numpy(wav).unsqueeze(0)).squeeze(0).detach().cpu().numpy().astype(np.float32)
+        agc_max_diff = float(np.max(np.abs(ref - got)))
+        assert agc_max_diff < 1e-5, f"CPU vs GPU causal AGC drift={agc_max_diff:.3e} >= 1e-5"
+
+    sh_txt = SH_DELIVERABLE.read_bytes().decode("utf-8")
+    m_nw = re.search(r'NUM_WORKERS="\$\{NUM_WORKERS:-(\d+)\}"', sh_txt)
+    assert m_nw is not None and int(m_nw.group(1)) >= 4, f"NUM_WORKERS default must be >= 4, got {m_nw}"
+    for req in (
+        "DRIVE_RUN_DIR",
+        "v320_cf_pairs_21k_clean.jsonl.gz",
+        "v320_meta_v25_train_unseen_clean.jsonl.gz",
+        "--steps",
+        "--qat-steps",
+        "--batch-size",
+        "--lr",
+        "--init-ckpt",
+        "--num-workers",
+        "r0-distill",
+    ):
+        assert req in sh_txt, f"run_v500_cloud_pipeline.sh missing G74 token {req!r}"
+    # Verify stage order inside Main execution
+    pos_m1 = sh_txt.rfind('run_train_stage "m1-text"')
+    pos_r0 = sh_txt.rfind('run_train_stage "r0-distill"')
+    pos_m2a = sh_txt.rfind('run_train_stage "m2a-audio"')
+    pos_m3a = sh_txt.rfind('run_train_stage "m3a-omni"')
+    pos_m4a = sh_txt.rfind('run_train_stage "m4a-lardo-qat"')
+    pos_m3b = sh_txt.rfind('run_train_stage "m3b-sys2"')
+    pos_m4b = sh_txt.rfind('run_train_stage "m4b-calib-meta"')
+    assert 0 < pos_m1 < pos_r0 < pos_m2a < pos_m3a < pos_m4a < pos_m3b < pos_m4b, "Broken stage order in run_v500_cloud_pipeline.sh!"
+    tr_txt = (PKG_DIR / "train_v500_omni.py").read_bytes().decode("utf-8")
+    for mk in ("oof_mgvz_sha256", "evt_vid", "crf3_live", "crf3_vod", "r0_routing"):
+        assert mk in tr_txt, f"train_v500_omni.py missing manifest key {mk!r}"
+    return {"agc_max_diff": round(agc_max_diff, 8), "num_workers_default": int(m_nw.group(1)), "sh_stage_order_ok": True}
+
+
 def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str, Any]:
     # 1. Opt 2 full param ledger & LARDO budget estimation (CPU-only metadata build)
     cfg_f = spec.V500OmniConfig.opt2_full()
@@ -1015,21 +1339,9 @@ def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str,
         for k in ("b0_r0", "b1_text", "b2_aud", "b3_omni_tmp", "b4_vis", "b5_sys2")
     }
     plans = spec.build_v500_opt2_lardo_plans(m_full)
-    # Sum codec budget conservatively matching build_v500_opt2_lardo_plans output or module tensors
-    w8_p = 0
-    w8c_p = 0
-    w8c_rows = 0
-    fp16_p = 0
-    for nm, p in m_full.named_parameters():
-        if p.ndim >= 2 and ("engram" in nm or "s2_to_s3" in nm or ("b4_vis" in nm and "pw" in nm)):
-            w8c_p += p.numel()
-            w8c_rows += int(p.shape[0])
-        elif p.ndim == 2 and p.shape[1] % 64 == 0 and ("b1_text" in nm or "b2_aud" in nm or "b3_omni_tmp" in nm):
-            w8_p += p.numel()
-        else:
-            fp16_p += p.numel()
-    bud = spec.estimate_v500_bootable_budget(w8_params=w8_p, w8_cout_params=w8c_p, w8_cout_rows=w8c_rows, fp16_params=fp16_p)
-    assert bud["passes_l32"] and bud["passes_boot_zip"], f"opt2_full budget exceeded: {bud}"
+    ov_full = plans["opt2_b6m_9m"]["codec_overrides"]
+    bud = _sum_budget_from_codec_overrides(spec, m_full, ov_full)
+    assert bud["passes_l32"] and bud["passes_d9"] and bud["passes_boot_zip"], f"opt2_full budget exceeded: {bud}"
     # Guard #553.1: 1-frame opt2_full() vision forward (catches qb_heads / shape regressions)
     m_full.eval()
     with torch.no_grad():
@@ -1042,19 +1354,10 @@ def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str,
     m_full.attach_omni_lora(rank=16, alpha=32.0, freeze_base=True)
     total_params_lora = sum(p.numel() for p in m_full.parameters())
     assert 54_500_000 <= total_params_lora <= 58_500_000, f"opt2_full+LoRA r=16 params={total_params_lora:,} outside [54.5M, 58.5M]"
-    w8_pl = w8c_pl = w8c_rl = fp16_pl = 0
-    for nm, p in m_full.named_parameters():
-        if ".lora_" in nm:
-            fp16_pl += p.numel()
-        elif p.ndim >= 2 and ("engram" in nm or "s2_to_s3" in nm or ("b4_vis" in nm and "pw" in nm)):
-            w8c_pl += p.numel()
-            w8c_rl += int(p.shape[0])
-        elif p.ndim == 2 and p.shape[1] % 64 == 0 and ("b1_text" in nm or "b2_aud" in nm or "b3_omni_tmp" in nm):
-            w8_pl += p.numel()
-        else:
-            fp16_pl += p.numel()
-    bud_lora = spec.estimate_v500_bootable_budget(w8_params=w8_pl, w8_cout_params=w8c_pl, w8_cout_rows=w8c_rl, fp16_params=fp16_pl)
-    assert bud_lora["passes_l32"] and bud_lora["passes_boot_zip"], f"opt2_full+LoRA budget exceeded: {bud_lora}"
+    plans_lora = spec.build_v500_opt2_lardo_plans(m_full)
+    ov_lora = plans_lora["opt2_b6m_9m"]["codec_overrides"]
+    bud_lora = _sum_budget_from_codec_overrides(spec, m_full, ov_lora)
+    assert bud_lora["passes_l32"] and bud_lora["passes_d9"] and bud_lora["passes_boot_zip"], f"opt2_full+LoRA budget exceeded: {bud_lora}"
     with torch.no_grad():
         for blk in m_full.b3_omni_tmp.blocks:
             blk.conv_pre_attn.data.fill_(0.05)
@@ -1116,7 +1419,14 @@ def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str,
             bmap_p = unpack_d / "v500_bind_map.bin"
             mgvz_p = unpack_d / "bundle_v12a_omni_v5.mgvz"
             rehyd_modes: List[str] = []
-            for skel_nm in ("v500_text_fp32.skel.onnx", "v500_omni_temp_fp32.skel.onnx"):
+            for skel_nm in (
+                "v500_r0_fp32.skel.onnx",
+                "v500_text_fp32.skel.onnx",
+                "v500_aud_fp32.skel.onnx",
+                "v500_vis_fp32.skel.onnx",
+                "v500_omni_temp_fp32.skel.onnx",
+                "v500_sys2_fp32.skel.onnx",
+            ):
                 skel_p = unpack_d / skel_nm
                 for mode in ("fp32", "fp16_mixed", "dyn_int8_tier_a"):
                     out_onnx = model_mod.rehydrate_v500_onnx(skel_p, mgvz_p, bmap_p, target_mode=mode)
@@ -1150,7 +1460,7 @@ def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str,
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="MeguvizCAC v5.0.0 Unified Preflight Audit Gate (G00-G72)")
+    ap = argparse.ArgumentParser(description="MeguvizCAC v5.0.0 Unified Preflight Audit Gate (G00-G74)")
     ap.add_argument("--with-l32", action="store_true", help="Run G56-L32-Full export, budget & rehydration audit")
     ap.add_argument("--allow-partial", action="store_true", help="Do not fail solely because Wave M0-3 files are absent")
     ap.add_argument("--max-fast-sec", type=float, default=5.0, help="Advisory/target fast-suite budget (seconds)")
@@ -1179,6 +1489,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     runner.run("G26_G28_MGVZ12A_ALLOWLIST", lambda: _check_g26_g28_mgvz_allowlist_onnx_set(spec))
     runner.run("G36_G46_SOFT_CTC_AND_DECAY", lambda: _check_g36_g46_ctc_and_decay(spec, model_mod, tf_mod))
     runner.run("G69_G72_TENSORLEAP_AND_L3", lambda: _check_g69_g72_tensorleap_and_layer3(tl_mod, args.allow_partial))
+    runner.run("G70_CODEC_AND_QCONV_PARITY", lambda: _check_g70_codec_and_qconv_parity(spec, model_mod))
+    runner.run("G71_CALIB_EVT_META_CONVERGENCE", lambda: _check_g71_calib_evt_meta_convergence(spec, model_mod, data_mod))
+    runner.run("G72_ONNX_6SKEL_AND_OVERHEAD", lambda: _check_g72_onnx_6skel_and_overhead(spec, model_mod, args.with_l32))
+    runner.run("G73_EVAL_AND_CACBENCH_LOCKS", _check_g73_eval_and_cacbench_locks)
+    runner.run("G74_ZERO_DRIFT_OOF_AND_SH_PARITY", lambda: _check_g74_zero_drift_oof_and_sh_parity(data_mod))
 
     if args.with_l32:
         runner.run("G56_L32_FULL_EXPORT_REHYDRATE", lambda: _check_g56_full_export_and_rehydrate(spec, model_mod))

@@ -86,8 +86,33 @@ except ImportError:
 
 try:
     from . import v500_firewall_and_data as _v500_data  # type: ignore[attr-defined]
+    from .v500_firewall_and_data import (
+        compute_m3_cot_window_weight,
+        compute_m3_window_weights_14d,
+    )
 except ImportError:
     _v500_data = None
+
+    def compute_m3_window_weights_14d(
+        win_start: Any,
+        is_intra_vid_neg: Any = False,
+        page_dropped: Any = False,
+    ) -> np.ndarray:
+        """Fallback window-overlap ramp weights `[14]` when `v500_firewall_and_data` is unavailable."""
+        w = np.zeros((14,), dtype=np.float32)
+        if bool(is_intra_vid_neg):
+            return w
+        ws = max(0.0, float(win_start))
+        w_vis = (1.0 - 0.20 * (ws / 15.0)) if ws <= 15.0 else (0.80 * (45.0 - ws) / 30.0 if ws < 45.0 else 0.0)
+        w_aud = 0.5 if ws <= 15.0 else (0.5 * (30.0 - ws) / 15.0 if ws < 30.0 else 0.0)
+        w[0] = w[1] = w[6] = float(w_vis)
+        w[2] = w[3] = float(w_aud)
+        w[4] = w[5] = 0.0 if bool(page_dropped) else 0.5
+        w[7:14] = 0.5
+        return w
+
+    def compute_m3_cot_window_weight(win_start: Any, is_intra_vid_neg: Any = False) -> float:
+        return float(compute_m3_window_weights_14d(win_start, is_intra_vid_neg=is_intra_vid_neg)[0])
 
 
 # ---------------------------------------------------------------------------
@@ -2004,6 +2029,7 @@ class TeacherCacheReaderV500:
         mock: bool = False,
         max_han_id: Optional[int] = None,
         cfg: Any = None,
+        empty_cot_emb: Optional[np.ndarray] = None,
     ):
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.mock = bool(mock) or (self.cache_dir is None)
@@ -2026,8 +2052,37 @@ class TeacherCacheReaderV500:
         self._cache_lock = threading.Lock()
         self._io_pool: Optional[ThreadPoolExecutor] = None
         self._cot_factory = CotDetoxFactoryV500(mock=True)
+        self._empty_cot_emb: Optional[np.ndarray] = None
+        if empty_cot_emb is not None:
+            ea = np.asarray(empty_cot_emb, dtype=np.float32).reshape(-1)
+            en = float(np.linalg.norm(ea))
+            if ea.size == 256 and bool(np.isfinite(ea).all()) and en > 1e-6:
+                self._empty_cot_emb = (ea / en).astype(np.float32)
         if not self.mock and (self.cache_dir is None or not self.cache_dir.exists()):
             raise FileNotFoundError(f"Teacher cache_dir does not exist: {self.cache_dir}")
+        self._m3_dir_files: List[Tuple[Path, Set[str]]] = []
+        self._mode_dir_files: List[Tuple[Path, Set[str]]] = []
+        if not self.mock and self.cache_dir is not None:
+            def _scan_dir_names(dp: Path) -> Set[str]:
+                names: Set[str] = set()
+                try:
+                    with os.scandir(dp) as it_d:
+                        for ent in it_d:
+                            if ent.is_file():
+                                names.add(ent.name)
+                except OSError:
+                    pass
+                return names
+
+            self._mode_dir_files.append((self.cache_dir, _scan_dir_names(self.cache_dir)))
+            m3_sub_set = set(self._M3_ONLY_SUBDIRS)
+            for sub in self._MODE_CACHE_SUBDIRS:
+                sd = self.cache_dir / sub
+                if sd.is_dir():
+                    fnames = _scan_dir_names(sd)
+                    self._mode_dir_files.append((sd, fnames))
+                    if sub in m3_sub_set:
+                        self._m3_dir_files.append((sd, fnames))
 
     _M3_ONLY_SUBDIRS: Tuple[str, ...] = (
         "m3_qwen35_fp8", "m3-qwen35-fp8",
@@ -2057,40 +2112,104 @@ class TeacherCacheReaderV500:
                 return {str(k): np.asarray(z[k]) for k in z.files}
         raise ValueError(f"Unsupported teacher cache file extension: {path}")
 
+    @staticmethod
+    def _is_valid_cbm14_v500(arr: np.ndarray) -> bool:
+        """Reject unparsed failed-JSON all-zero or non-finite `cbm14_teacher_logits` shards."""
+        a = np.asarray(arr, dtype=np.float32).reshape(-1)
+        if a.size != len(CBM_V5_14D) or not bool(np.isfinite(a).all()):
+            return False
+        return not bool(np.allclose(a, 0.0, atol=1e-6))
+
+    def _is_valid_cot_emb(self, arr: np.ndarray) -> bool:
+        """Reject zero-norm, non-finite, or literal-`"empty"` CoT embeddings."""
+        a = np.asarray(arr, dtype=np.float32).reshape(-1)
+        if a.size != 256 or not bool(np.isfinite(a).all()):
+            return False
+        nrm = float(np.linalg.norm(a))
+        if nrm <= 1e-6:
+            return False
+        if self._empty_cot_emb is not None:
+            if float(np.dot(a / nrm, self._empty_cot_emb)) > 0.995:
+                return False
+        return True
+
+    def _has_exact_m3_shard(self, wid_str: str) -> bool:
+        """O(1) in-memory check against pre-scanned M3 shard filename sets (zero per-step `stat()` syscalls)."""
+        if not self._m3_dir_files:
+            return False
+        sk = hashlib.sha256(wid_str.encode("utf-8")).hexdigest()[:24]
+        plain_ok = ("/" not in wid_str) and ("\\" not in wid_str) and (".." not in wid_str)
+        cand_names = (f"{sk}.mvzt", f"{sk}.npz", f"{wid_str}.mvzt", f"{wid_str}.npz") if plain_ok else (f"{sk}.mvzt", f"{sk}.npz")
+        for _sd, fnames in self._m3_dir_files:
+            for fn in cand_names:
+                if fn in fnames:
+                    return True
+        return False
+
     def _collect_window_parts(self, window_id: str, *, m3_only: bool = False) -> Dict[str, np.ndarray]:
         assert self.cache_dir is not None
         wid_str = str(window_id)
         base_wid = re.sub(r"(?:_c\d+)?_(?:t|w)\d+$", "", wid_str)
-        cand_ids = [wid_str] if (not base_wid or base_wid == wid_str) else [wid_str, base_wid]
-        subdirs = self._M3_ONLY_SUBDIRS if m3_only else self._MODE_CACHE_SUBDIRS
-        search_dirs: List[Path] = [] if m3_only else [self.cache_dir]
-        for sub in subdirs:
-            sd = self.cache_dir / sub
-            if sd.is_dir():
-                search_dirs.append(sd)
+        m_tw = re.search(r"_(?:t|w)(\d+)$", wid_str)
+        ws_tag = int(m_tw.group(1)) if m_tw else 0
+        # Exact `window_id` first; for 12.5Hz `m2a` (`m3_only=False`), allow `base_wid` fallback ONLY on `t0`!
+        if not base_wid or base_wid == wid_str or ((not m3_only) and ws_tag > 0):
+            cand_ids = [wid_str]
+        else:
+            cand_ids = [wid_str, base_wid]
+        dir_entries = self._m3_dir_files if m3_only else self._mode_dir_files
 
         merged: Dict[str, np.ndarray] = {}
         cbm_votes: List[np.ndarray] = []
+        cot_valid: Dict[str, bool] = {"cot_emb_vl": False, "cot_emb_omni": False, "cot_emb_gemma": False}
+        cot_slot_idx = {"cot_emb_vl": 0, "cot_emb_omni": 1, "cot_emb_gemma": 2}
+        explicit_cot_mask: Optional[np.ndarray] = None
+        implicit_cot_mask = np.zeros((3,), dtype=np.float32)
         found_any = False
-        for d in search_dirs:
-            cand_paths: List[Path] = []
-            for cid_s in cand_ids:
-                sk = hashlib.sha256(cid_s.encode("utf-8")).hexdigest()[:24]
-                cand_paths.extend([d / f"{sk}.mvzt", d / f"{sk}.npz"])
-                plain_ok = ("/" not in cid_s) and ("\\" not in cid_s) and (".." not in cid_s)
-                if plain_ok:
-                    cand_paths.extend([d / f"{cid_s}.mvzt", d / f"{cid_s}.npz"])
-            for cp in cand_paths:
-                if not cp.is_file():
+        cand_names_all: List[str] = []
+        for cid_s in cand_ids:
+            sk = hashlib.sha256(cid_s.encode("utf-8")).hexdigest()[:24]
+            cand_names_all.extend([f"{sk}.mvzt", f"{sk}.npz"])
+            plain_ok = ("/" not in cid_s) and ("\\" not in cid_s) and (".." not in cid_s)
+            if plain_ok:
+                cand_names_all.extend([f"{cid_s}.mvzt", f"{cid_s}.npz"])
+
+        for d, fnames in dir_entries:
+            matched_fn: Optional[str] = None
+            for fn in cand_names_all:
+                if fn in fnames:
+                    matched_fn = fn
+                    break
+            if matched_fn is None:
+                continue
+            part = self._read_cache_file_safe(d / matched_fn)
+            found_any = True
+            has_shard_cbm = "cbm14_teacher_logits" in part
+            shard_cbm_ok = self._is_valid_cbm14_v500(part["cbm14_teacher_logits"]) if has_shard_cbm else True
+            has_shard_cm = "cot_valid_mask" in part
+            if has_shard_cbm and shard_cbm_ok:
+                cbm_votes.append(np.asarray(part["cbm14_teacher_logits"], dtype=np.float32).reshape(len(CBM_V5_14D)))
+            for k, v in part.items():
+                if k == "cbm14_teacher_logits":
                     continue
-                part = self._read_cache_file_safe(cp)
-                found_any = True
-                for k, v in part.items():
-                    if k == "cbm14_teacher_logits":
-                        cbm_votes.append(np.asarray(v, dtype=np.float32))
-                    else:
-                        merged[k] = np.asarray(v)
-                break  # prefer first matching extension per directory
+                if k in cot_valid:
+                    emb_v = np.asarray(v, dtype=np.float32)
+                    # Reject zero-norm / `"empty"` / failed-JSON shard CoT and never let an invalid shard
+                    # overwrite an already-valid `cot_emb_omni` (e.g. `m3_omni` vs `m3_omni_thinking`).
+                    if shard_cbm_ok and self._is_valid_cot_emb(emb_v):
+                        merged[k] = emb_v
+                        cot_valid[k] = True
+                        if not has_shard_cm:
+                            implicit_cot_mask[cot_slot_idx[k]] = 1.0
+                    elif k not in merged:
+                        merged[k] = np.zeros((256,), dtype=np.float32)
+                elif k == "cot_valid_mask":
+                    cm_v = np.asarray(v, dtype=np.float32).reshape(-1)
+                    if cm_v.size >= 3:
+                        cm3 = cm_v[:3]
+                        explicit_cot_mask = cm3.copy() if explicit_cot_mask is None else np.maximum(explicit_cot_mask, cm3)
+                else:
+                    merged[k] = np.asarray(v)
 
         if not found_any and not m3_only:
             raise FileNotFoundError(
@@ -2099,23 +2218,41 @@ class TeacherCacheReaderV500:
         if cbm_votes:
             cbm_med = np.median(np.stack(cbm_votes, axis=0), axis=0)
             merged["cbm14_teacher_logits"] = enforce_cbm14_constraints_v500(cbm_med)
-        if "cot_valid_mask" not in merged:
-            merged["cot_valid_mask"] = np.array([
-                1.0 if "cot_emb_vl" in merged else 0.0,
-                1.0 if "cot_emb_omni" in merged else 0.0,
-                1.0 if "cot_emb_gemma" in merged else 0.0,
-            ], dtype=np.float32)
+            merged["cbm14_teacher_valid"] = np.float32(1.0)
+        else:
+            merged["cbm14_teacher_logits"] = np.zeros((len(CBM_V5_14D),), dtype=np.float32)
+            merged["cbm14_teacher_valid"] = np.float32(0.0)
+        base_cm = np.array([
+            1.0 if cot_valid["cot_emb_vl"] else 0.0,
+            1.0 if cot_valid["cot_emb_omni"] else 0.0,
+            1.0 if cot_valid["cot_emb_gemma"] else 0.0,
+        ], dtype=np.float32)
+        if explicit_cot_mask is not None and explicit_cot_mask.size >= 3:
+            eff_cm = np.maximum(explicit_cot_mask[:3], implicit_cot_mask)
+            merged["cot_valid_mask"] = (base_cm * (eff_cm > 0.5).astype(np.float32)).astype(np.float32)
+        else:
+            merged["cot_valid_mask"] = base_cm
         return merged
 
     def _load_window_real(self, window_id: str, t12: int, *, m3_only: bool = False) -> Dict[str, np.ndarray]:
         assert self.cache_dir is not None
         wid_str = str(window_id)
-        base_wid = re.sub(r"(?:_c\d+)?_(?:t|w)\d+$", "", wid_str)
-        cache_key = hashlib.sha256((base_wid or wid_str).encode("utf-8")).hexdigest()[:24]
+        wid_key = hashlib.sha256(wid_str.encode("utf-8")).hexdigest()[:24]
         cache_dict = self._m3_cache if m3_only else self._shard_cache
         cache_cap = 24000 if m3_only else 6144
-        with self._cache_lock:
-            raw = cache_dict.get(cache_key)
+        if m3_only:
+            base_wid = re.sub(r"(?:_c\d+)?_(?:t|w)\d+$", "", wid_str)
+            has_base = bool(base_wid and base_wid != wid_str)
+            base_key = hashlib.sha256(base_wid.encode("utf-8")).hexdigest()[:24] if has_base else wid_key
+            with self._cache_lock:
+                raw = cache_dict.get(wid_key)
+                if raw is None and has_base and (not self._has_exact_m3_shard(wid_str)):
+                    raw = cache_dict.get(base_key)
+            cache_key = wid_key if ((not has_base) or self._has_exact_m3_shard(wid_str)) else base_key
+        else:
+            cache_key = wid_key
+            with self._cache_lock:
+                raw = cache_dict.get(cache_key)
         if raw is None:
             raw = self._collect_window_parts(window_id, m3_only=m3_only)
             with self._cache_lock:
@@ -2125,6 +2262,7 @@ class TeacherCacheReaderV500:
         if m3_only:
             return {
                 "cbm14_teacher_logits": raw.get("cbm14_teacher_logits", np.zeros((len(CBM_V5_14D),), dtype=np.float32)).astype(np.float32),
+                "cbm14_teacher_valid": np.float32(raw.get("cbm14_teacher_valid", 0.0)),
                 "cot_emb_vl": raw.get("cot_emb_vl", np.zeros((256,), dtype=np.float32)).astype(np.float32),
                 "cot_emb_omni": raw.get("cot_emb_omni", np.zeros((256,), dtype=np.float32)).astype(np.float32),
                 "cot_emb_gemma": raw.get("cot_emb_gemma", np.zeros((256,), dtype=np.float32)).astype(np.float32),
@@ -2161,6 +2299,7 @@ class TeacherCacheReaderV500:
             "w_ctc_gate": np.float32(w_gate_raw[0] if w_gate_raw.size > 0 else 1.0),
             "vad_probs3": vad.astype(np.float32),
             "cbm14_teacher_logits": raw.get("cbm14_teacher_logits", np.zeros((len(CBM_V5_14D),), dtype=np.float32)).astype(np.float32),
+            "cbm14_teacher_valid": np.float32(raw.get("cbm14_teacher_valid", 0.0)),
             "cot_emb_vl": raw.get("cot_emb_vl", np.zeros((256,), dtype=np.float32)).astype(np.float32),
             "cot_emb_omni": raw.get("cot_emb_omni", np.zeros((256,), dtype=np.float32)).astype(np.float32),
             "cot_emb_gemma": raw.get("cot_emb_gemma", np.zeros((256,), dtype=np.float32)).astype(np.float32),
@@ -2195,6 +2334,7 @@ class TeacherCacheReaderV500:
             "w_ctc_gate": w_gate,
             "vad_probs3": vad,
             "cbm14_teacher_logits": cbm,
+            "cbm14_teacher_valid": np.float32(1.0),
             "cot_emb_vl": e_vl,
             "cot_emb_omni": e_om,
             "cot_emb_gemma": e_gm,
@@ -2225,6 +2365,7 @@ class TeacherCacheReaderV500:
         if m3_only:
             return {
                 "cbm14_teacher_logits": torch.from_numpy(np.stack([r["cbm14_teacher_logits"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
+                "cbm14_teacher_valid": torch.from_numpy(np.array([float(r.get("cbm14_teacher_valid", 0.0)) for r in rows], dtype=np.float32)).to(dev),
                 "cot_emb_vl": torch.from_numpy(np.stack([r["cot_emb_vl"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
                 "cot_emb_omni": torch.from_numpy(np.stack([r["cot_emb_omni"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
                 "cot_emb_gemma": torch.from_numpy(np.stack([r["cot_emb_gemma"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
@@ -2250,6 +2391,7 @@ class TeacherCacheReaderV500:
             "w_ctc_gate": torch.from_numpy(np.array([float(r["w_ctc_gate"]) for r in rows], dtype=np.float32)).to(dev),
             "vad_probs3": torch.from_numpy(np.stack([r["vad_probs3"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
             "cbm14_teacher_logits": torch.from_numpy(np.stack([r["cbm14_teacher_logits"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
+            "cbm14_teacher_valid": torch.from_numpy(np.array([float(r.get("cbm14_teacher_valid", 0.0)) for r in rows], dtype=np.float32)).to(dev),
             "cot_emb_vl": torch.from_numpy(np.stack([r["cot_emb_vl"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
             "cot_emb_omni": torch.from_numpy(np.stack([r["cot_emb_omni"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
             "cot_emb_gemma": torch.from_numpy(np.stack([r["cot_emb_gemma"] for r in rows], axis=0)).to(dev, dtype=torch.float32),
