@@ -2770,8 +2770,15 @@ class _Sys2ExportWrap(nn.Module):
         return self.b5(h_1hz, feat_roi)
 
 
-def _export_clean_onnx(mod: nn.Module, inputs: Tuple[torch.Tensor, ...], input_names: Sequence[str], output_names: Sequence[str], out_path: Path) -> Dict[str, Any]:
-    """Export pure-FP32 Opset-17 INT32 graph (preserving named initializers for MGVZ bind)."""
+def _export_clean_onnx(
+    mod: nn.Module,
+    inputs: Tuple[torch.Tensor, ...],
+    input_names: Sequence[str],
+    output_names: Sequence[str],
+    out_path: Path,
+    mgvz_keys: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Export pure-FP32 Opset-17 INT32 skeleton graph (stripping MGVZ-bound raw weight payloads)."""
     torch.onnx.export(
         mod,
         inputs,
@@ -2783,6 +2790,20 @@ def _export_clean_onnx(mod: nn.Module, inputs: Tuple[torch.Tensor, ...], input_n
         output_names=list(output_names),
         dynamo=False,
     )
+    if mgvz_keys is not None:
+        import onnx
+        mp = onnx.load(str(out_path))
+        n_stripped = 0
+        for init_t in mp.graph.initializer:
+            if _resolve_mgvz_tensor_key(init_t.name, mgvz_keys) is not None:
+                init_t.ClearField("raw_data")
+                init_t.ClearField("float_data")
+                init_t.ClearField("double_data")
+                init_t.ClearField("int32_data")
+                init_t.ClearField("int64_data")
+                n_stripped += 1
+        if n_stripped > 0:
+            onnx.save(mp, str(out_path))
     rep = validate_v500_onnx_graph(out_path, max_rank=MAX_ONNX_RANK_V500, forbid_cast_int64=True, allow_dyn_int8=False)
     if not bool(rep.get("ok", False)):
         raise ValueError(f"ONNX gate failed on {out_path.name}: {rep}")
@@ -2904,10 +2925,10 @@ def rehydrate_v500_onnx(
                 continue
             if bm_names is not None and mkey not in bm_names:
                 raise ValueError(f"MGVZ key '{mkey}' absent from v500_bind_map.bin!")
-            old_arr = onnx.numpy_helper.to_array(init_t)
+            old_shape = tuple(int(d) for d in init_t.dims)
             new_arr = np.asarray(mgvz_tensors[mkey], dtype=np.float32)
-            if tuple(new_arr.shape) != tuple(old_arr.shape):
-                raise ValueError(f"Shape mismatch on '{init_name}' -> '{mkey}': {new_arr.shape} vs {old_arr.shape}")
+            if tuple(new_arr.shape) != old_shape:
+                raise ValueError(f"Shape mismatch on '{init_name}' -> '{mkey}': {new_arr.shape} vs {old_shape}")
             if not np.all(np.isfinite(new_arr)):
                 raise ValueError(f"Non-finite MGVZ weight on '{mkey}'!")
             init_t.CopyFrom(onnx.numpy_helper.from_array(np.ascontiguousarray(new_arr, dtype=np.float32), name=init_name))
@@ -3052,15 +3073,15 @@ def export_v500_bootable_bundle(
     t_msk = torch.ones((1, L_t), dtype=torch.float32)
     eg_ids = torch.randint(0, cfg.engram_prime_mod, (1, 4, L_t), dtype=torch.int32)
     ts20 = torch.zeros((1, L_t, cfg.tok_side_dim), dtype=torch.float32)
-    skel_reports["r0"] = _export_clean_onnx(_R0ExportWrap(cpu_model), (t_ids, t_msk), ("token_ids", "attn_mask"), ("z_r0_ai", "z_r0_pr"), work_dir / "v500_r0_fp32.skel.onnx")
-    skel_reports["text"] = _export_clean_onnx(_TextExportWrap(cpu_model), (t_ids, t_msk, eg_ids, ts20), ("token_ids", "attn_mask", "eg_ids", "tok_side20"), ("logit_ai_3", "logit_pr_3", "z_ai", "z_pr"), work_dir / "v500_text_fp32.skel.onnx")
+    skel_reports["r0"] = _export_clean_onnx(_R0ExportWrap(cpu_model), (t_ids, t_msk), ("token_ids", "attn_mask"), ("z_r0_ai", "z_r0_pr"), work_dir / "v500_r0_fp32.skel.onnx", mgvz_keys=deploy_sd)
+    skel_reports["text"] = _export_clean_onnx(_TextExportWrap(cpu_model), (t_ids, t_msk, eg_ids, ts20), ("token_ids", "attn_mask", "eg_ids", "tok_side20"), ("logit_ai_3", "logit_pr_3", "z_ai", "z_pr"), work_dir / "v500_text_fp32.skel.onnx", mgvz_keys=deploy_sd)
 
     mel = torch.randn((1, 64, cfg.n_mels), dtype=torch.float32)
     ring = torch.zeros((1, cfg.dim, 4), dtype=torch.float32)
-    skel_reports["aud"] = _export_clean_onnx(_AudExportWrap(cpu_model), (mel, ring), ("mel", "ring_state"), ("aud_tok", "ctc_logits_12hz", "vad_logits_12hz", "pre_l6_ring"), work_dir / "v500_aud_fp32.skel.onnx")
+    skel_reports["aud"] = _export_clean_onnx(_AudExportWrap(cpu_model), (mel, ring), ("mel", "ring_state"), ("aud_tok", "ctc_logits_12hz", "vad_logits_12hz", "pre_l6_ring"), work_dir / "v500_aud_fp32.skel.onnx", mgvz_keys=deploy_sd)
 
     vis = torch.randn((1, 3, H_v, W_v), dtype=torch.float32)
-    skel_reports["vis"] = _export_clean_onnx(_VisExportWrap(cpu_model), (vis,), ("frames",), ("vis_tok", "feat_roi", "cbm_vis2"), work_dir / "v500_vis_fp32.skel.onnx")
+    skel_reports["vis"] = _export_clean_onnx(_VisExportWrap(cpu_model), (vis,), ("frames",), ("vis_tok", "feat_roi", "cbm_vis2"), work_dir / "v500_vis_fp32.skel.onnx", mgvz_keys=deploy_sd)
 
     Na, Nv, Np = 4, cpu_model.b4_vis.k_q, 4
     skel_reports["omni_temp"] = _export_clean_onnx(
@@ -3074,6 +3095,7 @@ def export_v500_bootable_bundle(
         ("aud_tok", "aud_mask", "aud_pos", "vis_tok", "vis_mask", "vis_pos", "page_h6", "page_mask", "cbm_vis2", "cbm_aud2"),
         ("promo_logit_1hz", "core_logit_1hz", "cbm14_pre_6", "cbm14_logits"),
         work_dir / "v500_omni_temp_fp32.skel.onnx",
+        mgvz_keys=deploy_sd,
     )
     skel_reports["sys2"] = _export_clean_onnx(
         _Sys2ExportWrap(cpu_model),
@@ -3081,6 +3103,7 @@ def export_v500_bootable_bundle(
         ("h_1hz", "feat_roi"),
         ("z_sys2_delta",),
         work_dir / "v500_sys2_fp32.skel.onnx",
+        mgvz_keys=deploy_sd,
     )
 
     # 3. Companion 6x .fp16_patch.bin + v500_bind_map.bin + triad + vocab + charlm + manifest
