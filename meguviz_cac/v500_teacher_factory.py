@@ -2697,15 +2697,22 @@ def _load_video_meta_backfill_map(path: Optional[Union[str, Path]]) -> Dict[str,
     return out
 
 
+_PROJ_QR_CACHE: Dict[Tuple[int, int], np.ndarray] = {}
+
+
 def _project_semantic_emb_256(vec: np.ndarray, *, seed: int = 50051) -> np.ndarray:
     """Deterministically project a real semantic teacher embedding to L2-norm `256-d`."""
     v = np.asarray(vec, dtype=np.float64).reshape(-1)
     if v.size == 256:
         out = v.copy()
     else:
-        rng = np.random.default_rng(int(seed) + v.size)
-        g = rng.standard_normal((v.size, 256))
-        q, _ = np.linalg.qr(g, mode="reduced")
+        ckey = (int(seed), int(v.size))
+        q = _PROJ_QR_CACHE.get(ckey)
+        if q is None:
+            rng = np.random.default_rng(int(seed) + v.size)
+            g = rng.standard_normal((v.size, 256))
+            q, _ = np.linalg.qr(g, mode="reduced")
+            _PROJ_QR_CACHE[ckey] = q
         out = v @ q
     out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
     nrm = float(np.linalg.norm(out))
