@@ -3111,11 +3111,37 @@ def _execute_offline_mode_shards(
         except Exception:
             m3_proc = _HFAutoTokenizer.from_pretrained(str(mdir), local_files_only=True, trust_remote_code=False)
 
+        sp = SamplingParams(temperature=0.0, max_tokens=max(64, int(os.environ.get("V500_M3_MAX_TOKENS", "192"))))
+        cbm_schema_str = ",".join(CBM_V5_14D)
+        vllm_bs = max(1, int(os.environ.get("V500_VLLM_BATCH", "96")))
+        prep_workers = max(2, int(os.environ.get("V500_M3_PREP_WORKERS", "16")))
+        t_m3 = time.perf_counter()
+        n_m3_skip = 0
+        n_json_ok = 0
+
+        # Fast scan of already-completed shards BEFORE loading heavy vLLM weights!
+        todo_items: List[Tuple[Dict[str, Any], str, Path]] = []
+        for rec in matched:
+            wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
+            safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
+            shard_p = out_dir / f"{safe_key}.mvzt"
+            if shard_p.is_file() and shard_p.stat().st_size > 40:
+                n_written += 1
+                n_m3_skip += 1
+            else:
+                todo_items.append((rec, wid, shard_p))
+
+        if not todo_items:
+            print(f"[{mode}] All {n_written}/{len(matched)} shards already present (skip={n_m3_skip}); skipping vLLM load.", flush=True)
+            return {"n_written": n_written, "n_skipped": n_m3_skip, "n_json_ok": 0, "cot_slot": slot_key}
+
         # Initialize vLLM engine FIRST with reserved headroom for Qwen3-Embedding-0.6B (~1.5 GiB)
+        max_mlen_env = os.environ.get("V500_VLLM_MAX_MODEL_LEN", "").strip()
+        max_mlen = int(max_mlen_env) if max_mlen_env else (8192 if float(hw["m3_qwen35"]["free_kv_gib"]) >= 32.0 else 4096)
         llm_kw: Dict[str, Any] = {
             "model": str(mdir),
             "tensor_parallel_size": 1,
-            "max_model_len": 8192 if float(hw["m3_qwen35"]["free_kv_gib"]) >= 32.0 else 4096,
+            "max_model_len": max_mlen,
             "enable_prefix_caching": True,
             "trust_remote_code": False,
             "gpu_memory_utilization": float(os.environ.get("V500_VLLM_GPU_UTIL", "0.80")),
@@ -3127,32 +3153,26 @@ def _execute_offline_mode_shards(
             llm_kw["attention_backend"] = attn_be
         if mm_attn_be:
             llm_kw["mm_encoder_attn_backend"] = mm_attn_be
-        llm = LLM(**llm_kw)
-        emb_tok = _HFAutoTokenizer.from_pretrained(eff_emb_dir, local_files_only=True)
-        emb_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        if emb_dev.type == "cuda":
-            try:
-                free_b, _tot_b = torch.cuda.mem_get_info(emb_dev)
-                if free_b < 4 * (1024 ** 3):
-                    emb_dev = torch.device("cpu")
-            except Exception:
-                pass
-        try:
-            emb_mod = _HFAutoModel.from_pretrained(
-                eff_emb_dir, local_files_only=True,
-                dtype=torch.bfloat16 if emb_dev.type == "cuda" else torch.float32,
-            ).to(emb_dev).eval()
-        except RuntimeError:
-            emb_dev = torch.device("cpu")
-            emb_mod = _HFAutoModel.from_pretrained(eff_emb_dir, local_files_only=True, dtype=torch.float32).to(emb_dev).eval()
 
-        sp = SamplingParams(temperature=0.0, max_tokens=max(64, int(os.environ.get("V500_M3_MAX_TOKENS", "192"))))
-        cbm_schema_str = ",".join(CBM_V5_14D)
-        vllm_bs = max(1, int(os.environ.get("V500_VLLM_BATCH", "96")))
-        prep_workers = max(2, int(os.environ.get("V500_M3_PREP_WORKERS", "16")))
-        t_m3 = time.perf_counter()
-        n_m3_skip = 0
-        n_json_ok = 0
+        def _load_emb_model() -> Tuple[Any, Any, torch.device]:
+            _etok = _HFAutoTokenizer.from_pretrained(eff_emb_dir, local_files_only=True)
+            _edev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+            if _edev.type == "cuda":
+                try:
+                    free_b, _tot_b = torch.cuda.mem_get_info(_edev)
+                    if free_b < 4 * (1024 ** 3):
+                        _edev = torch.device("cpu")
+                except Exception:
+                    pass
+            try:
+                _emod = _HFAutoModel.from_pretrained(
+                    eff_emb_dir, local_files_only=True,
+                    dtype=torch.bfloat16 if _edev.type == "cuda" else torch.float32,
+                ).to(_edev).eval()
+            except RuntimeError:
+                _edev = torch.device("cpu")
+                _emod = _HFAutoModel.from_pretrained(eff_emb_dir, local_files_only=True, dtype=torch.float32).to(_edev).eval()
+            return _etok, _emod, _edev
 
         def _format_m3_prompt(text_body: str, n_imgs: int, has_aud: bool) -> str:
             content_blocks: List[Dict[str, Any]] = []
@@ -3202,40 +3222,22 @@ def _execute_offline_mode_shards(
                 has_aud_i = True
             return wid_i, spath_i, text_body_i, mm_i, n_imgs_i, has_aud_i
 
-        # Fast scan of already-completed shards for instant resume
-        todo_items: List[Tuple[Dict[str, Any], str, Path]] = []
-        for rec in matched:
-            wid = str(rec.get("window_id") or rec.get("video_id") or rec.get("bvid"))
-            safe_key = hashlib.sha256(wid.encode("utf-8")).hexdigest()[:24]
-            shard_p = out_dir / f"{safe_key}.mvzt"
-            if shard_p.is_file() and shard_p.stat().st_size > 40:
-                n_written += 1
-                n_m3_skip += 1
-            else:
-                todo_items.append((rec, wid, shard_p))
+        sync_dir_env = os.environ.get("V500_M3_SYNC_DIR", "").strip()
+        sync_every = max(500, int(os.environ.get("V500_M3_SYNC_EVERY", "2500")))
+        last_synced_n = n_written
 
-        chunks_m3: List[List[Tuple[Dict[str, Any], str, Path]]] = [
-            todo_items[i : i + vllm_bs] for i in range(0, len(todo_items), vllm_bs)
-        ]
-
-        def _flush_m3_chunk(prepared_rows: List[Tuple[str, Path, str, Dict[str, Any], int, bool]]) -> None:
-            nonlocal n_written, n_json_ok
-            if not prepared_rows:
+        def _embed_and_write_outputs(
+            rows_out: List[Tuple[str, Path, str]],
+            emb_tok_l: Any,
+            emb_mod_l: Any,
+            emb_dev_l: torch.device,
+        ) -> None:
+            nonlocal n_written, n_json_ok, last_synced_n
+            if not rows_out:
                 return
-            pending_meta_c: List[Tuple[str, Path]] = []
-            pending_reqs_c: List[Dict[str, Any]] = []
-            for wid_i, spath_i, tbody_i, mm_i, n_imgs_i, has_aud_i in prepared_rows:
-                prompt_i = _format_m3_prompt(tbody_i, n_imgs_i, has_aud_i)
-                req_obj_i: Dict[str, Any] = {"prompt": prompt_i}
-                if mm_i:
-                    req_obj_i["multi_modal_data"] = mm_i
-                pending_meta_c.append((wid_i, spath_i))
-                pending_reqs_c.append(req_obj_i)
-            gen_outs = llm.generate(pending_reqs_c, sp)
             cleaned_list: List[str] = []
             cbm_list: List[np.ndarray] = []
-            for g_item in gen_outs:
-                raw_txt = g_item.outputs[0].text if (g_item and g_item.outputs) else ""
+            for _wid_i, _spath_i, raw_txt in rows_out:
                 cleaned, _n_sc = cot_factory.sanitize_cot_text(raw_txt)
                 cleaned_list.append(cleaned or "empty")
                 cbm_vec = np.zeros((len(CBM_V5_14D),), dtype=np.float32)
@@ -3251,14 +3253,14 @@ def _execute_offline_mode_shards(
                     except Exception:
                         pass
                 cbm_list.append(enforce_cbm14_constraints_v500(cbm_vec))
-            # Batched semantic CoT embedding across the whole vLLM flush batch!
-            tok_in = emb_tok(cleaned_list, return_tensors="pt", padding=True, truncation=True, max_length=512).to(emb_dev)
+            # Batched semantic CoT embedding across the whole flush batch!
+            tok_in = emb_tok_l(cleaned_list, return_tensors="pt", padding=True, truncation=True, max_length=512).to(emb_dev_l)
             with torch.no_grad():
-                eo = emb_mod(**tok_in)
+                eo = emb_mod_l(**tok_in)
                 ehs = eo.last_hidden_state.float()
                 am = tok_in["attention_mask"].float().unsqueeze(-1)
                 pooled = ((ehs * am).sum(dim=1) / am.sum(dim=1).clamp_min(1.0)).cpu().numpy()
-            for idx_b, ((wid_i, spath_i), cbm_i) in enumerate(zip(pending_meta_c, cbm_list)):
+            for idx_b, ((wid_i, spath_i, _rt), cbm_i) in enumerate(zip(rows_out, cbm_list)):
                 emb = _project_semantic_emb_256(pooled[idx_b])
                 NvmeTeacherShardStoreV500.write_shard(
                     spath_i,
@@ -3266,45 +3268,147 @@ def _execute_offline_mode_shards(
                     t12=750,
                 )
                 n_written += 1
+            dt = max(1e-3, time.perf_counter() - t_m3)
+            done_new = max(1, n_written - n_m3_skip)
+            rate = done_new / dt
+            rem_m = max(0, len(matched) - n_written) / max(rate, 1e-3) / 60.0
+            j_pct = 100.0 * n_json_ok / max(1, done_new)
+            print(
+                f"[{mode}] {n_written}/{len(matched)} (new={done_new}, skip={n_m3_skip}, json_ok={j_pct:.1f}%) "
+                f"| {rate:.2f} vid/s | ETA={rem_m:.1f}m",
+                flush=True,
+            )
+            if sync_dir_env and (n_written - last_synced_n) >= sync_every:
+                try:
+                    import tarfile as _tf_sync
+                    sdir_p = Path(sync_dir_env)
+                    sdir_p.mkdir(parents=True, exist_ok=True)
+                    t_dst = sdir_p / f"{out_dir.name}.tar"
+                    t_tmp = sdir_p / f"{out_dir.name}.tar.tmp"
+                    with _tf_sync.open(t_tmp, "w") as tf_s:
+                        tf_s.add(out_dir, arcname=out_dir.name)
+                    os.replace(t_tmp, t_dst)
+                    last_synced_n = n_written
+                    print(f"[{mode}] Periodic Drive checkpoint synced ({n_written}/{len(matched)} -> {t_dst.name})", flush=True)
+                except Exception as _se:
+                    print(f"[{mode}] WARN periodic sync skipped: {_se}", flush=True)
 
-        sync_dir_env = os.environ.get("V500_M3_SYNC_DIR", "").strip()
-        sync_every = max(500, int(os.environ.get("V500_M3_SYNC_EVERY", "2500")))
-        last_synced_n = n_written
-        # Double-buffered 16-thread MM decode overlapped with continuous-batching vLLM GPU inference!
-        with ThreadPoolExecutor(max_workers=prep_workers) as prep_pool:
-            next_futs = [prep_pool.submit(_load_one_m3_raw, it) for it in chunks_m3[0]] if chunks_m3 else []
-            for ci in range(len(chunks_m3)):
-                cur_rows = [f.result() for f in next_futs]
-                # Start decoding chunk ci+1 across 16 CPU threads BEFORE launching GPU llm.generate on chunk ci!
-                if ci + 1 < len(chunks_m3):
-                    next_futs = [prep_pool.submit(_load_one_m3_raw, it) for it in chunks_m3[ci + 1]]
-                else:
-                    next_futs = []
-                _flush_m3_chunk(cur_rows)
-                dt = max(1e-3, time.perf_counter() - t_m3)
-                done_new = max(1, n_written - n_m3_skip)
-                rate = done_new / dt
-                rem_m = max(0, len(matched) - n_written) / max(rate, 1e-3) / 60.0
-                j_pct = 100.0 * n_json_ok / max(1, done_new)
-                print(
-                    f"[{mode}] {n_written}/{len(matched)} (new={done_new}, skip={n_m3_skip}, json_ok={j_pct:.1f}%) "
-                    f"| {rate:.2f} vid/s | ETA={rem_m:.1f}m",
-                    flush=True,
-                )
-                if sync_dir_env and (n_written - last_synced_n) >= sync_every:
+        use_async_vllm = os.environ.get("V500_VLLM_ASYNC", "1").strip().lower() not in ("0", "false", "no", "off")
+        async_ok = False
+        if use_async_vllm:
+            try:
+                import asyncio as _asyncio
+                import dataclasses as _dc
+                from vllm import AsyncEngineArgs as _AsyncEngineArgs, AsyncLLMEngine as _AsyncLLMEngine
+
+                valid_fields = {f.name for f in _dc.fields(_AsyncEngineArgs)}
+                async_kw = {k: v for k, v in llm_kw.items() if k in valid_fields}
+                if "mm_processor_cache_gb" in valid_fields:
+                    async_kw["mm_processor_cache_gb"] = 0
+                if "disable_log_stats" in valid_fields:
+                    async_kw["disable_log_stats"] = True
+                rp_env = os.environ.get("V500_VLLM_RENDERER_POOL", "").strip()
+                if rp_env and "renderer_pool_size" in valid_fields:
+                    async_kw["renderer_pool_size"] = max(1, int(rp_env))
+                in_flight = max(16, int(os.environ.get("V500_VLLM_INFLIGHT", str(vllm_bs))))
+
+                async def _run_async_m3_pipeline() -> None:
+                    nonlocal t_m3
+                    e_args = _AsyncEngineArgs(**async_kw)
+                    a_engine = _AsyncLLMEngine.from_engine_args(e_args)
+                    emb_tok_a, emb_mod_a, emb_dev_a = _load_emb_model()
+                    t_m3 = time.perf_counter()
+                    print(
+                        f"[{mode}] AsyncLLMEngine continuous streaming READY | in_flight={in_flight} | "
+                        f"max_model_len={max_mlen} | emb_dev={emb_dev_a} | todo={len(todo_items)} (skip={n_m3_skip})",
+                        flush=True,
+                    )
+                    idx_iter = iter(enumerate(todo_items))
+                    buf_lock = _asyncio.Lock()
+                    embed_lock = _asyncio.Lock()
+                    done_buf: List[Tuple[str, Path, str]] = []
+                    loop = _asyncio.get_running_loop()
                     try:
-                        import tarfile as _tf_sync
-                        sdir_p = Path(sync_dir_env)
-                        sdir_p.mkdir(parents=True, exist_ok=True)
-                        t_dst = sdir_p / f"{out_dir.name}.tar"
-                        t_tmp = sdir_p / f"{out_dir.name}.tar.tmp"
-                        with _tf_sync.open(t_tmp, "w") as tf_s:
-                            tf_s.add(out_dir, arcname=out_dir.name)
-                        os.replace(t_tmp, t_dst)
-                        last_synced_n = n_written
-                        print(f"[{mode}] Periodic Drive checkpoint synced ({n_written}/{len(matched)} -> {t_dst.name})", flush=True)
-                    except Exception as _se:
-                        print(f"[{mode}] WARN periodic sync skipped: {_se}", flush=True)
+                        with ThreadPoolExecutor(max_workers=prep_workers) as prep_pool:
+                            async def _worker() -> None:
+                                while True:
+                                    nxt = next(idx_iter, None)
+                                    if nxt is None:
+                                        return
+                                    idx_i, item_i = nxt
+                                    wid_i, spath_i, tbody_i, mm_i, n_imgs_i, has_aud_i = await loop.run_in_executor(
+                                        prep_pool, _load_one_m3_raw, item_i
+                                    )
+                                    prompt_i = _format_m3_prompt(tbody_i, n_imgs_i, has_aud_i)
+                                    req_obj_i: Dict[str, Any] = {"prompt": prompt_i}
+                                    if mm_i:
+                                        req_obj_i["multi_modal_data"] = mm_i
+                                    raw_txt = ""
+                                    async for ro in a_engine.generate(req_obj_i, sp, f"m3_{mode}_{idx_i}"):
+                                        if ro and ro.outputs:
+                                            raw_txt = ro.outputs[0].text
+                                    to_flush: Optional[List[Tuple[str, Path, str]]] = None
+                                    async with buf_lock:
+                                        done_buf.append((wid_i, spath_i, raw_txt))
+                                        if len(done_buf) >= vllm_bs:
+                                            to_flush = list(done_buf)
+                                            done_buf.clear()
+                                    if to_flush:
+                                        async with embed_lock:
+                                            await loop.run_in_executor(
+                                                None, _embed_and_write_outputs, to_flush, emb_tok_a, emb_mod_a, emb_dev_a
+                                            )
+
+                            n_w = min(in_flight, len(todo_items))
+                            await _asyncio.gather(*[_asyncio.create_task(_worker()) for _ in range(n_w)])
+                            if done_buf:
+                                async with embed_lock:
+                                    await loop.run_in_executor(
+                                        None, _embed_and_write_outputs, list(done_buf), emb_tok_a, emb_mod_a, emb_dev_a
+                                    )
+                                    done_buf.clear()
+                    finally:
+                        if hasattr(a_engine, "shutdown"):
+                            try:
+                                a_engine.shutdown()
+                            except Exception:
+                                pass
+
+                _asyncio.run(_run_async_m3_pipeline())
+                async_ok = True
+            except Exception as _ae:
+                print(f"[{mode}] WARN AsyncLLMEngine unavailable/failed ({_ae}); falling back to sync LLM.generate.", flush=True)
+
+        if not async_ok:
+            llm = LLM(**llm_kw)
+            emb_tok_s, emb_mod_s, emb_dev_s = _load_emb_model()
+            t_m3 = time.perf_counter()
+            chunks_m3: List[List[Tuple[Dict[str, Any], str, Path]]] = [
+                todo_items[i : i + vllm_bs] for i in range(0, len(todo_items), vllm_bs)
+            ]
+            with ThreadPoolExecutor(max_workers=prep_workers) as prep_pool:
+                next_futs = [prep_pool.submit(_load_one_m3_raw, it) for it in chunks_m3[0]] if chunks_m3 else []
+                for ci in range(len(chunks_m3)):
+                    cur_rows = [f.result() for f in next_futs]
+                    if ci + 1 < len(chunks_m3):
+                        next_futs = [prep_pool.submit(_load_one_m3_raw, it) for it in chunks_m3[ci + 1]]
+                    else:
+                        next_futs = []
+                    pending_meta_c: List[Tuple[str, Path]] = []
+                    pending_reqs_c: List[Dict[str, Any]] = []
+                    for wid_i, spath_i, tbody_i, mm_i, n_imgs_i, has_aud_i in cur_rows:
+                        prompt_i = _format_m3_prompt(tbody_i, n_imgs_i, has_aud_i)
+                        req_obj_i = {"prompt": prompt_i}
+                        if mm_i:
+                            req_obj_i["multi_modal_data"] = mm_i
+                        pending_meta_c.append((wid_i, spath_i))
+                        pending_reqs_c.append(req_obj_i)
+                    gen_outs = llm.generate(pending_reqs_c, sp)
+                    rows_out_s: List[Tuple[str, Path, str]] = []
+                    for (wid_i, spath_i), g_item in zip(pending_meta_c, gen_outs):
+                        raw_txt = g_item.outputs[0].text if (g_item and g_item.outputs) else ""
+                        rows_out_s.append((wid_i, spath_i, raw_txt))
+                    _embed_and_write_outputs(rows_out_s, emb_tok_s, emb_mod_s, emb_dev_s)
         return {"n_written": n_written, "n_skipped": n_m3_skip, "n_json_ok": n_json_ok, "cot_slot": slot_key}
 
     try:
