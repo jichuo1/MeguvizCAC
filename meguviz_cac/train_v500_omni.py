@@ -1296,8 +1296,9 @@ def _compute_omni_loss_v500(
                 rc[:, :, ki] = ((t_vec + hk) <= m_t).float().unsqueeze(0)
             eff_cm = (cm_sel * rc * (1.0 - ignore[:, :m_t].clamp(0.0, 1.0)).unsqueeze(-1)).clamp(0.0, 1.0)
             if bool((eff_cm > 0.5).any()):
-                p_evt = (1.0 - torch.exp(-sp[:, :m_t, : len(horizons)].clamp_min(0.0))).clamp(1e-6, 1.0 - 1e-6)
-                per_el = F.binary_cross_entropy(p_evt, sy_sel.clamp(0.0, 1.0), reduction="none")
+                with torch.amp.autocast(device_type=dev.type, enabled=False):
+                    p_evt = (1.0 - torch.exp(-sp[:, :m_t, : len(horizons)].float().clamp_min(0.0))).clamp(1e-6, 1.0 - 1e-6)
+                    per_el = F.binary_cross_entropy(p_evt, sy_sel.float().clamp(0.0, 1.0), reduction="none")
                 l_surv = (per_el * eff_cm).sum() / eff_cm.sum().clamp_min(1.0)
 
     # CBM-14 multi-label supervision (respecting `cbm14_mask`)
