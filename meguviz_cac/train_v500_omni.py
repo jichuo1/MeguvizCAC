@@ -1790,6 +1790,10 @@ def _eval_omni_fit_sel(
     model: MeguvizOmniV500Model,
     batches: Sequence[Mapping[str, torch.Tensor]],
     device: torch.device,
+    *,
+    mel_ext: Optional[GpuLogMelSpecAugExtractorV500] = None,
+    amp_dtype: torch.dtype = torch.float32,
+    use_amp: bool = False,
 ) -> float:
     was_train = model.training
     model.eval()
@@ -1797,8 +1801,11 @@ def _eval_omni_fit_sel(
     n_b = 0
     for b in batches:
         wb = _move_omni_batch_for_model(b, device)
-        out = model.forward_omni(wb, is_live=False)
-        loss, _ = _compute_omni_loss_v500(out, wb, pauc_w=0.0)
+        if "mel" not in wb and mel_ext is not None:
+            wb["mel"] = _mel_from_omni_batch(b, mel_ext, device, stage="eval", training=False)
+        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+            out = model.forward_omni(wb, is_live=False)
+            loss, _ = _compute_omni_loss_v500(out, wb, pauc_w=0.0)
         loss_acc += float(loss.item())
         n_b += 1
     if was_train:
@@ -2691,7 +2698,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
                     print(f"[m3a-omni] step {s}/{n_steps} | loss={float(loss.detach().item()):.4f} | best_sel={m3a_best_sel:.4f} | {sps:.2f} st/s | ETA={eta_m:.1f}m | vram={vram:.2f}G", flush=True)
                 if s >= min_save_step and (s % eval_every == 0 or s == n_steps):
-                    cur_o_sel = _eval_omni_fit_sel(model, o_cal_eval, device)
+                    cur_o_sel = _eval_omni_fit_sel(model, o_cal_eval, device, mel_ext=mel_ext, amp_dtype=amp_dtype, use_amp=use_amp)
                     if cur_o_sel > m3a_best_sel:
                         m3a_best_sel = cur_o_sel
                         m3a_best_step = s
@@ -2728,7 +2735,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             opt, _ = build_decay_aware_optimizer_v500(model, peak_lr=args.lr * 0.25, weight_decay=0.01)
             qat_rep = _run_lardo_and_guarded_qat(
                 model, stage_name="m4a", prefix_scope=("b2_aud", "b3_omni_tmp", "b4_vis"),
-                eval_fn=lambda: _eval_omni_fit_sel(model, o_cal_eval, device),
+                eval_fn=lambda: _eval_omni_fit_sel(model, o_cal_eval, device, mel_ext=mel_ext, amp_dtype=amp_dtype, use_amp=use_amp),
                 step_fn=lambda _st: _omni_single_step(model, opt, o_train_cyc.next_batch(), mel_ext, device, amp_dtype, use_amp, scaler, gen),
                 qat_steps=n_qat, work_dir=work_dir,
             )
@@ -3163,7 +3170,8 @@ def _text_single_step(
         )
         loss, _ = _compute_text_loss_v500(out, tb, pauc_w=0.0, e1_w=0.0)
     (scaler.scale(loss) if scaler else loss).backward()
-    return _optimizer_step_with_guards(model, opt, scaler=scaler)
+    _optimizer_step_with_guards(model, opt, scaler=scaler)
+    return float(loss.detach().item())
 
 
 def _omni_single_step(
@@ -3184,7 +3192,8 @@ def _omni_single_step(
         out = model.forward_omni(wb, is_live=False)
         loss, _ = _compute_omni_loss_v500(out, wb, pauc_w=0.0)
     (scaler.scale(loss) if scaler else loss).backward()
-    return _optimizer_step_with_guards(model, opt, scaler=scaler)
+    _optimizer_step_with_guards(model, opt, scaler=scaler)
+    return float(loss.detach().item())
 
 
 def build_argparser() -> argparse.ArgumentParser:

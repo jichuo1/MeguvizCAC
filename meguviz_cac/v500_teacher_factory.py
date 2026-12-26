@@ -3116,7 +3116,7 @@ def _execute_offline_mode_shards(
             "model": str(mdir),
             "tensor_parallel_size": 1,
             "max_model_len": 8192 if float(hw["m3_qwen35"]["free_kv_gib"]) >= 32.0 else 4096,
-            "enable_prefix_caching": False,
+            "enable_prefix_caching": True,
             "trust_remote_code": False,
             "gpu_memory_utilization": float(os.environ.get("V500_VLLM_GPU_UTIL", "0.80")),
             "limit_mm_per_prompt": mm_limits,
@@ -3130,6 +3130,13 @@ def _execute_offline_mode_shards(
         llm = LLM(**llm_kw)
         emb_tok = _HFAutoTokenizer.from_pretrained(eff_emb_dir, local_files_only=True)
         emb_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        if emb_dev.type == "cuda":
+            try:
+                free_b, _tot_b = torch.cuda.mem_get_info(emb_dev)
+                if free_b < 4 * (1024 ** 3):
+                    emb_dev = torch.device("cpu")
+            except Exception:
+                pass
         try:
             emb_mod = _HFAutoModel.from_pretrained(
                 eff_emb_dir, local_files_only=True,
@@ -3139,7 +3146,7 @@ def _execute_offline_mode_shards(
             emb_dev = torch.device("cpu")
             emb_mod = _HFAutoModel.from_pretrained(eff_emb_dir, local_files_only=True, dtype=torch.float32).to(emb_dev).eval()
 
-        sp = SamplingParams(temperature=0.0, max_tokens=256)
+        sp = SamplingParams(temperature=0.0, max_tokens=max(64, int(os.environ.get("V500_M3_MAX_TOKENS", "192"))))
         cbm_schema_str = ",".join(CBM_V5_14D)
         vllm_bs = max(1, int(os.environ.get("V500_VLLM_BATCH", "96")))
         prep_workers = max(2, int(os.environ.get("V500_M3_PREP_WORKERS", "16")))
@@ -3260,6 +3267,9 @@ def _execute_offline_mode_shards(
                 )
                 n_written += 1
 
+        sync_dir_env = os.environ.get("V500_M3_SYNC_DIR", "").strip()
+        sync_every = max(500, int(os.environ.get("V500_M3_SYNC_EVERY", "2500")))
+        last_synced_n = n_written
         # Double-buffered 16-thread MM decode overlapped with continuous-batching vLLM GPU inference!
         with ThreadPoolExecutor(max_workers=prep_workers) as prep_pool:
             next_futs = [prep_pool.submit(_load_one_m3_raw, it) for it in chunks_m3[0]] if chunks_m3 else []
@@ -3281,6 +3291,20 @@ def _execute_offline_mode_shards(
                     f"| {rate:.2f} vid/s | ETA={rem_m:.1f}m",
                     flush=True,
                 )
+                if sync_dir_env and (n_written - last_synced_n) >= sync_every:
+                    try:
+                        import tarfile as _tf_sync
+                        sdir_p = Path(sync_dir_env)
+                        sdir_p.mkdir(parents=True, exist_ok=True)
+                        t_dst = sdir_p / f"{out_dir.name}.tar"
+                        t_tmp = sdir_p / f"{out_dir.name}.tar.tmp"
+                        with _tf_sync.open(t_tmp, "w") as tf_s:
+                            tf_s.add(out_dir, arcname=out_dir.name)
+                        os.replace(t_tmp, t_dst)
+                        last_synced_n = n_written
+                        print(f"[{mode}] Periodic Drive checkpoint synced ({n_written}/{len(matched)} -> {t_dst.name})", flush=True)
+                    except Exception as _se:
+                        print(f"[{mode}] WARN periodic sync skipped: {_se}", flush=True)
         return {"n_written": n_written, "n_skipped": n_m3_skip, "n_json_ok": n_json_ok, "cot_slot": slot_key}
 
     try:
