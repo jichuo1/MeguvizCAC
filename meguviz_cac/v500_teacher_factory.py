@@ -3105,15 +3105,22 @@ def _execute_offline_mode_shards(
             m3_proc = _HFAutoTokenizer.from_pretrained(str(mdir), local_files_only=True, trust_remote_code=False)
 
         # Initialize vLLM engine FIRST with reserved headroom for Qwen3-Embedding-0.6B (~1.5 GiB)
-        llm = LLM(
-            model=str(mdir),
-            tensor_parallel_size=1,
-            max_model_len=8192 if float(hw["m3_qwen35"]["free_kv_gib"]) >= 32.0 else 4096,
-            enable_prefix_caching=False,
-            trust_remote_code=False,
-            gpu_memory_utilization=float(os.environ.get("V500_VLLM_GPU_UTIL", "0.80")),
-            limit_mm_per_prompt=mm_limits,
-        )
+        llm_kw: Dict[str, Any] = {
+            "model": str(mdir),
+            "tensor_parallel_size": 1,
+            "max_model_len": 8192 if float(hw["m3_qwen35"]["free_kv_gib"]) >= 32.0 else 4096,
+            "enable_prefix_caching": False,
+            "trust_remote_code": False,
+            "gpu_memory_utilization": float(os.environ.get("V500_VLLM_GPU_UTIL", "0.80")),
+            "limit_mm_per_prompt": mm_limits,
+        }
+        attn_be = os.environ.get("V500_VLLM_ATTN_BACKEND", "").strip()
+        mm_attn_be = os.environ.get("V500_VLLM_MM_ATTN_BACKEND", "").strip()
+        if attn_be:
+            llm_kw["attention_backend"] = attn_be
+        if mm_attn_be:
+            llm_kw["mm_encoder_attn_backend"] = mm_attn_be
+        llm = LLM(**llm_kw)
         emb_tok = _HFAutoTokenizer.from_pretrained(eff_emb_dir, local_files_only=True)
         emb_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         try:
