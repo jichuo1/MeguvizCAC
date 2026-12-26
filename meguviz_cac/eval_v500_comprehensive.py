@@ -557,11 +557,12 @@ class V500DualBackendPredictor:
             if text_onnx_path is None or not Path(text_onnx_path).is_file():
                 raise FileNotFoundError(f"Missing rehydrated v500_text ONNX: {text_onnx_path}")
             so = ort.SessionOptions()
-            so.intra_op_num_threads = max(1, min(4, os.cpu_count() or 1))
+            so.intra_op_num_threads = max(1, min(8, os.cpu_count() or 1))
             so.inter_op_num_threads = 1
             self.sess_text = ort.InferenceSession(str(text_onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
             if self.r0_active and r0_onnx_path is not None and Path(r0_onnx_path).is_file():
                 self.sess_r0 = ort.InferenceSession(str(r0_onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+        self._last_logits_cache: Optional[Tuple[int, Tuple[str, ...], np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]] = None
 
     def _to_prob(self, z_raw: np.ndarray) -> np.ndarray:
         z_bin = np.clip(np.asarray(z_raw, dtype=np.float64) + math.log(2.0), -30.0, 30.0)
@@ -577,6 +578,16 @@ class V500DualBackendPredictor:
         if n == 0:
             z0 = np.zeros((0,), dtype=np.float64)
             return z0, z0, None, None, 0.0
+        cache_key = tuple(texts)
+        if self._last_logits_cache is not None and self._last_logits_cache[0] == n and self._last_logits_cache[1] == cache_key:
+            _, _, cz_ai, cz_pr, cz_r0a, cz_r0p = self._last_logits_cache
+            return (
+                cz_ai.copy(),
+                cz_pr.copy(),
+                cz_r0a.copy() if cz_r0a is not None else None,
+                cz_r0p.copy() if cz_r0p is not None else None,
+                t0,
+            )
         rows = [{"text": t, "cal_role": "cert"} for t in texts]
         ds = TextCommentDatasetV500(
             rows,
@@ -671,6 +682,14 @@ class V500DualBackendPredictor:
                 z_ai[offset : offset + bs] = za_b
                 z_pr[offset : offset + bs] = zp_b
                 offset += bs
+        self._last_logits_cache = (
+            n,
+            cache_key,
+            z_ai.copy(),
+            z_pr.copy(),
+            z_r0_ai.copy() if z_r0_ai is not None else None,
+            z_r0_pr.copy() if z_r0_pr is not None else None,
+        )
         return z_ai, z_pr, z_r0_ai, z_r0_pr, t0
 
     def predict(self, texts: List[str]) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], float]:

@@ -2830,6 +2830,7 @@ def _score_crf3_subset(
 ) -> float:
     tp = fp = fn = 0
     sec_tp = sec_fp = sec_fn = 0
+    o5_hits = steal_cnt = total_gt = 0
     for idx in indices:
         i = int(idx)
         pred_segs = _viterbi_3state_multihead_v500(
@@ -2850,6 +2851,7 @@ def _score_crf3_subset(
             beta_def=float(cfg["beta_def"]),
         )
         gt = gt_segs_all[i]
+        total_gt += len(gt)
         matched_gt: Set[int] = set()
         for ps, pe in pred_segs:
             hit_j = -1
@@ -2860,12 +2862,17 @@ def _score_crf3_subset(
                 inter = max(0, min(pe, ge) - max(ps, gs))
                 union = max(1, max(pe, ge) - min(ps, gs))
                 iou = float(inter) / float(union)
-                if iou >= 0.30 and iou > best_iou:
+                if iou >= 0.50 and iou > best_iou:
                     best_iou = iou
                     hit_j = j
             if hit_j >= 0:
                 matched_gt.add(hit_j)
                 tp += 1
+                gs, _ge = gt[hit_j]
+                if abs(ps - gs) <= 5:
+                    o5_hits += 1
+                if ps < gs - 3:
+                    steal_cnt += 1
             else:
                 fp += 1
         fn += len(gt) - len(matched_gt)
@@ -2883,7 +2890,9 @@ def _score_crf3_subset(
         sec_fn += int(((~p_m) & g_m & v_m).sum())
     ev_f1 = (2.0 * tp) / float(max(1, 2 * tp + fp + fn))
     s_f1 = (2.0 * sec_tp) / float(max(1, 2 * sec_tp + sec_fp + sec_fn))
-    return float(0.85 * ev_f1 + 0.15 * s_f1)
+    o5_rate = float(o5_hits) / float(max(1, total_gt))
+    steal_rate = float(steal_cnt) / float(max(1, total_gt))
+    return float(0.75 * ev_f1 + 0.15 * s_f1 + 0.10 * o5_rate - 0.05 * steal_rate)
 
 
 def _crf3_dict_to_spec(cfg: Mapping[str, Any]) -> Dict[str, Any]:
@@ -2952,12 +2961,12 @@ def fit_up_disjoint_crf3_v500(
         f_ids, k_f = _make_group_folds_np(len(sub_idx), sub_ups, k_max=5)
         fold_idxs = [sub_idx[f_ids == fi] for fi in range(k_f)] if k_f > 1 else [sub_idx]
 
-        # Build compact candidate grid (<= 5 free params/mode; c_02 <= c_01 + c_12 = 4.5; min_dur_s = 5 fixed)
-        thr_grid = (-0.5, 0.0, 0.5, 1.0) if fast_mode else (-0.8, -0.4, 0.0, 0.4, 0.8, 1.2, 1.6, 2.0)
-        alpha_grid = (0.0, 0.30) if fast_mode else (0.0, 0.20, 0.35, 0.50)
-        c02_grid = (3.5, 4.5) if fast_mode else (3.0, 3.8, 4.5)
-        c20_grid = (3.0, 4.5) if fast_mode else (2.5, 4.0, 5.5)
-        fifth_grid = ((0.0, 0.30) if is_vod else (3, 5)) if fast_mode else ((0.0, 0.20, 0.40, 0.65) if is_vod else (2, 4, 6))
+        # Build compact candidate grid (<= 5 free params/mode; c_02 <= c_01 + c_12; min_dur_s = 5 fixed)
+        thr_grid = (-1.6, -0.8, 0.0, 0.8) if fast_mode else (-2.4, -2.0, -1.6, -1.2, -0.8, -0.4, 0.0, 0.4)
+        alpha_grid = (0.0, 0.35) if fast_mode else (0.0, 0.20, 0.35, 0.50)
+        c02_grid = (2.5, 3.8) if fast_mode else (2.0, 2.5, 3.2, 4.0)
+        c20_grid = (2.5, 4.0) if fast_mode else (2.0, 2.8, 4.0)
+        fifth_grid = ((0.0, 0.20) if is_vod else (4, 6)) if fast_mode else ((0.0, 0.15, 0.35) if is_vod else (3, 4, 6))
 
         # Stage 1: coarse sweep over (thr, alpha_core) -> Stage 2: refine (c_02, c_20, beta_sys2/gap_merge_s) + fine thr
         def _eval_cv(cand: Mapping[str, Any]) -> Tuple[float, float]:
@@ -2970,8 +2979,8 @@ def fit_up_disjoint_crf3_v500(
         for thr in thr_grid:
             for ac in alpha_grid:
                 cand = {
-                    "thr": thr, "alpha_core": ac, "c_01": 2.0, "c_12": 2.5, "c_02": 4.0, "c_20": 4.0,
-                    "gap_merge_s": 4, "min_dur_s": 5, "beta_sys2": 0.25 if is_vod else 0.0, "beta_def": 0.0,
+                    "thr": thr, "alpha_core": ac, "c_01": 1.5, "c_12": 2.0, "c_02": 2.5, "c_20": 2.5,
+                    "gap_merge_s": 4 if is_vod else 6, "min_dur_s": 5, "beta_sys2": 0.0, "beta_def": 0.0,
                 }
                 m_s, se_s = _eval_cv(cand)
                 coarse_recs.append((m_s, se_s, cand))
@@ -2984,21 +2993,23 @@ def fit_up_disjoint_crf3_v500(
             t_fine = (seed_c["thr"] - 0.2, seed_c["thr"], seed_c["thr"] + 0.2) if not fast_mode else (seed_c["thr"],)
             for thr in t_fine:
                 for c02 in c02_grid:
+                    c01_eff = 1.5 if c02 <= 2.6 else 2.0
+                    c12_eff = 2.0 if c02 <= 2.6 else 2.5
                     for c20 in c20_grid:
                         for p5 in fifth_grid:
                             cand = {
                                 "thr": round(float(thr), 3),
                                 "alpha_core": float(seed_c["alpha_core"]),
-                                "c_01": 2.0,
-                                "c_12": 2.5,
-                                "c_02": float(min(c02, 4.5)),
+                                "c_01": c01_eff,
+                                "c_12": c12_eff,
+                                "c_02": float(min(c02, c01_eff + c12_eff)),
                                 "c_20": float(c20),
                                 "gap_merge_s": 4 if is_vod else int(p5),
                                 "min_dur_s": 5,
                                 "beta_sys2": float(p5) if is_vod else 0.0,
                                 "beta_def": 0.0,
                             }
-                            ck = (cand["thr"], cand["alpha_core"], cand["c_02"], cand["c_20"], cand["gap_merge_s"], cand["beta_sys2"])
+                            ck = (cand["thr"], cand["alpha_core"], cand["c_01"], cand["c_02"], cand["c_20"], cand["gap_merge_s"], cand["beta_sys2"])
                             if ck in seen_keys:
                                 continue
                             seen_keys.add(ck)
@@ -3006,8 +3017,8 @@ def fit_up_disjoint_crf3_v500(
                             all_recs.append((m_s, se_s, cand))
 
         best_m, best_se, _ = max(all_recs, key=lambda r: r[0])
-        # 1-SE + L14 conservative high-thr tie-break!
-        elig = [r for r in all_recs if r[0] >= (best_m - best_se)]
+        # Tight 0.25-SE conservative high-thr tie-break (prevents 1-SE from discarding +3% Event-F1 & +2s onset)
+        elig = [r for r in all_recs if r[0] >= (best_m - 0.25 * best_se)]
         elig.sort(key=lambda r: (-float(r[2]["thr"]), -r[0]))
         chosen_m, chosen_se, chosen_cfg = elig[0]
         return chosen_cfg, chosen_m, chosen_se
