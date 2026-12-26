@@ -1056,24 +1056,32 @@ def _eval_text_cal_cert(
     is_q3_all: List[np.ndarray] = []
     raw_texts: List[str] = []
 
-    bs = 64
-    with torch.no_grad():
-        for st in range(0, len(ds), bs):
-            batch = collate_text_v500([ds[i] for i in range(st, min(len(ds), st + bs))])
-            out = model_cpu.forward_text(
-                batch["token_ids"].to(torch.int32),
-                batch["attn_mask"].to(torch.float32),
-                batch["eg_ids"].to(torch.int32),
-                batch["tok_side20"].to(torch.float32),
-            )
-            z_ai_all.append(out["z_ai"].detach().cpu().numpy().astype(np.float64).ravel())
-            z_pr_all.append(out["z_pr"].detach().cpu().numpy().astype(np.float64).ravel())
-            y_ai_all.append(batch["y_ai"].detach().cpu().numpy().astype(np.float64).ravel())
-            y_pr_all.append(batch["y_pr"].detach().cpu().numpy().astype(np.float64).ravel())
-            has_pr_all.append(batch["has_pr"].detach().cpu().numpy().astype(np.float64).ravel())
-            is_q3_all.append(batch["is_q3"].detach().cpu().numpy().astype(np.float64).ravel())
-            rt = batch.get("raw_text", [])
-            raw_texts.extend(str(x) for x in rt)
+    ev_dev = torch.device("cuda:0" if (torch.cuda.is_available() and len(ds) >= 64) else "cpu")
+    bs = 256 if ev_dev.type == "cuda" else 64
+    n_w = min(4, os.cpu_count() or 1) if (ev_dev.type == "cuda" and len(ds) >= 512) else 0
+    loader = torch.utils.data.DataLoader(
+        ds, batch_size=bs, shuffle=False, num_workers=n_w, collate_fn=collate_text_v500, pin_memory=(ev_dev.type == "cuda"),
+    )
+    model_cpu.to(ev_dev).eval()
+    try:
+        with torch.no_grad():
+            for batch in loader:
+                out = model_cpu.forward_text(
+                    batch["token_ids"].to(ev_dev, dtype=torch.int32),
+                    batch["attn_mask"].to(ev_dev, dtype=torch.float32),
+                    batch["eg_ids"].to(ev_dev, dtype=torch.int32),
+                    batch["tok_side20"].to(ev_dev, dtype=torch.float32),
+                )
+                z_ai_all.append(out["z_ai"].detach().cpu().numpy().astype(np.float64).ravel())
+                z_pr_all.append(out["z_pr"].detach().cpu().numpy().astype(np.float64).ravel())
+                y_ai_all.append(batch["y_ai"].detach().cpu().numpy().astype(np.float64).ravel())
+                y_pr_all.append(batch["y_pr"].detach().cpu().numpy().astype(np.float64).ravel())
+                has_pr_all.append(batch["has_pr"].detach().cpu().numpy().astype(np.float64).ravel())
+                is_q3_all.append(batch["is_q3"].detach().cpu().numpy().astype(np.float64).ravel())
+                rt = batch.get("raw_text", [])
+                raw_texts.extend(str(x) for x in rt)
+    finally:
+        model_cpu.to("cpu")
 
     z_ai = np.concatenate(z_ai_all)
     z_pr = np.concatenate(z_pr_all)
@@ -1131,10 +1139,10 @@ def _eval_text_cal_cert(
     }
 
 
-def _extract_valid_1hz(batch: Mapping[str, Any], t_len: int) -> np.ndarray:
+def _extract_valid_1hz(batch: Mapping[str, Any], t_len: int, idx: int = 0) -> np.ndarray:
     """Derive real 1 Hz non-pad validity mask from mel_mask or valid_samples (never leaks ignore_segments!)."""
     if "mel_mask" in batch:
-        mm = batch["mel_mask"][0].detach().cpu().numpy().astype(np.float32)
+        mm = batch["mel_mask"][idx].detach().cpu().numpy().astype(np.float32)
         n_full = min(t_len, mm.shape[0] // 100)
         val = np.zeros(t_len, dtype=bool)
         if n_full > 0:
@@ -1143,17 +1151,17 @@ def _extract_valid_1hz(batch: Mapping[str, Any], t_len: int) -> np.ndarray:
             val[:] = True
         return val
     if "valid_samples" in batch:
-        vs = int(batch["valid_samples"][0].item())
+        vs = int(batch["valid_samples"][idx].item())
         n_sec = max(1, min(t_len, vs // 16000))
         val = np.zeros(t_len, dtype=bool)
         val[:n_sec] = True
         return val
     val = np.ones(t_len, dtype=bool)
     if "promo_w" in batch:
-        pw = batch["promo_w"][0].detach().cpu().numpy()[:t_len]
+        pw = batch["promo_w"][idx].detach().cpu().numpy()[:t_len]
         if pw.size == t_len and bool((pw > 0.0).any()):
             if "sponsor_ignore_mask_1hz" in batch:
-                ign = (batch["sponsor_ignore_mask_1hz"][0].detach().cpu().numpy()[:t_len] > 0.5)
+                ign = (batch["sponsor_ignore_mask_1hz"][idx].detach().cpu().numpy()[:t_len] > 0.5)
                 val = (pw > 0.0) | ign
             else:
                 val = (pw > 0.0)
@@ -1201,70 +1209,65 @@ def _eval_video_cal_cert(
             engram_prime_mod=cfg.engram_prime_mod,
         )
 
-    def _run_pass(is_live_mode: bool) -> Dict[str, Any]:
-        scores_list: List[np.ndarray] = []
-        valid_list: List[np.ndarray] = []
-        pred_segs_list: List[List[Tuple[int, int]]] = []
-        tiers: List[int] = []
-        win_starts: List[float] = []
-        seg_starts: List[np.ndarray] = []
-        seg_ends: List[np.ndarray] = []
-        seg_valid: List[np.ndarray] = []
-        s_jitters: List[np.ndarray] = []
-        ignore_masks: List[np.ndarray] = []
-        mil_scores: List[float] = []
-        mil_scores_sys1: List[float] = []
-        sys2_deltas: List[float] = []
-        mil_labels: List[int] = []
-        cand_by_up: Dict[int, List[float]] = {}
+    def _empty_acc() -> Dict[str, Any]:
+        return {
+            "scores": [], "valid": [], "pred_segs": [], "tiers": [], "win_starts": [],
+            "seg_starts": [], "seg_ends": [], "seg_valid": [], "s_jitters": [], "ignore_masks": [],
+            "mil_scores": [], "mil_scores_sys1": [], "sys2_deltas": [], "mil_labels": [], "cand_by_up": {},
+        }
 
-        with torch.no_grad():
-            for idx in range(len(ds)):
-                batch = collate_omni_v500([ds[idx]])
-                out = model_cpu.forward_omni(batch, is_live=is_live_mode, run_sys2=(not is_live_mode))
-                sc = out["promo_logit_1hz"][0].detach().cpu().numpy().astype(np.float64)
-                t_len = int(sc.shape[0])
-                val = _extract_valid_1hz(batch, t_len)
-                if "sponsor_ignore_mask_1hz" in batch:
-                    ign = (batch["sponsor_ignore_mask_1hz"][0].detach().cpu().numpy()[:t_len] > 0.5)
-                else:
-                    ign = np.zeros(t_len, dtype=bool)
-                segs = viterbi_3state_decode_v500(sc, val, thr=float(thr_vid), min_dur_s=5)
-                scores_list.append(sc)
-                valid_list.append(val)
-                pred_segs_list.append(segs)
-                ignore_masks.append(ign)
-                tiers.append(int(batch["tier"][0].item()))
-                win_starts.append(float(batch["win_start"][0].item()))
-                seg_starts.append(batch["seg_starts_s"][0].detach().cpu().numpy().astype(np.float64))
-                seg_ends.append(batch["seg_ends_s"][0].detach().cpu().numpy().astype(np.float64))
-                seg_valid.append(batch["seg_valid"][0].detach().cpu().numpy().astype(np.float64))
-                s_jitters.append(batch["seg_sjits_s"][0].detach().cpu().numpy().astype(np.float64))
-                ms_sys1 = float(out["video_mil_logit"][0].item())
-                sys2_d = (
-                    float(out["z_sys2_delta"][0].reshape(-1)[0].item())
-                    if ((not is_live_mode) and ("z_sys2_delta" in out))
-                    else 0.0
-                )
-                ms = ms_sys1 + sys2_d
-                ml = int(batch["video_mil_y"][0].item() >= 0.5)
-                mil_scores.append(ms)
-                mil_scores_sys1.append(ms_sys1)
-                sys2_deltas.append(sys2_d)
-                mil_labels.append(ml)
-                up_id = int(batch["up_mid"][0].item())
-                cand_by_up.setdefault(up_id, []).append(float(ml == int(ms >= float(thr_vid))))
+    def _collect_batch(acc: Dict[str, Any], batch: Mapping[str, Any], out: Mapping[str, torch.Tensor], is_live_mode: bool) -> None:
+        sc_b = out["promo_logit_1hz"].detach().cpu().numpy().astype(np.float64)
+        mil_b = out["video_mil_logit"].detach().cpu().numpy().astype(np.float64)
+        s2_b = (
+            out["z_sys2_delta"].detach().cpu().numpy().astype(np.float64).reshape(-1)
+            if ((not is_live_mode) and ("z_sys2_delta" in out))
+            else None
+        )
+        b_sz = int(sc_b.shape[0])
+        for bi in range(b_sz):
+            sc = sc_b[bi]
+            t_len = int(sc.shape[0])
+            val = _extract_valid_1hz(batch, t_len, idx=bi)
+            if "sponsor_ignore_mask_1hz" in batch:
+                ign = (batch["sponsor_ignore_mask_1hz"][bi].detach().cpu().numpy()[:t_len] > 0.5)
+            else:
+                ign = np.zeros(t_len, dtype=bool)
+            segs = viterbi_3state_decode_v500(sc, val, thr=float(thr_vid), min_dur_s=5)
+            acc["scores"].append(sc)
+            acc["valid"].append(val)
+            acc["pred_segs"].append(segs)
+            acc["ignore_masks"].append(ign)
+            acc["tiers"].append(int(batch["tier"][bi].item()))
+            acc["win_starts"].append(float(batch["win_start"][bi].item()))
+            acc["seg_starts"].append(batch["seg_starts_s"][bi].detach().cpu().numpy().astype(np.float64))
+            acc["seg_ends"].append(batch["seg_ends_s"][bi].detach().cpu().numpy().astype(np.float64))
+            acc["seg_valid"].append(batch["seg_valid"][bi].detach().cpu().numpy().astype(np.float64))
+            acc["s_jitters"].append(batch["seg_sjits_s"][bi].detach().cpu().numpy().astype(np.float64))
+            ms_sys1 = float(mil_b[bi])
+            sys2_d = float(s2_b[bi]) if s2_b is not None else 0.0
+            ms = ms_sys1 + sys2_d
+            ml = int(batch["video_mil_y"][bi].item() >= 0.5)
+            acc["mil_scores"].append(ms)
+            acc["mil_scores_sys1"].append(ms_sys1)
+            acc["sys2_deltas"].append(sys2_d)
+            acc["mil_labels"].append(ml)
+            up_id = int(batch["up_mid"][bi].item())
+            acc["cand_by_up"].setdefault(up_id, []).append(float(ml == int(ms >= float(thr_vid))))
 
+    def _finalize_acc(acc: Dict[str, Any]) -> Dict[str, Any]:
         ev_rep = compute_event_f1_ttd_and_oog(
-            pred_segs_list, valid_list, tiers, win_starts, seg_starts, seg_ends, seg_valid,
-            ignore_masks=ignore_masks, iou_thr=0.5,
+            acc["pred_segs"], acc["valid"], acc["tiers"], acc["win_starts"],
+            acc["seg_starts"], acc["seg_ends"], acc["seg_valid"],
+            ignore_masks=acc["ignore_masks"], iou_thr=0.5,
         )
         on_rep = compute_onset_metrics(
-            scores_list, valid_list, tiers, win_starts, seg_starts, seg_ends, seg_valid, s_jitters, thr=float(thr_vid),
+            acc["scores"], acc["valid"], acc["tiers"], acc["win_starts"],
+            acc["seg_starts"], acc["seg_ends"], acc["seg_valid"], acc["s_jitters"], thr=float(thr_vid),
         )
-        vid_auroc, vid_ap = _auroc_pr_np(np.array(mil_labels, dtype=np.int32), np.array(mil_scores, dtype=np.float64))
-        vid_auroc_s1, vid_ap_s1 = _auroc_pr_np(np.array(mil_labels, dtype=np.int32), np.array(mil_scores_sys1, dtype=np.float64))
-        up_means = {u: float(np.mean(vs)) for u, vs in cand_by_up.items()}
+        vid_auroc, vid_ap = _auroc_pr_np(np.array(acc["mil_labels"], dtype=np.int32), np.array(acc["mil_scores"], dtype=np.float64))
+        vid_auroc_s1, vid_ap_s1 = _auroc_pr_np(np.array(acc["mil_labels"], dtype=np.int32), np.array(acc["mil_scores_sys1"], dtype=np.float64))
+        up_means = {u: float(np.mean(vs)) for u, vs in acc["cand_by_up"].items()}
         if ref_by_up is not None and len(up_means) >= 2:
             common = {u: float(ref_by_up[u]) for u in up_means if u in ref_by_up}
             bs_rep: Dict[str, Any] = (
@@ -1288,12 +1291,35 @@ def _eval_video_cal_cert(
             "video_ap": round(vid_ap, 6) if math.isfinite(vid_ap) else None,
             "video_auroc_sys1": round(vid_auroc_s1, 6) if math.isfinite(vid_auroc_s1) else None,
             "video_ap_sys1": round(vid_ap_s1, 6) if math.isfinite(vid_ap_s1) else None,
-            "sys2_delta_mean": round(float(np.mean(sys2_deltas)), 6) if sys2_deltas else 0.0,
+            "sys2_delta_mean": round(float(np.mean(acc["sys2_deltas"])), 6) if acc["sys2_deltas"] else 0.0,
             "up_bootstrap": {k: (v if not isinstance(v, float) or math.isfinite(v) else None) for k, v in bs_rep.items()},
         }
 
-    live_rep = _run_pass(is_live_mode=True)
-    vod_rep = _run_pass(is_live_mode=False)
+    ev_dev = torch.device("cuda:0" if (torch.cuda.is_available() and len(ds) >= 8 and _ds_override is None) else "cpu")
+    acc_live = _empty_acc()
+    acc_vod = _empty_acc()
+    if ev_dev.type == "cuda":
+        n_w = min(10, os.cpu_count() or 4) if len(ds) >= 32 else 0
+        v_loader: Any = torch.utils.data.DataLoader(
+            ds, batch_size=24, shuffle=False, num_workers=n_w, collate_fn=collate_omni_v500, pin_memory=True,
+        )
+    else:
+        v_loader = [collate_omni_v500([ds[i]]) for i in range(len(ds))]
+
+    model_cpu.to(ev_dev).eval()
+    try:
+        with torch.no_grad():
+            for batch in v_loader:
+                b_dev = {k: (v.to(ev_dev, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+                out_l = model_cpu.forward_omni(b_dev, is_live=True, run_sys2=False)
+                out_v = model_cpu.forward_omni(b_dev, is_live=False, run_sys2=True)
+                _collect_batch(acc_live, batch, out_l, is_live_mode=True)
+                _collect_batch(acc_vod, batch, out_v, is_live_mode=False)
+    finally:
+        model_cpu.to("cpu")
+
+    live_rep = _finalize_acc(acc_live)
+    vod_rep = _finalize_acc(acc_vod)
     out_rep = {
         "split_keys": split_keys,
         "n_eval_videos": int(len(ds)),
