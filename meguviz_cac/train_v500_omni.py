@@ -6527,6 +6527,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             for n, p in model.named_parameters():
                 if n.startswith("b0_r0.r0.") or ".lora_" in n:
                     p.requires_grad_(False)
+            m1_master_p = work_dir / "m1_fp16_master.pt"
+            resumed_m1_master = bool(
+                getattr(args, "resume_m1_master", False)
+                and (not args.smoke_test)
+                and m1_master_p.is_file()
+            )
             # Standalone local `train_aux_sub8` head (NEVER attached to model -> 0 shipped bytes, 0 G56 params!)
             sub8_head = nn.Linear(cfg.dim, 8).to(device)
             # 3-Tier LR: word_emb_a 0.15x, fresh heads/sidecar 3.0x, warm trunk & warm Peak engram 1.0x
@@ -6595,7 +6601,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             l28_canaries: Dict[str, Any] = {}
             t_m1 = time.perf_counter()
             log_every = max(1, min(50, n_steps // 10))
-            for s in range(1, n_steps + 1):
+            m1_loop_steps = 0 if resumed_m1_master else n_steps
+            for s in range(1, m1_loop_steps + 1):
                 is_m1_log = (s == 1 or s % log_every == 0 or s == n_steps)
                 tr_ratio = {"trunk": 0.10, "head": 1.0} if (head_warm_steps > 0 and s <= head_warm_steps) else None
                 _set_optimizer_lr_ratio(opt, wsd_m1.lr_at(s) / max(args.lr, 1e-12), tag_ratios=tr_ratio)
@@ -6682,40 +6689,61 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         )
             del m1_l2sp
 
-            # Select m1a anchor among best / tail / EMA on `cal_fit`
-            m1a_cands: Dict[str, Dict[str, torch.Tensor]] = {}
-            m1a_tail_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            m1a_cands["m1a_tail"] = m1a_tail_sd
-            if 0 in snap_pool.valid_indices():
-                snap_pool.restore_from(0, model)
-                m1a_cands["m1a_best"] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            if ema_sd_cpu is not None:
-                ema_full = {k: (ema_sd_cpu[k].to(dtype=v.dtype) if k in ema_sd_cpu else v.clone()) for k, v in m1a_tail_sd.items()}
-                m1a_cands["m1a_ema"] = ema_full
-            anchor_name = "m1a_tail"
-            anchor_sel = float("-inf")
-            anchor_sd = m1a_tail_sd
-            for cname, csd in m1a_cands.items():
-                model.load_state_dict({k: v.to(device) for k, v in csd.items()}, strict=True)
-                _invalidate_model_caches(model)
-                cs = float(_eval_text_fit_metrics(model, t_cal_eval, device)["composite"])
-                if cs > anchor_sel:
-                    anchor_sel = cs
-                    anchor_name = cname
-                    anchor_sd = csd
-            model.load_state_dict({k: v.to(device) for k, v in anchor_sd.items()}, strict=True)
-            _invalidate_model_caches(model)
-
-            # 100% 500K Teacher-Verified Full-Scan Mining + 3 Same-Basin Specialists + L36 Basin Gate + 5-Group Block-Soup!
             mining_rep: Dict[str, Any] = {"skipped": True}
             l36_rep: Dict[str, Any] = {}
-            soup_pool_sds: Dict[str, Dict[str, torch.Tensor]] = {anchor_name: anchor_sd}
-            if "m1a_ema" in m1a_cands and anchor_name != "m1a_ema":
-                soup_pool_sds["m1a_ema"] = m1a_cands["m1a_ema"]
-            run_specs = not bool(getattr(args, "skip_specialists", False))
-            spec_steps_cfg = 1 if args.smoke_test else max(0, int(getattr(args, "specialist_steps", 1200)))
-            m1a_sub8_sd = {k: v.detach().cpu().clone() for k, v in sub8_head.state_dict().items()}
-            if run_specs and spec_steps_cfg > 0:
+            soup_rep: Dict[str, Any] = {}
+            if resumed_m1_master:
+                ck_m1m = torch.load(str(m1_master_p), map_location="cpu", weights_only=True)
+                sd_m1m = ck_m1m.get("state_dict", ck_m1m) if isinstance(ck_m1m, dict) else ck_m1m
+                model.load_state_dict({k: v.to(device) for k, v in sd_m1m.items()}, strict=True)
+                _invalidate_model_caches(model)
+                meta_m1m = ck_m1m.get("meta", {}) if isinstance(ck_m1m, dict) else {}
+                best_sel = float(meta_m1m.get("pre_qat_fit_sel", float("-inf")))
+                mining_rep = {"resumed_from_m1_master": True}
+                soup_rep = {"resumed_from_m1_master": True, "pre_qat_fit_sel": best_sel}
+                del sub8_head
+                if ema_sd_cpu is not None:
+                    del ema_sd_cpu
+                print(f"[m1-text] RESUMED from saved 5-Group Block-Soup master {m1_master_p} (pre_qat_fit_sel={best_sel:.5f}) -> m1d guarded QAT", flush=True)
+                run_specs = False
+                spec_steps_cfg = 0
+                anchor_sd = {}
+                soup_pool_sds = {}
+                m1a_cands = {}
+                m1a_sub8_sd = {}
+            else:
+                # Select m1a anchor among best / tail / EMA on `cal_fit`
+                m1a_cands: Dict[str, Dict[str, torch.Tensor]] = {}
+                m1a_tail_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                m1a_cands["m1a_tail"] = m1a_tail_sd
+                if 0 in snap_pool.valid_indices():
+                    snap_pool.restore_from(0, model)
+                    m1a_cands["m1a_best"] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                if ema_sd_cpu is not None:
+                    ema_full = {k: (ema_sd_cpu[k].to(dtype=v.dtype) if k in ema_sd_cpu else v.clone()) for k, v in m1a_tail_sd.items()}
+                    m1a_cands["m1a_ema"] = ema_full
+                anchor_name = "m1a_tail"
+                anchor_sel = float("-inf")
+                anchor_sd = m1a_tail_sd
+                for cname, csd in m1a_cands.items():
+                    model.load_state_dict({k: v.to(device) for k, v in csd.items()}, strict=True)
+                    _invalidate_model_caches(model)
+                    cs = float(_eval_text_fit_metrics(model, t_cal_eval, device)["composite"])
+                    if cs > anchor_sel:
+                        anchor_sel = cs
+                        anchor_name = cname
+                        anchor_sd = csd
+                model.load_state_dict({k: v.to(device) for k, v in anchor_sd.items()}, strict=True)
+                _invalidate_model_caches(model)
+
+                # 100% 500K Teacher-Verified Full-Scan Mining + 3 Same-Basin Specialists + L36 Basin Gate + 5-Group Block-Soup!
+                soup_pool_sds: Dict[str, Dict[str, torch.Tensor]] = {anchor_name: anchor_sd}
+                if "m1a_ema" in m1a_cands and anchor_name != "m1a_ema":
+                    soup_pool_sds["m1a_ema"] = m1a_cands["m1a_ema"]
+                run_specs = not bool(getattr(args, "skip_specialists", False))
+                spec_steps_cfg = 1 if args.smoke_test else max(0, int(getattr(args, "specialist_steps", 1200)))
+                m1a_sub8_sd = {k: v.detach().cpu().clone() for k, v in sub8_head.state_dict().items()}
+            if (not resumed_m1_master) and run_specs and spec_steps_cfg > 0:
                 mined_w_map: Optional[Dict[str, np.ndarray]] = None
                 if (not args.smoke_test) and data_b.get("text_train_recs") and data_b.get("t_base_weights") is not None:
                     mined_w_map, mining_rep = _run_full_scan_hard_mining_v500(
@@ -6864,12 +6892,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         print(f"[m1:{sp_name}@{best_sp_step}] sel={sp_m['composite']:.5f} promo={sp_m['sel_promo']:.5f} L36={l36_chk}", flush=True)
 
             # Native 5-Group Orthogonal Block-Soup (`G4_Promo` FIRST -> F6===0!) -> pure FP16 `m1_fp16_master.pt`
-            soup_sd, soup_rep = _run_5group_block_soup_v500(
-                model, anchor_sd, soup_pool_sds, t_cal_eval, device, fast_smoke=bool(args.smoke_test),
-            )
-            del soup_pool_sds, m1a_cands, anchor_sd, sub8_head, m1a_sub8_sd
-            if ema_sd_cpu is not None:
-                del ema_sd_cpu
+            if not resumed_m1_master:
+                soup_sd, soup_rep = _run_5group_block_soup_v500(
+                    model, anchor_sd, soup_pool_sds, t_cal_eval, device, fast_smoke=bool(args.smoke_test),
+                )
+                del soup_pool_sds, m1a_cands, anchor_sd, sub8_head, m1a_sub8_sd
+                if ema_sd_cpu is not None:
+                    del ema_sd_cpu
+            else:
+                del soup_pool_sds, m1a_cands, anchor_sd, m1a_sub8_sd
 
             # Fixed L7/L13/L34 guarded QAT on Blocks {0, 1} using SSOT `eff_plan` (`opt2_v500_z5`) w/ full Q5 parity (`pauc_bank` + `t_cf_cyc`)!
             m1_qat_steps = 1 if args.smoke_test else max(int(n_qat), 600 if int(n_qat) == 400 else int(n_qat))
@@ -8800,6 +8831,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--cacbench-id-holdout", type=str, default="", help="Comma-separated ID-only CACBench v1/v2 pack_cert JSON paths (0 text reads)")
     ap.add_argument("--skip-feature-cache", action="store_true", help="Disable in-RAM CSR text pre-tokenization cache")
     ap.add_argument("--skip-specialists", action="store_true", help="Skip post-m1a full-scan mining & 3 same-basin specialists")
+    ap.add_argument("--resume-m1-master", action="store_true", help="Resume m1-text directly from existing work_dir/m1_fp16_master.pt into m1d guarded QAT + ZCA")
     ap.add_argument("--specialist-steps", type=int, default=1200, help="Steps per m1b/m1c same-basin specialist (default 1200)")
     ap.add_argument("--reset-tok-side-8-19", action="store_true", help="Explicitly zero tok_side_fc1[:, 8:20] on warm-start into m1-text")
     ap.add_argument("--reset-omni-lora", action="store_true", help="Re-initialize existing Omni-LoRA adapters cleanly at m3a-omni start")

@@ -1803,6 +1803,8 @@ class PreLnMmBertBackboneV500(nn.Module):
                 self.quant_mode = mod.quant_mode
                 self.qat_active = mod.qat_active
                 self.gs = mod.gs
+                self.any4_lut = getattr(mod, "any4_lut", None)
+                self._eff_weight = mod._eff_weight
                 self.base_frozen = False
                 self.lora_a = None
                 self.lora_b = None
