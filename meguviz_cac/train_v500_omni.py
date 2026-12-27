@@ -2182,6 +2182,50 @@ def _pairwise_rank_kd_v500(
     return (l_pair * pw).sum() / pw.sum().clamp_min(1.0)
 
 
+def _compute_extreme_tail_loss_v500(
+    z_ai: torch.Tensor,
+    y_pos_hard: torch.Tensor,
+    neg_clean_m: torch.Tensor,
+    has_bridge: torch.Tensor,
+    t_ai_4t: torch.Tensor,
+    *,
+    k_ext: int = 2,
+    margin: float = 3.1,
+) -> torch.Tensor:
+    """Zero-sync in-batch v3.2.0 Sovereign Extreme Top-K Hard-Human Tail Margin + Teacher Margin-KD + Clean-Human Cap."""
+    z_f = z_ai.float().clamp(-10.0, 10.0).reshape(-1)
+    t_f = t_ai_4t.float().clamp(-10.0, 10.0).reshape(-1)
+    pm = y_pos_hard.reshape(-1) > 0.5
+    nm = neg_clean_m.reshape(-1) > 0.5
+    hb = has_bridge.reshape(-1) > 0.5
+    n_tot = int(z_f.numel())
+    if n_tot < 2:
+        return z_ai.new_tensor(0.0)
+    k = max(1, min(int(k_ext), max(1, n_tot // 8)))
+    neg_score = torch.where(nm, z_f, z_f.new_full((), -1e4))
+    ext_idx = torch.topk(neg_score, k=k).indices
+    ext_ok = nm[ext_idx]
+    z_hu_ext = z_f[ext_idx]
+    t_hu_ext = t_f[ext_idx]
+    hb_h = hb[ext_idx] & ext_ok
+
+    pair_ok = pm[:, None] & ext_ok[None, :]
+    ds = (z_f[:, None] - z_hu_ext[None, :]).clamp(-10.0, 10.0)
+    l_sep = (F.softplus(float(margin) - ds) * pair_ok.float()).sum() / pair_ok.float().sum().clamp_min(1.0)
+
+    dt = (t_f[:, None] - t_hu_ext[None, :]).clamp(-10.0, 10.0)
+    tkd_ok = (pm & hb)[:, None] & hb_h[None, :] & (dt > 0.75)
+    dt_tgt = dt.clamp(0.75, 6.0)
+    l_tkd_mat = F.smooth_l1_loss(torch.minimum(ds, dt_tgt), dt_tgt, beta=1.0, reduction="none")
+    l_tkd = (l_tkd_mat * tkd_ok.float()).sum() / tkd_ok.float().sum().clamp_min(1.0)
+
+    v_clean_h = hb_h & (t_hu_ext < -0.5)
+    cap_vec = F.relu(z_hu_ext - t_hu_ext.clamp(-4.0, -0.5)).clamp(max=5.0) ** 2
+    l_cap = (cap_vec * v_clean_h.float()).sum() / v_clean_h.float().sum().clamp_min(1.0)
+
+    return 0.55 * l_sep + 0.30 * l_tkd + 0.15 * l_cap
+
+
 def _compute_text_loss_v500(
     out: Mapping[str, torch.Tensor],
     batch: Mapping[str, torch.Tensor],
@@ -2220,19 +2264,22 @@ def _compute_text_loss_v500(
     log_pp = F.log_softmax(lp_f, dim=-1)
     pa = log_pa.exp()
 
-    # 1. Primary AI 3-class loss (preserves true hard class-2 AI rows & fractional soft rows)
+    # 1. Primary AI 3-class loss (label_smoothing=0.01 on ALL hard rows; preserves true hard class-2 & fractional soft rows)
     l_ai_hard = F.cross_entropy(la_f, y_ai_cls, label_smoothing=0.01, reduction="none")
+    y_bin = ((y_ai > 0) | (y_ai_cls > 0)).float()
     if "y_ai_soft" in batch and batch["y_ai_soft"].ndim == 1 and batch["y_ai_soft"].shape[0] == y_ai.shape[0]:
         s_ai = batch["y_ai_soft"].to(dev, dtype=torch.float32, non_blocking=True).clamp(0.0, 1.0)
         p_t2 = is_soft_t2 * 0.5
         p_tgt_ai = torch.stack([(1.0 - s_ai).clamp_min(0.0), (s_ai * (1.0 - p_t2)).clamp_min(0.0), (s_ai * p_t2).clamp_min(0.0)], dim=-1)
         p_tgt_ai = p_tgt_ai / p_tgt_ai.sum(dim=-1, keepdim=True).clamp_min(1e-6)
         l_ai_soft = -(p_tgt_ai * log_pa).sum(dim=-1)
-        keep_hard_cls2 = (y_ai_cls == 2) & (is_soft_t2 < 0.5)
-        l_ai_vec = torch.where(keep_hard_cls2, l_ai_hard, l_ai_soft)
+        is_truly_soft = (is_soft_t2 > 0.5) | ((s_ai > 1e-4) & (s_ai < (1.0 - 1e-4)))
+        l_ai_vec = torch.where(is_truly_soft & (y_ai_cls != 2), l_ai_soft, l_ai_hard)
+        s_ai_ref = s_ai
     else:
         l_ai_vec = l_ai_hard
-    w_ai = sw * has_ai
+        s_ai_ref = y_bin
+    w_ai = sw * has_ai * (1.0 + 1.0 * is_q3)
     l_ai = (l_ai_vec * w_ai).sum() / w_ai.sum().clamp_min(1.0)
 
     # 2. Primary Promo 3-class loss (masked by `has_pr`, preserves hard class-2 & soft rows)
@@ -2252,30 +2299,36 @@ def _compute_text_loss_v500(
     w_pr = sw * has_pr
     l_pr = (l_pr_vec * w_pr).sum() / w_pr.sum().clamp_min(1.0)
 
-    # 3. 4-Teacher Evidential KD (`>=70%` external OOF, ZERO self-student PoE feedback!) + JSONL fallback
+    # 3. 4-Teacher Evidential KD (`T=1.5 * 2.25` + v3.2.0 one-way teacher-agreement gate, ZERO Q3 pullback & ZERO student PoE!)
     has_bridge = batch.get("has_bridge", torch.zeros_like(has_ai)).to(dev, dtype=torch.float32, non_blocking=True).clamp(0.0, 1.0)
     has_bridge_pr = batch.get("has_bridge_pr", has_bridge).to(dev, dtype=torch.float32, non_blocking=True).clamp(0.0, 1.0)
-    t_ai_4t = batch.get("t_ai_4t", torch.zeros_like(z_ai)).to(dev, dtype=torch.float32, non_blocking=True).clamp(-16.0, 16.0)
-    t_pr_4t = batch.get("t_pr_4t", torch.zeros_like(z_pr)).to(dev, dtype=torch.float32, non_blocking=True).clamp(-16.0, 16.0)
+    t_ai_4t = batch.get("t_ai_4t", torch.zeros_like(z_ai)).to(dev, dtype=torch.float32, non_blocking=True).clamp(-12.0, 12.0)
+    t_pr_4t = batch.get("t_pr_4t", torch.zeros_like(z_pr)).to(dev, dtype=torch.float32, non_blocking=True).clamp(-12.0, 12.0)
     ev_w_ai = _evidential_teacher_weight_v510(batch.get("t_ev_var_ai", torch.zeros_like(z_ai)).to(dev, non_blocking=True))
     ev_w_pr = _evidential_teacher_weight_v510(batch.get("t_ev_var_pr", torch.zeros_like(z_pr)).to(dev, non_blocking=True))
 
+    t_p_ai_1 = torch.sigmoid(t_ai_4t)
+    t_agrees_t0 = ((y_bin >= 0.5) & (t_ai_4t >= 0.0)) | ((y_bin < 0.5) & (t_ai_4t <= 0.0))
+    t_agrees_t2 = (t_p_ai_1 - s_ai_ref).abs() <= 0.18
+    t_valid_ai = torch.where(is_soft_t2 > 0.5, t_agrees_t2, t_agrees_t0).float() * has_bridge
+    t_bce_ai = F.binary_cross_entropy_with_logits(t_ai_4t, s_ai_ref, reduction="none")
+    s_bce_ai = F.binary_cross_entropy_with_logits(z_ai.detach(), s_ai_ref, reduction="none")
     # L1 ow_gate: NEVER let teachers pull Q3 human-promo rows upward into AI FP!
-    t_ai_eff = torch.where(is_q3 > 0.5, t_ai_4t.clamp(max=-1.5), t_ai_4t)
-    p_t4_ai = torch.sigmoid(t_ai_eff)
+    ow_gate_ai = torch.where(is_soft_t2 > 0.5, torch.ones_like(t_valid_ai), (t_bce_ai <= s_bce_ai + 0.35).float()) * t_valid_ai * (1.0 - is_q3)
+    p_t4_ai = torch.sigmoid(t_ai_4t / 1.5)
     ent_t4_ai = -(torch.special.xlogy(p_t4_ai, p_t4_ai.clamp_min(1e-7)) + torch.special.xlogy(1.0 - p_t4_ai, (1.0 - p_t4_ai).clamp_min(1e-7)))
-    kl_4t_ai = (F.binary_cross_entropy_with_logits(z_ai, p_t4_ai, reduction="none") - ent_t4_ai).clamp_min(0.0)
-    sl1_4t_ai = F.smooth_l1_loss(z_ai, t_ai_eff, beta=1.0, reduction="none")
-    w_4t_ai = has_bridge * has_ai * ev_w_ai * sw
-    l_kd_4t_ai = ((kl_4t_ai + 0.25 * sl1_4t_ai) * w_4t_ai).sum() / w_4t_ai.sum().clamp_min(1.0)
+    kl_4t_ai = (F.binary_cross_entropy_with_logits(z_ai / 1.5, p_t4_ai, reduction="none") - ent_t4_ai).clamp_min(0.0) * 2.25
+    sl1_4t_ai = F.smooth_l1_loss(z_ai, t_ai_4t.clamp(-8.0, 8.0), beta=1.0, reduction="none")
+    w_4t_ai = ow_gate_ai * has_ai * ev_w_ai * sw
+    l_kd_4t_ai = ((kl_4t_ai + 0.12 * sl1_4t_ai) * w_4t_ai).sum() / w_4t_ai.sum().clamp_min(1.0)
 
-    p_t4_pr = torch.sigmoid(t_pr_4t)
+    p_t4_pr = torch.sigmoid(t_pr_4t / 1.5)
     ent_t4_pr = -(torch.special.xlogy(p_t4_pr, p_t4_pr.clamp_min(1e-7)) + torch.special.xlogy(1.0 - p_t4_pr, (1.0 - p_t4_pr).clamp_min(1e-7)))
-    kl_4t_pr = (F.binary_cross_entropy_with_logits(z_pr, p_t4_pr, reduction="none") - ent_t4_pr).clamp_min(0.0)
-    sl1_4t_pr = F.smooth_l1_loss(z_pr, t_pr_4t, beta=1.0, reduction="none")
+    kl_4t_pr = (F.binary_cross_entropy_with_logits(z_pr / 1.5, p_t4_pr, reduction="none") - ent_t4_pr).clamp_min(0.0) * 2.25
+    sl1_4t_pr = F.smooth_l1_loss(z_pr, t_pr_4t.clamp(-8.0, 8.0), beta=1.0, reduction="none")
     w_4t_pr = has_bridge_pr * has_pr * ev_w_pr * sw
-    l_kd_4t_pr = ((kl_4t_pr + 0.25 * sl1_4t_pr) * w_4t_pr).sum() / w_4t_pr.sum().clamp_min(1.0)
-    l_kd_4t = l_kd_4t_ai + 0.55 * l_kd_4t_pr
+    l_kd_4t_pr = ((kl_4t_pr + 0.12 * sl1_4t_pr) * w_4t_pr).sum() / w_4t_pr.sum().clamp_min(1.0)
+    l_kd_4t = l_kd_4t_ai + 1.05 * l_kd_4t_pr
 
     # Fallback pure-teacher KL on rows without 4T NPZ bridge (separate AI/Promo bridge gates; NEVER student PoE!)
     l_st_fb = l_ai.new_tensor(0.0)
@@ -2300,37 +2353,64 @@ def _compute_text_loss_v500(
         w_s8 = hs8 * sw
         l_sub8_kd = (_fp32_xlogy_kl(p_s8, F.log_softmax(sub8_logits.float(), dim=-1)) * w_s8).sum() / w_s8.sum().clamp_min(1.0)
 
-    # 5. Strict `is_soft_t2 < 0.5` masked TopPush pAUC (in-batch + 16K bank) + Extreme Tail + Human Logit Cap
-    y_bin = ((y_ai > 0) | (y_ai_cls > 0)).float()
-    inelig_neg = (((y_bin < 0.5) & ((is_q3 > 0.5) | (is_hu < 0.5) | (has_ai < 0.5) | (is_soft_t2 > 0.5))) | (has_ai < 0.5)).float()
+    # 5. Strict `is_soft_t2 < 0.5` & teacher-verified clean-human TopPush pAUC + Q3 Barrier + In-Batch Extreme Tail + Logit-Norm Cap
+    mislabeled_hu_m = (y_bin < 0.5) & (has_bridge > 0.5) & (t_ai_4t > 1.0)
+    inelig_neg = (((y_bin < 0.5) & ((is_q3 > 0.5) | (is_hu < 0.5) | (has_ai < 0.5) | (is_soft_t2 > 0.5) | mislabeled_hu_m)) | (has_ai < 0.5)).float()
     y_pos_hard = y_bin * has_ai * (is_soft_t2 < 0.5).float()
+    hu_nonq3_m = (y_bin < 0.5) & (has_ai > 0.5) & (is_q3 < 0.5) & (is_hu > 0.5) & (is_soft_t2 < 0.5) & (~mislabeled_hu_m)
 
     w_pauc_batch = float(ov.get("pauc_batch_w", pauc_w))
-    w_pauc_bank = float(ov.get("pauc_bank_w", 0.24 if pauc_w > 0.0 else 0.0))
-    w_ext_tail = float(ov.get("ext_tail_w", 0.15 if pauc_w > 0.0 else 0.0))
-    w_hu_cap = float(ov.get("hu_cap_w", 0.06 if pauc_w > 0.0 else 0.0))
+    w_pauc_bank = float(ov.get("pauc_bank_w", 0.14 if pauc_w > 0.0 else 0.0))
+    w_ext_tail = float(ov.get("ext_tail_w", 0.16 if pauc_w > 0.0 else 0.0))
+    w_q3 = float(ov.get("q3_w", 0.55))
+    w_hu_tail = float(ov.get("hu_tail_w", 0.16 if pauc_w > 0.0 else 0.0))
+    w_hu_cap = float(ov.get("hu_cap_w", 0.10 if pauc_w > 0.0 else 0.0))
 
     l_pauc_batch = (
         _hu_nonq3_toppush_pauc(z_ai, y_pos_hard, inelig_neg, bank=None, margin=2.6, top_q=0.10, k_min=4, k_max=16, is_soft_t2=is_soft_t2)
         if w_pauc_batch > 0.0 else l_ai.new_tensor(0.0)
     )
     l_pauc_bank = (
-        _hu_nonq3_toppush_pauc(z_ai, y_pos_hard, inelig_neg, bank=pauc_bank, margin=2.6, top_q=0.02, k_min=8, k_max=64, bank_only=True, is_soft_t2=is_soft_t2)
+        _hu_nonq3_toppush_pauc(z_ai, y_pos_hard, inelig_neg, bank=pauc_bank, margin=2.2, top_q=0.02, k_min=16, k_max=64, bank_only=True, is_soft_t2=is_soft_t2)
         if (w_pauc_bank > 0.0 and pauc_bank is not None and pauc_bank.numel() > 0) else l_ai.new_tensor(0.0)
     )
     l_ext_tail = (
-        _hu_nonq3_toppush_pauc(z_ai, y_pos_hard, inelig_neg, bank=pauc_bank, margin=3.1, top_q=0.0, k_min=2, k_max=2, is_soft_t2=is_soft_t2)
+        _compute_extreme_tail_loss_v500(z_ai, y_pos_hard, hu_nonq3_m, has_bridge, t_ai_4t, k_ext=2, margin=3.1)
         if w_ext_tail > 0.0 else l_ai.new_tensor(0.0)
     )
+    # v3.2.0 explicit Q3 human-promo negative-AI barrier (branchless, zero sync!)
+    la_q3c = z_ai.clamp(-6.0, 6.0)
+    q3_m = (is_q3 > 0.5) & (has_ai > 0.5)
+    l_q3 = (
+        ((0.65 * F.softplus(1.90 + la_q3c) + 0.25 * (F.relu(la_q3c + 0.90).clamp(max=2.5) ** 2)) * q3_m.float()).sum()
+        / q3_m.float().sum().clamp_min(1.0)
+    )
+    # v3.2.0 non-Q3 clean-human tail barrier (branchless top-30% softplus + top-10% extreme quadratic)
+    hu_lg_c = z_ai.clamp(-6.0, 8.0)
+    per_hu_all = torch.where(hu_nonq3_m, F.softplus(1.35 + hu_lg_c), z_ai.new_zeros(()))
+    ext_pen_all = torch.where(hu_nonq3_m, F.relu(hu_lg_c + 0.85).clamp(max=3.0) ** 2, z_ai.new_zeros(()))
+    n_b_tot = int(z_ai.numel())
+    k_top_hu = max(1, min(n_b_tot, max(3, int(round(n_b_tot * 0.16)))))
+    k_ext_hu = max(1, min(n_b_tot, max(3, int(round(n_b_tot * 0.06)))))
+    valid_hu_top = torch.topk(hu_nonq3_m.float(), k=k_top_hu).values.sum().clamp_min(1.0)
+    valid_hu_ext = torch.topk(hu_nonq3_m.float(), k=k_ext_hu).values.sum().clamp_min(1.0)
+    l_hu_tail = (
+        0.45 * (torch.topk(per_hu_all, k=k_top_hu).values.sum() / valid_hu_top)
+        + 0.65 * (torch.topk(ext_pen_all, k=k_ext_hu).values.sum() / valid_hu_ext)
+    )
     neg_hu_cap_m = (y_bin < 0.5) & (has_ai > 0.5) & (is_q3 < 0.5) & (is_hu > 0.5) & (is_soft_t2 < 0.5) & ((has_bridge < 0.5) | (t_ai_4t < -0.5))
-    l_hu_cap = (F.relu(z_ai - 1.0).square() * neg_hu_cap_m.float()).sum() / neg_hu_cap_m.float().sum().clamp_min(1.0)
+    l_hu_cap_neg = (F.relu(z_ai - 1.0).clamp(max=6.0).square() * neg_hu_cap_m.float()).sum() / neg_hu_cap_m.float().sum().clamp_min(1.0)
+    # Global logit-norm soft-cap (0 penalty inside [-6.5, +6.5], mathematically prevents +10 saturation wall!)
+    l_logit_norm = (F.relu(z_ai.abs() - 6.5).clamp(max=6.0).square() * has_ai).sum() / has_ai.sum().clamp_min(1.0)
+    l_logit_norm_pr = (F.relu(z_pr.abs() - 6.5).clamp(max=6.0).square() * has_pr).sum() / has_pr.sum().clamp_min(1.0)
+    l_hu_cap = l_hu_cap_neg + 0.40 * l_logit_norm + 0.15 * l_logit_norm_pr
 
     # 6. L1-compliant AI Pairwise Rank-KD (`pos_hard` vs top-K clean `hu_nonq3`, `dt > 0.50`, 0 Q3 pullback!)
     rkd_ai_pos = (y_bin > 0.5) & (has_ai > 0.5) & (is_soft_t2 < 0.5) & (has_bridge > 0.5)
-    rkd_ai_neg = (y_bin < 0.5) & (has_ai > 0.5) & (is_q3 < 0.5) & (is_hu > 0.5) & (is_soft_t2 < 0.5) & (has_bridge > 0.5)
+    rkd_ai_neg = (y_bin < 0.5) & (has_ai > 0.5) & (is_q3 < 0.5) & (is_hu > 0.5) & (is_soft_t2 < 0.5) & (has_bridge > 0.5) & (~mislabeled_hu_m)
     l_rank_kd = _pairwise_rank_kd_v500(z_ai, t_ai_4t, rkd_ai_pos, rkd_ai_neg, ev_w_ai, dt_min=0.50)
 
-    # 7. Promo Precision Shield (`0.28 * l_pr_pauc + 0.22 * l_pr_rkd + 0.08 * l_pr_hn_cap`)
+    # 7. Promo Precision Shield (`0.28 * l_pr_pauc + 0.22 * l_pr_rkd + 0.14 * l_pr_hn_cap`)
     y_pr_bin = ((y_promo_int > 0) | (y_pr_raw.float() > 0.5)).float()
     pr_inelig = (has_pr < 0.5).float()
     l_pr_pauc = _hu_nonq3_toppush_pauc(z_pr, y_pr_bin * has_pr, pr_inelig, bank=None, margin=2.5, top_q=0.10, k_min=4, k_max=16)
@@ -2338,7 +2418,7 @@ def _compute_text_loss_v500(
     rkd_pr_neg = (y_pr_bin < 0.5) & (has_pr > 0.5) & (has_bridge_pr > 0.5)
     l_pr_rkd = _pairwise_rank_kd_v500(z_pr, t_pr_4t, rkd_pr_pos, rkd_pr_neg, ev_w_pr, dt_min=0.60)
     pr_hn_m = (y_pr_bin < 0.5) & (has_pr > 0.5) & ((has_bridge_pr < 0.5) | (t_pr_4t < -0.5))
-    l_pr_hn_cap = (F.relu(z_pr - 0.8).square() * pr_hn_m.float()).sum() / pr_hn_m.float().sum().clamp_min(1.0)
+    l_pr_hn_cap = (F.relu(z_pr - 0.2).clamp(max=6.0).square() * pr_hn_m.float()).sum() / pr_hn_m.float().sum().clamp_min(1.0)
 
     # 8. Gold D2a + HAH + Clean-Human Span Supervision (`0.18 * l_span`) & Block-JEPA (`0.12 * l_blk_jepa`)
     l_span = l_ai.new_tensor(0.0)
@@ -2384,12 +2464,12 @@ def _compute_text_loss_v500(
             l_e1 = l_e1 + 0.5 * (_fp32_jsd_3c(pp_a, pb_pr).mean() + 0.15 * F.mse_loss(z_pr, e1_out["z_pr"].float().clamp(-14.0, 14.0)))
 
     w_pr_ce = float(ov.get("pr_w", 1.25))
-    w_kd_4t = float(ov.get("kd_4t_w", 0.55))
+    w_kd_4t = float(ov.get("kd_4t_w", 0.85))
     w_sub8 = float(ov.get("sub8_w", 0.08))
     w_rkd = float(ov.get("rank_kd_w", 0.24))
     w_pr_pauc = float(ov.get("pr_pauc_w", 0.28))
     w_pr_rkd = float(ov.get("pr_rkd_w", 0.22))
-    w_pr_hn = float(ov.get("pr_hn_cap_w", 0.08))
+    w_pr_hn = float(ov.get("pr_hn_cap_w", 0.14))
     w_span = float(ov.get("span_w", 0.18))
     w_jepa = float(ov.get("jepa_w", 0.12))
 
@@ -2402,6 +2482,8 @@ def _compute_text_loss_v500(
         + w_pauc_bank * l_pauc_bank
         + w_rkd * l_rank_kd
         + w_ext_tail * l_ext_tail
+        + w_q3 * l_q3
+        + w_hu_tail * l_hu_tail
         + w_hu_cap * l_hu_cap
         + w_pr_pauc * l_pr_pauc
         + w_pr_rkd * l_pr_rkd
@@ -2417,6 +2499,8 @@ def _compute_text_loss_v500(
         "l_ai": float(l_ai.detach().item()),
         "l_pr": float(l_pr.detach().item()),
         "l_kd_4t": float(l_kd_4t.detach().item()),
+        "l_q3": float(l_q3.detach().item()),
+        "l_hu_tail": float(l_hu_tail.detach().item()),
         "l_sub8": float(l_sub8_kd.detach().item()),
         "l_pauc": float(l_pauc_batch.detach().item()),
         "l_pauc_bank": float(l_pauc_bank.detach().item()),
@@ -3025,13 +3109,13 @@ def fit_plateau_3zone_calibrator(
     best_asym: Optional[Tuple[float, float, float, float, float, float]] = None
     best_obj = float("inf")
     best_stats = (float("inf"), 1.0, 1.0, 1.0)
-    # Widened Q10-safe asymmetric grid (prevents boundary slams across z0 in [-1, +5]!)
-    for w_lo in (0.25, 0.75, 1.40, 2.20, 3.20, 4.20):
+    # Widened Q10-safe asymmetric grid (keeps s_mid_lo=0.015 reachable for G71, caps w_lo<=2.0 to prevent flat shelves!)
+    for w_lo in (0.25, 0.65, 1.20, 2.00):
         for s_lo in (0.9, 1.6, 2.6, 4.0, 6.0):
-            for s_mid_lo in (0.015, 0.04, 0.10, 0.22, 0.45):
-                # Fast true-z_raw L9 pre-check on negative tail
+            for s_mid_lo in (0.015, 0.04, 0.10, 0.22, 0.45, 0.75):
+                # Fast true-z_raw L9 pre-check on negative tail (leave 1e-3 headroom for strict-rank guard)
                 p_neg = _eval_asym_3zone_np(probe_neg, z0, s_lo, s_mid_lo, 1.0, 2.0, w_lo, 0.25)
-                if float(p_neg[0]) >= max_p_neg7 or float(p_neg[1]) >= max_p_neg3:
+                if float(p_neg[0]) >= (max_p_neg7 - 1e-3) or float(p_neg[1]) >= (max_p_neg3 - 1e-3):
                     continue
                 for w_hi in (0.0, 0.25, 0.60):
                     s_mid_hi_grid = (1.0,) if w_hi == 0.0 else (0.50, 1.20, 2.40)
@@ -3090,43 +3174,30 @@ def fit_plateau_3zone_calibrator(
 
     lut_p_base = _eval_asym_3zone_np(lut_z, z0, s_lo_b, s_mid_lo_b, s_mid_hi_b, s_hi_b, w_lo_b, w_hi_b)
     lut_p_base[idx_z0] = 0.50
-    lut_p = np.maximum.accumulate(np.clip(lut_p_base, 0.0, 1.0))
+    # Strictly increasing 256-knot LUT (NO 0.492 flat-shelf clamp & NO piecewise-constant IVAP overwrite -> 0 rank ties!)
+    del ivap_lut
+    eps_rank = 8e-4
+    u_lo = np.linspace(0.0, 0.5, idx_z0 + 1, dtype=np.float64)
+    u_hi = np.linspace(0.5, 1.0, lut_z.size - idx_z0, dtype=np.float64)
+    lut_p = lut_p_base.copy()
+    lut_p[: idx_z0 + 1] = (1.0 - eps_rank) * lut_p[: idx_z0 + 1] + eps_rank * u_lo
+    lut_p[idx_z0:] = (1.0 - eps_rank) * lut_p[idx_z0:] + eps_rank * u_hi
+    lut_p = np.round(np.clip(lut_p, 0.0, 1.0), 6)
     lut_p[idx_z0] = 0.50
+    for ii in range(1, idx_z0):
+        if lut_p[ii] <= lut_p[ii - 1]:
+            lut_p[ii] = round(min(0.499999 - 1e-6 * (idx_z0 - 1 - ii), lut_p[ii - 1] + 2e-6), 6)
+    for ii in range(idx_z0 - 1, -1, -1):
+        if lut_p[ii] >= lut_p[ii + 1]:
+            lut_p[ii] = round(max(0.0, lut_p[ii + 1] - 2e-6), 6)
+    for ii in range(idx_z0 + 1, lut_z.size):
+        if lut_p[ii] <= lut_p[ii - 1]:
+            lut_p[ii] = round(min(1.0, lut_p[ii - 1] + 2e-6), 6)
+    for ii in range(lut_z.size - 2, idx_z0, -1):
+        if lut_p[ii] >= lut_p[ii + 1]:
+            lut_p[ii] = round(max(0.500001, lut_p[ii + 1] - 2e-6), 6)
+    assert bool(np.all(np.diff(lut_p) > 0.0)), "Non-strict LUT probabilities detected!"
     best_iv_blend = 0.0
-
-    # Optional left-tail IVAP posterior blend on cal_fit CV (strictly <0.495 left of z0, exact L9 & p(z0)==0.50!)
-    if ivap_lut is not None and n >= 32:
-        iv_p_grid = _eval_ivap_mid_np(lut_z, ivap_lut)
-        for alpha_iv in (0.20, 0.40):
-            cand_p = lut_p_base.copy()
-            left_m = lut_z < (z0 - 0.25)
-            cand_p[left_m] = np.minimum(0.492, (1.0 - alpha_iv) * cand_p[left_m] + alpha_iv * np.minimum(0.492, iv_p_grid[left_m]))
-            cand_p[:idx_z0] = np.minimum(0.498, np.maximum.accumulate(np.clip(cand_p[:idx_z0], 0.0, 0.498)))
-            cand_p[idx_z0] = 0.50
-            cand_p[idx_z0 + 1 :] = np.maximum(0.502, np.maximum.accumulate(np.clip(cand_p[idx_z0 + 1 :], 0.502, 1.0)))
-            p_neg_c = np.interp(probe_neg, lut_z, cand_p)
-            if float(p_neg_c[0]) >= max_p_neg7 or float(p_neg_c[1]) >= max_p_neg3:
-                continue
-            fnlls, feces, fbriers, fe1s = [], [], [], []
-            for z_va, y_va in fold_slices:
-                if z_va.size == 0:
-                    continue
-                pv = np.clip(np.interp(z_va, lut_z, cand_p), 1e-6, 1.0 - 1e-6)
-                fnlls.append(float(-np.mean(y_va * np.log(pv) + (1.0 - y_va) * np.log(1.0 - pv))))
-                ece_f, br_f = _balanced_ece_brier_np(pv, y_va, n_bins=10)
-                feces.append(ece_f)
-                fbriers.append(br_f)
-                fe1s.append(float(np.mean(np.abs(np.interp(z_va + 0.15, lut_z, cand_p) - np.interp(z_va - 0.15, lut_z, cand_p)))))
-            nll_v = float(np.mean(fnlls)) if fnlls else float("inf")
-            ece_v = float(np.mean(feces)) if feces else 1.0
-            br_v = float(np.mean(fbriers)) if fbriers else 1.0
-            e1_v = float(np.mean(fe1s)) if fe1s else 1.0
-            obj_c = 0.55 * nll_v + 2.20 * ece_v + 0.80 * br_v + 0.35 * e1_v
-            if obj_c + 1e-4 < best_obj:
-                best_obj = obj_c
-                best_stats = (nll_v, ece_v, br_v, e1_v)
-                lut_p = cand_p
-                best_iv_blend = float(alpha_iv)
 
     p_chk = np.interp(np.array([z_raw_neg7_bin, z_raw_neg3_bin, z0], dtype=np.float64), lut_z, lut_p)
     assert float(p_chk[0]) < max_p_neg7, f"L5/L9 violated at true z_raw=-7: p={p_chk[0]}"
@@ -3171,9 +3242,9 @@ def fit_promo_calibrator_v500(
     y_promo: Optional[np.ndarray],
     *,
     group_ids: Optional[Sequence[int]] = None,
-    max_hn_fpr: float = 0.0035,
+    max_hn_fpr: float = 0.0015,
 ) -> Dict[str, Any]:
-    """Zero-coupling Promo 128-knot monotonic LUT strictly on cal_fit Promo OOF (0 AI tensor touch!)."""
+    """Zero-coupling Promo 128-knot strictly monotonic LUT strictly on cal_fit Promo OOF (0 AI tensor touch!)."""
     if z_promo is None or y_promo is None:
         return {"mode": "identity", "temp_promo": 1.0, "bias_promo": 0.0, "adopted": False}
     zp = np.asarray(z_promo, dtype=np.float64).ravel()
@@ -3190,7 +3261,7 @@ def fit_promo_calibrator_v500(
 
     best_tb = (1.0, 0.0)
     best_obj = float("inf")
-    bias_cands = sorted(set([0.0, -0.5 * max(0.0, q_floor), -max(0.0, q_floor), -0.35, -0.75, -1.25, 0.25]))
+    bias_cands = sorted(set([0.0, -0.5 * max(0.0, q_floor), -max(0.0, q_floor), -0.35, -0.75, -1.25, -1.75, -2.25, -2.75, 0.25]))
     for t_c in (0.65, 0.85, 1.0, 1.25, 1.60, 2.0):
         for b_c in bias_cands:
             fnlls, feces, fprs = [], [], []
@@ -3205,14 +3276,19 @@ def fit_promo_calibrator_v500(
                 if bool(nm.any()):
                     fprs.append(float((pv[nm] >= 0.5).mean()))
             mean_fpr = float(np.mean(fprs)) if fprs else 0.0
-            fpr_pen = 20.0 * max(0.0, mean_fpr - max_hn_fpr)
+            fpr_pen = 24.0 * max(0.0, mean_fpr - max_hn_fpr)
             obj = 0.65 * float(np.mean(fnlls)) + 1.50 * float(np.mean(feces)) + fpr_pen
             if obj < best_obj:
                 best_obj = obj
                 best_tb = (float(t_c), float(b_c))
     t_b, b_b = best_tb
     lut_z = np.linspace(-12.0, 12.0, 128, dtype=np.float64)
-    lut_p = 1.0 / (1.0 + np.exp(-np.clip((lut_z + b_b) / t_b, -30.0, 30.0)))
+    u_p = np.linspace(0.0, 1.0, 128, dtype=np.float64)
+    lut_p = (1.0 - 4e-4) * (1.0 / (1.0 + np.exp(-np.clip((lut_z + b_b) / t_b, -30.0, 30.0)))) + 4e-4 * u_p
+    lut_p = np.round(np.clip(lut_p, 0.0, 1.0), 6)
+    for ii in range(1, lut_p.size):
+        if lut_p[ii] <= lut_p[ii - 1]:
+            lut_p[ii] = round(min(1.0, lut_p[ii - 1] + 2e-6), 6)
     return {
         "mode": "v240_3zone_monotonic",
         "lut_z": [round(float(v), 6) for v in lut_z.tolist()],
@@ -6653,8 +6729,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     is_q3 = tb.get("is_q3", torch.zeros_like(y_bin)).to(device, non_blocking=True)
                     is_hu = tb.get("is_hu_clean", (y_ai_b == 0).float()).to(device, non_blocking=True)
                     is_soft_b = tb.get("is_soft_t2", torch.zeros_like(y_bin)).to(device, non_blocking=True)
-                    hn_m = (has_ai_b > 0.5) & (y_bin < 0.5) & (is_q3 < 0.5) & (is_hu > 0.5) & (is_soft_b < 0.5)
-                    z_bank_row = torch.where(hn_m, out["z_ai"].detach().float().clamp(-10.0, 10.0), out["z_ai"].new_full((), -1e4))
+                    has_br_b = tb.get("has_bridge", torch.zeros_like(y_bin)).to(device, non_blocking=True)
+                    t_ai_b = tb.get("t_ai_4t", torch.zeros_like(y_bin)).to(device, non_blocking=True)
+                    clean_br_b = (has_br_b < 0.5) | (t_ai_b < -0.25)
+                    hn_m = (has_ai_b > 0.5) & (y_bin < 0.5) & (is_q3 < 0.5) & (is_hu > 0.5) & (is_soft_b < 0.5) & clean_br_b
+                    z_bank_row = torch.where(hn_m, out["z_ai"].detach().float().clamp(-8.0, 4.0), out["z_ai"].new_full((), -1e4))
                     pauc_bank_buf.append(z_bank_row)
                     if len(pauc_bank_buf) > max_bank_batches:
                         pauc_bank_buf.pop(0)
@@ -6766,12 +6845,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     print(f"[m1-mining] {mining_rep}", flush=True)
 
                 spec_defs: List[Tuple[str, Dict[str, float], float, str]] = [
-                    ("S1_TailShield", {"pauc_batch_w": 0.45, "pauc_bank_w": 0.36, "ext_tail_w": 0.24, "hu_cap_w": 0.10}, 0.22, "composite"),
+                    ("S1_TailShield", {"pauc_batch_w": 0.38, "pauc_bank_w": 0.20, "ext_tail_w": 0.22, "q3_w": 0.70, "hu_tail_w": 0.22, "hu_cap_w": 0.12}, 0.22, "composite"),
                 ]
                 if not args.smoke_test:
                     spec_defs.extend([
                         ("S2_LongSpanA3", {"span_w": 0.30, "jepa_w": 0.18, "rank_kd_w": 0.32}, 0.22, "composite"),
-                        ("S3_PromoE1", {"pr_w": 1.60, "pr_pauc_w": 0.42, "pr_rkd_w": 0.32, "pr_hn_cap_w": 0.14, "e1_w": 0.30}, 0.30, "sel_promo"),
+                        ("S3_PromoE1", {"pr_w": 1.60, "pr_pauc_w": 0.42, "pr_rkd_w": 0.32, "pr_hn_cap_w": 0.22, "e1_w": 0.30}, 0.30, "sel_promo"),
                     ])
                 ds_tr_ref = data_b.get("ds_t_tr")
                 tr_recs_ref = data_b.get("text_train_recs") or []
@@ -6864,8 +6943,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                             q3_s = tb.get("is_q3", torch.zeros_like(ha_s)).to(device, non_blocking=True)
                             hu_s = tb.get("is_hu_clean", (ya_s == 0).float()).to(device, non_blocking=True)
                             sf_s = tb.get("is_soft_t2", torch.zeros_like(ha_s)).to(device, non_blocking=True)
-                            hm_s = (ha_s > 0.5) & (ya_s <= 0) & (q3_s < 0.5) & (hu_s > 0.5) & (sf_s < 0.5)
-                            sp_bank.append(torch.where(hm_s, out["z_ai"].detach().float().clamp(-10.0, 10.0), out["z_ai"].new_full((), -1e4)))
+                            hb_s = tb.get("has_bridge", torch.zeros_like(ha_s)).to(device, non_blocking=True)
+                            ta_s = tb.get("t_ai_4t", torch.zeros_like(ha_s)).to(device, non_blocking=True)
+                            cb_s = (hb_s < 0.5) | (ta_s < -0.25)
+                            hm_s = (ha_s > 0.5) & (ya_s <= 0) & (q3_s < 0.5) & (hu_s > 0.5) & (sf_s < 0.5) & cb_s
+                            sp_bank.append(torch.where(hm_s, out["z_ai"].detach().float().clamp(-8.0, 4.0), out["z_ai"].new_full((), -1e4)))
                             if len(sp_bank) > max_bank_batches:
                                 sp_bank.pop(0)
                         if st_i in sp_eval_steps:
@@ -8763,8 +8845,11 @@ def _text_single_step(
             is_q3_b = tb.get("is_q3", torch.zeros_like(has_ai_b)).to(device, non_blocking=True)
             is_hu_b = tb.get("is_hu_clean", (y_ai_b == 0).float()).to(device, non_blocking=True)
             is_sf_b = tb.get("is_soft_t2", torch.zeros_like(has_ai_b)).to(device, non_blocking=True)
-            hm_q = (has_ai_b > 0.5) & (y_ai_b <= 0) & (is_q3_b < 0.5) & (is_hu_b > 0.5) & (is_sf_b < 0.5)
-            pauc_bank_buf.append(torch.where(hm_q, out["z_ai"].detach().float().clamp(-10.0, 10.0), out["z_ai"].new_full((), -1e4)))
+            hb_q = tb.get("has_bridge", torch.zeros_like(has_ai_b)).to(device, non_blocking=True)
+            ta_q = tb.get("t_ai_4t", torch.zeros_like(has_ai_b)).to(device, non_blocking=True)
+            cb_q = (hb_q < 0.5) | (ta_q < -0.25)
+            hm_q = (has_ai_b > 0.5) & (y_ai_b <= 0) & (is_q3_b < 0.5) & (is_hu_b > 0.5) & (is_sf_b < 0.5) & cb_q
+            pauc_bank_buf.append(torch.where(hm_q, out["z_ai"].detach().float().clamp(-8.0, 4.0), out["z_ai"].new_full((), -1e4)))
             if len(pauc_bank_buf) > max(1, int(max_bank_batches)):
                 pauc_bank_buf.pop(0)
     return float(loss.detach().item())
