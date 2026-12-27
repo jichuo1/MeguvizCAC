@@ -6072,8 +6072,9 @@ def _run_r0_distill_stage_v500(
                 # Detached APD safe-skip supervision (`1.0` when confidently neither AI nor Promo)
                 y_safe = ((y_ai_bin < 0.5) & (y_pr_bin < 0.5) & (z_ai_t < -1.0) & (z_pr_t < -1.0)).float()
                 w_safe = (has_ai * has_pr).clamp(0.0, 1.0)
-                p_apd_c = p_apd_safe.float().clamp(1e-5, 1.0 - 1e-5)
-                l_apd = (F.binary_cross_entropy(p_apd_c, y_safe, reduction="none") * w_safe).sum() / w_safe.sum().clamp_min(1.0)
+                with torch.amp.autocast(device.type, enabled=False):
+                    p_apd_c = p_apd_safe.float().clamp(1e-5, 1.0 - 1e-5)
+                    l_apd = (F.binary_cross_entropy(p_apd_c, y_safe.float(), reduction="none") * w_safe.float()).sum() / w_safe.float().sum().clamp_min(1.0)
                 loss_r0 = (l_kd_ai + 0.80 * l_kd_pr + 0.25 * l_bce_ai + 0.20 * l_bce_pr + 0.15 * l_span_r0 + l_pr_sp + 0.15 * l_apd) / float(grad_accum)
             (scaler.scale(loss_r0) if scaler else loss_r0).backward()
             if is_r0_log:
@@ -6098,7 +6099,7 @@ def _run_r0_distill_stage_v500(
     chk_b = next(iter(t_cal_eval)) if t_cal_eval else None
     if callable(fuse_fn):
         if chk_b is not None:
-            with torch.no_grad():
+            with torch.no_grad(), _tf32_disabled_scope():
                 c_ids, c_msk, c_eg, _, _ = _trim_text_batch_leff_v500(chk_b["token_ids"][:2], chk_b["attn_mask"][:2], chk_b["eg_ids"][:2], chk_b["tok_side20"][:2])
                 c_ids_d = c_ids.to(device, dtype=torch.int32)
                 c_msk_d = c_msk.to(device, dtype=torch.float32)
