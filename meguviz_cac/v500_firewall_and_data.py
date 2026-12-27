@@ -230,6 +230,79 @@ def _is_emoji_cp(cp: int) -> bool:
     return (0x1F300 <= cp <= 0x1FAFF) or (0x2600 <= cp <= 0x27BF)
 
 
+_T2S_SPACE_PAIRS_V500 = (
+    "萬:万 與:与 醜:丑 專:专 業:业 叢:丛 東:东 絲:丝 丟:丢 兩:两 嚴:严 喪:丧 個:个 豐:丰 臨:临 為:为 麗:丽 舉:举 麼:么 義:义 "
+    "烏:乌 樂:乐 喬:乔 習:习 鄉:乡 書:书 買:买 亂:乱 爭:争 於:于 虧:亏 雲:云 亞:亚 產:产 畝:亩 親:亲 億:亿 僅:仅 從:从 倉:仓 "
+    "儀:仪 們:们 價:价 眾:众 優:优 夥:伙 會:会 傘:伞 偉:伟 傳:传 傷:伤 倫:伦 偽:伪 體:体 餘:余 傭:佣 來:来 俠:侠 侶:侣 偵:侦 "
+    "側:侧 僑:侨 傑:杰 備:备 傢:家 債:债 傾:倾 僕:仆 儉:俭 償:偿 儲:储 兒:儿 兌:兑 黨:党 蘭:兰 關:关 興:兴 養:养 獸:兽 內:内 "
+    "岡:冈 冊:册 寫:写 軍:军 農:农 沖:冲 決:决 況:况 凍:冻 淨:净 淒:凄 準:准 涼:凉 減:减 湊:凑 幾:几 鳳:凤 憑:凭 凱:凯 擊:击 "
+    "鑿:凿 劃:划 劉:刘 則:则 剛:刚 創:创 刪:删 別:别 剎:刹 劑:剂 剝:剥 劇:剧 劍:剑 務:务 動:动 勵:励 勁:劲 勞:劳 勢:势 勸:劝 "
+    "勻:匀 區:区 醫:医 協:协 單:单 賣:卖 衛:卫 卻:却 廠:厂 廳:厅 歷:历 厲:厉 壓:压 厭:厌 廁:厕 參:参 發:发 變:变 敘:叙 葉:叶 "
+    "號:号 嘆:叹 嚇:吓 呂:吕 嗎:吗 聽:听 啟:启 吳:吴 吶:呐 員:员 嗚:呜 響:响 啞:哑 喚:唤 噴:喷 嗆:呛 噓:嘘 嘰:叽 嘩:哗 嘔:呕 "
+    "嘗:尝 囉:啰 團:团 園:园 圍:围 國:国 圖:图 圓:圆 聖:圣 場:场 壞:坏 塊:块 堅:坚 壇:坛 壩:坝 墳:坟 墜:坠 壘:垒 墊:垫 報:报 "
+    "塗:涂 塵:尘 牆:墙 壟:垄 斷:断 壯:壮 聲:声 處:处 備:备 複:复 夠:够 夢:梦 頭:头 誇:夸 夾:夹 奪:夺 奮:奋 獎:奖 奧:奥 妝:妆 "
+    "婦:妇 媽:妈 娛:娱 婁:娄 嬰:婴 孫:孙 學:学 實:实 寵:宠 審:审 宮:宫 寬:宽 賓:宾 寧:宁 寶:宝 對:对 尋:寻 導:导 壽:寿 將:将 "
+    "爾:尔 塵:尘 尷:尴 屍:尸 盡:尽 層:层 屆:届 屬:属 屢:屡 歲:岁 豈:岂 嶺:岭 峽:峡 島:岛 嶄:崭 嶼:屿 嶽:岳 鞏:巩 幣:币 "
+    "帥:帅 師:师 帳:帐 帶:带 幫:帮 幹:干 並:并 廣:广 莊:庄 慶:庆 廟:庙 龐:庞 廢:废 庫:库 開:开 異:异 棄:弃 張:张 彌:弥 彎:弯 "
+    "彈:弹 強:强 歸:归 當:当 錄:录 彙:汇 徑:径 後:后 復:复 徵:征 徹:彻 憶:忆 憂:忧 懷:怀 態:态 總:总 戀:恋 恆:恒 恥:耻 惡:恶 "
+    "惱:恼 悅:悦 懸:悬 悶:闷 驚:惊 憤:愤 慣:惯 慮:虑 慶:庆 憑:凭 憲:宪 應:应 懶:懒 懼:惧 戲:戏 戰:战 戶:户 撲:扑 執:执 擴:扩 "
+    "掃:扫 揚:扬 擾:扰 護:护 擔:担 擬:拟 攏:拢 揀:拣 擁:拥 攔:拦 擰:拧 撥:拨 擇:择 掛:挂 損:损 撿:捡 換:换 搗:捣 據:据 掙:挣 "
+    "搶:抢 攜:携 攝:摄 擺:摆 搖:摇 攤:摊 撐:撑 撥:拨 撫:抚 擋:挡 擠:挤 攪:搅 攬:揽 敵:敌 數:数 齋:斋 斬:斩 斷:断 無:无 舊:旧 "
+    "時:时 晉:晋 曬:晒 曉:晓 暫:暂 暢:畅 曆:历 曖:暧 曠:旷 書:书 會:会 術:术 機:机 殺:杀 雜:杂 權:权 條:条 來:来 楊:杨 傑:杰 "
+    "極:极 構:构 樞:枢 棗:枣 槍:枪 楓:枫 櫃:柜 標:标 棧:栈 棟:栋 欄:栏 樹:树 樣:样 檔:档 橋:桥 檢:检 榮:荣 樓:楼 橫:横 櫻:樱 "
+    "歡:欢 歐:欧 欽:钦 歎:叹 殘:残 殼:壳 毀:毁 氣:气 氫:氢 氧:氧 漢:汉 污:污 湯:汤 決:决 沖:冲 溝:沟 沒:没 況:况 淺:浅 漿:浆 "
+    "澆:浇 濁:浊 測:测 濟:济 瀏:浏 覽:览 渾:浑 濃:浓 塗:涂 湧:涌 濤:涛 漲:涨 涼:凉 淚:泪 淨:净 淺:浅 淵:渊 減:减 溫:温 濕:湿 "
+    "滯:滞 滾:滚 滿:满 漁:渔 漢:汉 漸:渐 潔:洁 潛:潜 潑:泼 潤:润 潰:溃 澀:涩 澤:泽 濫:滥 濱:滨 濺:溅 濾:滤 瀕:濒 灑:洒 灘:滩 "
+    "灣:湾 滅:灭 燈:灯 靈:灵 災:灾 燦:灿 爐:炉 點:点 煉:炼 熾:炽 爛:烂 煩:烦 燒:烧 熱:热 營:营 燭:烛 爺:爷 牽:牵 犧:牺 狀:状 "
+    "猶:犹 獨:独 狹:狭 獅:狮 獄:狱 獎:奖 獲:获 獵:猎 獸:兽 獻:献 環:环 現:现 瑣:琐 瑪:玛 產:产 電:电 畫:画 暢:畅 異:异 當:当 "
+    "疊:叠 療:疗 瘋:疯 瘡:疮 癌:癌 發:发 皺:皱 監:监 蓋:盖 盜:盗 盤:盘 盧:卢 眾:众 著:着 睜:睁 瞞:瞒 矚:瞩 矯:矫 礦:矿 碼:码 "
+    "磚:砖 確:确 碩:硕 禮:礼 禍:祸 禦:御 禪:禅 種:种 稱:称 稅:税 穩:稳 穀:谷 積:积 穎:颖 穫:获 窮:穷 窯:窑 窺:窥 豎:竖 競:竞 "
+    "筆:笔 筍:笋 篩:筛 籌:筹 簽:签 簡:简 節:节 範:范 築:筑 籃:篮 籠:笼 類:类 糧:粮 糾:纠 紅:红 約:约 級:级 紀:纪 純:纯 紙:纸 "
+    "紛:纷 緊:紧 細:细 紳:绅 紹:绍 終:终 組:组 結:结 絕:绝 絡:络 給:给 絨:绒 統:统 絲:丝 經:经 綜:综 綠:绿 維:维 綱:纲 網:网 "
+    "綿:绵 緒:绪 線:线 緝:辑 締:缔 緣:缘 編:编 緩:缓 緯:纬 練:练 緻:致 縛:缚 縫:缝 縮:缩 縱:纵 總:总 績:绩 繁:繁 織:织 繞:绕 "
+    "繪:绘 繳:缴 繼:继 續:续 纏:缠 纖:纤 纜:缆 羅:罗 罰:罚 罷:罢 罵:骂 義:义 翹:翘 聯:联 聰:聪 聲:声 職:职 聽:听 肅:肃 膽:胆 "
+    "脅:胁 脈:脉 腦:脑 脫:脱 脹:胀 腫:肿 腳:脚 腸:肠 膠:胶 膩:腻 臉:脸 臘:腊 臟:脏 臨:临 臺:台 與:与 興:兴 舉:举 舊:旧 艦:舰 "
+    "艱:艰 艷:艳 藝:艺 節:节 蘆:芦 蒼:苍 蘇:苏 榮:荣 藥:药 莊:庄 莖:茎 萊:莱 蓮:莲 獲:获 華:华 萬:万 葉:叶 著:着 蔥:葱 蔣:蒋 "
+    "蓋:盖 藍:蓝 蘊:蕴 蘋:苹 蘭:兰 處:处 虛:虚 虜:虏 號:号 虧:亏 蟲:虫 雖:虽 蝦:虾 蝕:蚀 螞:蚂 螢:萤 術:术 衛:卫 衝:冲 襲:袭 "
+    "裝:装 補:补 裡:里 製:制 複:复 褲:裤 覆:复 見:见 規:规 覓:觅 視:视 覽:览 覺:觉 觀:观 觸:触 計:计 訂:订 訊:讯 討:讨 訓:训 "
+    "託:托 記:记 訛:讹 訝:讶 訟:讼 訣:诀 訪:访 設:设 許:许 訴:诉 診:诊 註:注 証:证 評:评 詛:诅 詞:词 詠:咏 詢:询 試:试 詩:诗 "
+    "話:话 該:该 詳:详 誇:夸 認:认 誓:誓 誕:诞 誘:诱 語:语 誠:诚 誤:误 說:说 誰:谁 課:课 誼:谊 調:调 談:谈 請:请 論:论 諸:诸 "
+    "諾:诺 謀:谋 謂:谓 謎:谜 講:讲 謝:谢 謠:谣 謹:谨 證:证 識:识 譜:谱 警:警 譯:译 議:议 護:护 譽:誉 讀:读 變:变 讓:让 讚:赞 "
+    "豐:丰 豬:猪 貓:猫 貝:贝 貞:贞 負:负 財:财 貢:贡 貧:贫 貨:货 販:贩 貪:贪 貫:贯 責:责 貯:贮 貴:贵 買:买 貸:贷 費:费 貼:贴 "
+    "貽:贻 貿:贸 賀:贺 資:资 賈:贾 賊:贼 賓:宾 賞:赏 賢:贤 賣:卖 賤:贱 賦:赋 質:质 賬:账 賭:赌 賴:赖 賺:赚 購:购 賽:赛 贊:赞 "
+    "贈:赠 贏:赢 趕:赶 趨:趋 跡:迹 蹤:踪 躍:跃 車:车 軌:轨 軍:军 軒:轩 軟:软 軸:轴 較:较 載:载 輔:辅 輕:轻 輛:辆 輝:辉 輩:辈 "
+    "輪:轮 輯:辑 輸:输 轄:辖 轉:转 轟:轰 辭:辞 辦:办 辨:辨 辯:辩 農:农 邊:边 遼:辽 達:达 遷:迁 過:过 邁:迈 運:运 還:还 這:这 "
+    "進:进 遠:远 違:违 連:连 遲:迟 選:选 遜:逊 遞:递 週:周 適:适 遺:遗 邏:逻 郵:邮 鄰:邻 鄭:郑 鄉:乡 醬:酱 釀:酿 釋:释 針:针 "
+    "釘:钉 釣:钓 鈴:铃 鐵:铁 鉛:铅 銀:银 銅:铜 銘:铭 銳:锐 銷:销 鎖:锁 鍋:锅 鋒:锋 錯:错 錢:钱 錦:锦 錫:锡 鍵:键 鍾:钟 鎮:镇 "
+    "鏡:镜 鏈:链 鑑:鉴 長:长 門:门 閃:闪 閉:闭 問:问 閒:闲 間:间 悶:闷 鬧:闹 聞:闻 閱:阅 闊:阔 閣:阁 際:际 陸:陆 陳:陈 陰:阴 "
+    "陽:阳 隊:队 階:阶 隨:随 險:险 隱:隐 隻:只 雙:双 雜:杂 雞:鸡 離:离 難:难 雲:云 電:电 霧:雾 靈:灵 靜:静 鞏:巩 韓:韩 韻:韵 "
+    "響:响 頁:页 頂:顶 頃:顷 項:项 順:顺 須:须 預:预 頑:顽 頒:颁 頓:顿 頗:颇 領:领 頭:头 頻:频 顆:颗 題:题 額:额 顏:颜 願:愿 "
+    "顛:颠 類:类 顧:顾 顯:显 風:风 飄:飘 飛:飞 飢:饥 飯:饭 飲:饮 飾:饰 飽:饱 飼:饲 餅:饼 養:养 餘:余 館:馆 馬:马 馳:驰 驅:驱 "
+    "駁:驳 駐:驻 駝:驼 駕:驾 罵:骂 驕:骄 驗:验 驚:惊 驛:驿 驟:骤 鬥:斗 鬧:闹 鬱:郁 魚:鱼 魯:鲁 鮮:鲜 鯉:鲤 鯨:鲸 鳥:鸟 雞:鸡 "
+    "鳴:鸣 鴉:鸦 鴨:鸭 鴻:鸿 鵝:鹅 鶴:鹤 鷹:鹰 麗:丽 麥:麦 麵:面 麼:么 黃:黄 點:点 黨:党 齊:齐 齒:齿 齡:龄 龍:龙 龜:龟 "
+    "這:这 那:那 個:个 說:说 話:话 時:时 來:来 會:会 裡:里 國:国 發:发 對:对 學:学 動:动 經:经 過:过 種:种 現:现 實:实 點:点 "
+    "問:问 題:题 頭:头 業:业 機:机 無:无 從:从 關:关 進:进 當:当 體:体 產:产 開:开 長:长 與:与 電:电 樣:样 給:给 氣:气 覺:觉 "
+    "讓:让 變:变 記:记 認:认 愛:爱 條:条 網:网 視:视 評:评 論:论 區:区 觀:观 頻:频 畫:画 門:门 濕:湿 數:数 統:统 導:导 標:标 "
+    "準:准 級:级 層:层 構:构 環:环 場:场 際:际 歷:历 驗:验 證:证 規:规 節:节 選:选 結:结 斷:断 續:续 轉:转 達:达 運:运 傳:传 "
+    "聯:联 應:应 總:总 決:决 設:设 創:创 製:制 載:载 錄:录"
+)
+_T2S_TABLE_V500: Dict[int, str] = {
+    ord(k): v
+    for tok in _T2S_SPACE_PAIRS_V500.split()
+    if ":" in tok
+    for k, v in (tok.split(":", 1),)
+    if len(k) == 1 and len(v) == 1 and k != v
+}
+_QUOTE_DELIM_CHARS_V500 = frozenset("「」『』“”‘’\"'`")
+_ENUM_MARKER_RE_V500 = re.compile(
+    r"(?:^|[\s\n，。；])(?:\d{1,2}[\.、\)]|[一二三四五六七八九十]+、|首先|其次|再次|最后|总结|综上|第一|第二|第三|此外|另外|核心|关键)"
+)
+_CONTACT_MODEL_RE_V500 = re.compile(
+    r"(?:私信|主页|置顶|vx|v❤|徽信|小绿书|矢口乎|扣1|领券|团购|合集|BV1[0-9A-Za-z]{6,}|https?://|[A-Za-z]{1,4}[-_]?\d{2,5}[A-Za-z]?|\d+(?:\.\d+)?(?:元|块|W|GB|TB|Hz))",
+    re.I,
+)
+
+
 def canonicalize_text_v500(
     text: str,
     cfg: Optional[CanonCfgV5] = None,
@@ -439,6 +512,9 @@ def canonicalize_text_v500(
         or fw_letter_cnt > 0
         or compat_spoof_cnt > 0
     ) else 0.0
+
+    # Pass 5: Verified Traditional -> Simplified CJK fold AFTER spoof stats (collapses simp_to_trad E1 drift!)
+    s = s.translate(_T2S_TABLE_V500)
 
     meta = CanonMeta9(
         canon_ver=int(c.canon_ver),
@@ -2834,6 +2910,192 @@ def filter_cross_modal_quarantine_v500(
     return kept
 
 
+def collect_cacbench_id_holdouts_v500(
+    id_or_cert_paths: Sequence[Union[str, Path]],
+    *,
+    strict: bool = False,
+) -> Tuple[Set[str], Set[Union[int, str]]]:
+    """Collect holdout video_ids & creator IDs from ID-only metadata / pack_cert JSON/JSONL/GZ (0 raw bench text reads!)."""
+    vids: Set[str] = set()
+    ups: Set[Union[int, str]] = set()
+    for raw_p in id_or_cert_paths:
+        p = Path(raw_p)
+        if not p.exists() or not p.is_file():
+            if strict:
+                raise FileNotFoundError(f"Explicit CACBench ID holdout file not found: {p}")
+            continue
+        # Safety guardrail: refuse reading raw cac-bench comment text files!
+        low_nm = p.name.lower()
+        if "core_text" in low_nm or "perturbation_pairs" in low_nm:
+            if strict:
+                raise ValueError(f"Refusing to read raw CACBench text file as ID holdout: {p}")
+            continue
+        objs: List[Any] = []
+        try:
+            raw_txt = gzip.open(p, "rt", encoding="utf-8").read() if low_nm.endswith(".gz") else p.read_text(encoding="utf-8")
+            try:
+                objs.append(json.loads(raw_txt))
+            except json.JSONDecodeError:
+                for line in raw_txt.splitlines():
+                    ls = line.strip()
+                    if ls:
+                        objs.append(json.loads(ls))
+        except Exception as exc:
+            if strict:
+                raise ValueError(f"Failed to parse explicit CACBench ID holdout file {p}: {exc}") from exc
+            continue
+
+        n_v_before = len(vids)
+        n_u_before = len(ups)
+
+        def _add_vid(raw_v: Any) -> None:
+            s = str(raw_v or "").strip()
+            if not s:
+                return
+            bv = canonicalize_bvid(s)
+            if bv:
+                vids.add(bv)
+            vids.add(s)
+
+        def _add_up(raw_u: Any) -> None:
+            if raw_u is None or raw_u == "":
+                return
+            s = str(raw_u).strip()
+            if not s:
+                return
+            try:
+                ui = int(s)
+                if ui > 0:
+                    ups.add(ui)
+                    return
+            except Exception:
+                pass
+            ups.add(s)
+
+        def _walk_ids(node: Any) -> None:
+            if isinstance(node, Mapping):
+                for k, v in node.items():
+                    kl = str(k).lower()
+                    if kl in ("video_id", "bvid") and isinstance(v, str):
+                        _add_vid(v)
+                    elif kl in ("video_ids", "bvids", "holdout_vids", "eval_frozen_vids") and isinstance(v, list):
+                        for item in v:
+                            _add_vid(item)
+                    elif kl in ("up_mid", "up_id", "up_hmac16") and v is not None and v != "":
+                        _add_up(v)
+                    elif kl in ("up_mids", "holdout_ups", "up_hmac16s", "staff_mids") and isinstance(v, list):
+                        for item in v:
+                            _add_up(item)
+                    elif isinstance(v, (Mapping, list)):
+                        _walk_ids(v)
+            elif isinstance(node, list):
+                for item in node:
+                    if isinstance(item, (Mapping, list)):
+                        _walk_ids(item)
+
+        for obj in objs:
+            _walk_ids(obj)
+        if strict and (len(vids) == n_v_before) and (len(ups) == n_u_before):
+            raise ValueError(f"Explicit CACBench ID holdout file yielded 0 video/creator IDs: {p}")
+    return vids, ups
+
+
+def backfill_and_quarantine_cf_pairs_v500(
+    cf_records: Sequence[Dict[str, Any]],
+    *,
+    train_records: Optional[Sequence[Mapping[str, Any]]] = None,
+    holdout_vids: Iterable[str] = (),
+    holdout_ups: Optional[Iterable[Any]] = None,
+    holdout_texts: Optional[Iterable[str]] = None,
+    backfill_map: Optional[Mapping[str, Mapping[str, Any]] | Path | str] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Seal Quarantine Gap A: backfill missing `video_id`/`up_mid` on legacy CF pairs via `orig_v230_idx` + 13-gram scrub."""
+    idx_to_meta: Dict[int, Tuple[str, Any]] = {}
+    if train_records is not None:
+        has_explicit_orig_idx = any(
+            isinstance(tr, Mapping) and (tr.get("orig_v230_idx") is not None)
+            for tr in train_records
+        )
+        for i_r, tr in enumerate(train_records):
+            if not isinstance(tr, Mapping):
+                continue
+            bv = canonicalize_bvid(str(tr.get("video_id") or tr.get("bvid") or ""))
+            um = tr.get("up_mid") or tr.get("up_hmac16")
+            if bv or um:
+                oi = tr.get("orig_v230_idx")
+                if oi is not None:
+                    try:
+                        idx_to_meta[int(oi)] = (bv, um)
+                    except Exception:
+                        pass
+                elif not has_explicit_orig_idx:
+                    idx_to_meta[i_r] = (bv, um)
+
+    enriched: List[Dict[str, Any]] = []
+    n_backfilled = 0
+    for r in cf_records:
+        out_r = dict(r)
+        if not str(out_r.get("video_id") or out_r.get("bvid") or "").strip():
+            oi = out_r.get("orig_v230_idx")
+            if oi is not None:
+                try:
+                    hit = idx_to_meta.get(int(oi))
+                    if hit is not None:
+                        if hit[0]:
+                            out_r["video_id"] = hit[0]
+                            n_backfilled += 1
+                        if hit[1] and not out_r.get("up_mid"):
+                            if isinstance(hit[1], int) or str(hit[1]).isdigit():
+                                out_r["up_mid"] = int(hit[1])
+                            else:
+                                out_r["up_hmac16"] = str(hit[1])
+                except Exception:
+                    pass
+        enriched.append(out_r)
+
+    kept_q, q_stats = filter_cross_modal_quarantine_v500(
+        enriched,
+        holdout_vids,
+        holdout_ups,
+        backfill_map=backfill_map,
+        return_stats=True,
+    )
+    n_drop_13g = 0
+    if holdout_texts is not None:
+        hold_grams: Set[str] = set()
+        for ht in holdout_texts:
+            cn, _ = canonicalize_text_v500(str(ht or ""))
+            cn_c = re.sub(r"\s+", "", cn)
+            if len(cn_c) >= 13:
+                for p in range(0, min(len(cn_c) - 12, 256), 4):
+                    hold_grams.add(cn_c[p : p + 13])
+        if hold_grams:
+            kept_final: List[Dict[str, Any]] = []
+            for r in kept_q:
+                hit_g = False
+                for tk in ("ai_text", "human_text"):
+                    cn, _ = canonicalize_text_v500(str(r.get(tk) or ""))
+                    cn_c = re.sub(r"\s+", "", cn)
+                    if len(cn_c) >= 13:
+                        for p in range(0, len(cn_c) - 12, 4):
+                            if cn_c[p : p + 13] in hold_grams:
+                                hit_g = True
+                                break
+                    if hit_g:
+                        break
+                if hit_g:
+                    n_drop_13g += 1
+                else:
+                    kept_final.append(r)
+            kept_q = kept_final
+
+    stats = dict(q_stats)
+    stats["n_backfilled_vid"] = int(n_backfilled)
+    stats["n_dropped_13gram"] = int(n_drop_13g)
+    stats["n_kept"] = int(len(kept_q))
+    return kept_q, stats
+
+
 _PII_PLACEHOLDER_RE_V500 = re.compile(
     r"<(?:REPLY_HDR|MENTION|URL|NUM|MASK|PAD|CLS|SEP|UNK|0x[0-9A-Fa-f]{2})>"
     r"|\[(?:PAD|CLS|SEP|MASK|UNK)\]"
@@ -3165,7 +3427,7 @@ class _NativeCompactCharLMV500:
     def extract_9d(self, clean_texts: Sequence[str]) -> np.ndarray:
         return self.raw33_to_9d(self.extract_raw33(clean_texts))
 
-    def extract_char_level_llr_and_hits(self, clean_text: str, max_eval_chars: int = 1024) -> Tuple[np.ndarray, np.ndarray]:
+    def extract_char_level_llr_and_hits(self, clean_text: str, max_eval_chars: int = 4096) -> Tuple[np.ndarray, np.ndarray]:
         s = str(clean_text or "")
         n = len(s)
         if n == 0:
@@ -3206,9 +3468,13 @@ class _NativeCompactCharLMV500:
         if n <= max_eval_chars:
             _score_span(0, n, 0)
         else:
-            half = max_eval_chars // 2
-            _score_span(0, half, 0)
-            tail_keep = n - half
+            # 3-zone coverage (head + center mid + tail) so mid-zone tokens on >4096-char texts never zero out!
+            third = max(64, max_eval_chars // 3)
+            _score_span(0, third, 0)
+            mid_keep = max(third, (n - third) // 2)
+            mid_end = min(n, mid_keep + third)
+            _score_span(max(0, mid_keep - 3), mid_end, mid_keep)
+            tail_keep = max(mid_end, n - third)
             _score_span(max(0, tail_keep - 3), n, tail_keep)
         char_llr[~valid_ch] = 0.0
         char_hit[~valid_ch] = 0.0
@@ -3238,6 +3504,414 @@ class _NativeCompactCharLMV500:
             out[ti, :4] = (char_llr[a:b_c] * wn).sum(axis=0)
             out[ti, 4:8] = (char_hit[a:b_c] * wn).sum(axis=0)
         return out
+
+    def save(self, path: Path | str) -> int:
+        """Serialize `_NativeCompactCharLMV500` in exact `MGLM140\\x00` wire format (atomic replace)."""
+        out_p = Path(path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        items = sorted(self.vocabulary.items(), key=lambda kv: int(kv[1]))
+        if len(items) > (_CHARLM_VOCAB_V500 - 2):
+            raise ValueError(f"CharLM vocabulary too large: {len(items)} > {_CHARLM_VOCAB_V500 - 2}")
+        for idx, (_, cid) in enumerate(items):
+            if int(cid) != idx + 2:
+                raise ValueError(f"Non-contiguous CharLM vocab id at {idx}: got {cid}, expected {idx + 2}")
+        vocab_str = "".join(ch for ch, _ in items)
+        vocab_bytes = vocab_str.encode("utf-8")
+
+        buf = bytearray()
+        buf.extend(_CHARLM_MAGIC_V500)
+        buf.extend(struct.pack("<HHI", len(vocab_str), int(self.max_chars), len(vocab_bytes)))
+        buf.extend(vocab_bytes)
+        buf.extend(np.ascontiguousarray(self.unigrams, dtype="<f4").reshape(_CHARLM_VOCAB_V500, 2).tobytes())
+        buf.extend(np.ascontiguousarray(self.feat_mean, dtype="<f4").reshape(33).tobytes())
+        buf.extend(np.ascontiguousarray(self.feat_scale, dtype="<f4").reshape(33).tobytes())
+        buf.extend(np.ascontiguousarray(self.coef, dtype="<f4").reshape(33).tobytes())
+        buf.extend(struct.pack("<f", float(self.bias)))
+
+        if len(self.tables) != (_CHARLM_ORDER_V500 - 1):
+            raise ValueError(f"Expected {_CHARLM_ORDER_V500 - 1} n-gram tables, got {len(self.tables)}")
+        for oi in range(_CHARLM_ORDER_V500 - 1):
+            tb = self.tables[oi]
+            keys = np.asarray(tb["keys"], dtype=np.uint64).reshape(-1)
+            counts = np.asarray(tb["counts"], dtype=np.uint32).reshape(-1, 2)
+            if len(keys) != len(counts):
+                raise ValueError(f"Table {oi} keys/counts length mismatch: {len(keys)} != {len(counts)}")
+            if len(keys) > 1 and not bool(np.all(keys[:-1] < keys[1:])):
+                ord_k = np.argsort(keys, kind="mergesort")
+                keys = keys[ord_k]
+                counts = counts[ord_k]
+            nk = int(len(keys))
+            ov_mask = (counts[:, 0] > 65535) | (counts[:, 1] > 65535)
+            ov_idx = np.flatnonzero(ov_mask).astype("<u4")
+            n_ov = int(len(ov_idx))
+            buf.extend(struct.pack("<II", nk, n_ov))
+            if nk > 0:
+                if oi == 0:
+                    buf.extend(keys.astype("<u4").tobytes())
+                else:
+                    buf.extend((keys & np.uint64(0xFFFFFFFF)).astype("<u4").tobytes())
+                    buf.extend(((keys >> np.uint64(32)) & np.uint64(0xFFFF)).astype("<u2").tobytes())
+                buf.extend(np.minimum(counts, 65535).astype("<u2").tobytes())
+            if n_ov > 0:
+                buf.extend(ov_idx.tobytes())
+                buf.extend(counts[ov_idx].astype("<u4").tobytes())
+
+        tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
+        try:
+            tmp_p.write_bytes(bytes(buf))
+            os.replace(tmp_p, out_p)
+        finally:
+            if tmp_p.exists():
+                try:
+                    tmp_p.unlink()
+                except OSError:
+                    pass
+        return int(out_p.stat().st_size)
+
+    @classmethod
+    def fit_from_texts(
+        cls,
+        clean_texts: Sequence[str],
+        labels: Sequence[int],
+        *,
+        max_chars: int = 256,
+        nk_limits: Tuple[int, int, int] = (24000, 15000, 10000),
+        min_counts: Tuple[int, int, int] = (3, 3, 4),
+        batch_size: int = 16384,
+        max_lr_rows: int = 50000,
+        seed: int = 42,
+    ) -> "_NativeCompactCharLMV500":
+        """Fit a high-capacity `MGLM140\\x00` 4-gram CharLM purely from quarantined binary texts."""
+        if len(clean_texts) != len(labels) or len(clean_texts) == 0:
+            raise ValueError(f"fit_from_texts requires non-empty aligned texts/labels, got {len(clean_texts)} / {len(labels)}")
+        y_all = np.asarray(labels, dtype=np.int8)
+        n_pos = int((y_all == 1).sum())
+        n_neg = int((y_all == 0).sum())
+        if n_pos == 0 or n_neg == 0:
+            raise ValueError(f"fit_from_texts requires both classes (n_pos={n_pos}, n_neg={n_neg})")
+
+        mc = max(16, int(max_chars))
+        # 1. Build top-4094 character vocabulary (excluding NUL and stripping PII placeholder tags from vocab tally)
+        ch_freq: Counter[str] = Counter()
+        for t in clean_texts:
+            s = str(t or "")[:mc]
+            if not s:
+                continue
+            s_v = _PII_PLACEHOLDER_RE_V500.sub("", s)
+            ch_freq.update(s_v)
+        ch_freq.pop("\x00", None)
+        vocab_chars = [
+            ch for ch, _ in sorted(ch_freq.items(), key=lambda kv: (-int(kv[1]), ord(kv[0])))[: (_CHARLM_VOCAB_V500 - 2)]
+        ]
+        vocabulary: Dict[str, int] = {ch: i + 2 for i, ch in enumerate(vocab_chars)}
+
+        # 2. Vectorized chunked unigram + 2/3/4-gram counting
+        def _reduce_kv(k_arr: np.ndarray, c0_arr: np.ndarray, c1_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            if len(k_arr) == 0:
+                return np.zeros((0,), dtype=np.uint64), np.zeros((0, 2), dtype=np.uint32)
+            ord_i = np.argsort(k_arr, kind="mergesort")
+            ks = k_arr[ord_i]
+            c0s = c0_arr[ord_i]
+            c1s = c1_arr[ord_i]
+            chg = np.empty((len(ks),), dtype=bool)
+            chg[0] = True
+            if len(ks) > 1:
+                chg[1:] = ks[1:] != ks[:-1]
+            st = np.flatnonzero(chg)
+            uk = ks[st]
+            u0 = np.add.reduceat(c0s.astype(np.uint64), st)
+            u1 = np.add.reduceat(c1s.astype(np.uint64), st)
+            cnt = np.column_stack((np.minimum(u0, 0xFFFFFFFF), np.minimum(u1, 0xFFFFFFFF))).astype(np.uint32, copy=False)
+            return uk, cnt
+
+        uni_counts = np.zeros((_CHARLM_VOCAB_V500, 2), dtype=np.float64)
+        tot_ev = np.zeros((2,), dtype=np.int64)
+        run_k: List[np.ndarray] = [np.zeros((0,), dtype=np.uint64) for _ in range(_CHARLM_ORDER_V500 - 1)]
+        run_c: List[np.ndarray] = [np.zeros((0, 2), dtype=np.uint32) for _ in range(_CHARLM_ORDER_V500 - 1)]
+        buf_k: List[List[np.ndarray]] = [[] for _ in range(_CHARLM_ORDER_V500 - 1)]
+        buf_c0: List[List[np.ndarray]] = [[] for _ in range(_CHARLM_ORDER_V500 - 1)]
+        buf_c1: List[List[np.ndarray]] = [[] for _ in range(_CHARLM_ORDER_V500 - 1)]
+
+        def _flush_order(oi: int) -> None:
+            if not buf_k[oi]:
+                return
+            ks_l = ([run_k[oi]] if len(run_k[oi]) > 0 else []) + buf_k[oi]
+            c0_l = ([run_c[oi][:, 0]] if len(run_k[oi]) > 0 else []) + buf_c0[oi]
+            c1_l = ([run_c[oi][:, 1]] if len(run_k[oi]) > 0 else []) + buf_c1[oi]
+            run_k[oi], run_c[oi] = _reduce_kv(
+                np.concatenate(ks_l),
+                np.concatenate(c0_l),
+                np.concatenate(c1_l),
+            )
+            buf_k[oi].clear()
+            buf_c0[oi].clear()
+            buf_c1[oi].clear()
+
+        bs = max(256, int(batch_size))
+        for b_idx, st in enumerate(range(0, len(clean_texts), bs)):
+            grp = [str(x or "") for x in clean_texts[st : st + bs]]
+            yb = y_all[st : st + bs]
+            _, _, owners, keys = _charlm_events_v500(grp, vocabulary, max_chars=mc)
+            ev_y = yb[owners]
+            m_pos = ev_y == 1
+            m_neg = ev_y == 0
+            tot_ev[0] += int(m_neg.sum())
+            tot_ev[1] += int(m_pos.sum())
+
+            k0 = keys[0].astype(np.int64)
+            if bool(m_neg.any()):
+                uni_counts[:, 0] += np.bincount(k0[m_neg], minlength=_CHARLM_VOCAB_V500)
+            if bool(m_pos.any()):
+                uni_counts[:, 1] += np.bincount(k0[m_pos], minlength=_CHARLM_VOCAB_V500)
+
+            for oi in range(_CHARLM_ORDER_V500 - 1):
+                ko = keys[oi + 1]
+                if bool(m_neg.any()):
+                    kn, cn = np.unique(ko[m_neg], return_counts=True)
+                    buf_k[oi].append(kn.astype(np.uint64, copy=False))
+                    buf_c0[oi].append(cn.astype(np.uint32, copy=False))
+                    buf_c1[oi].append(np.zeros((len(kn),), dtype=np.uint32))
+                if bool(m_pos.any()):
+                    kp, cp = np.unique(ko[m_pos], return_counts=True)
+                    buf_k[oi].append(kp.astype(np.uint64, copy=False))
+                    buf_c0[oi].append(np.zeros((len(kp),), dtype=np.uint32))
+                    buf_c1[oi].append(cp.astype(np.uint32, copy=False))
+                if ((b_idx + 1) % 8) == 0:
+                    _flush_order(oi)
+
+        for oi in range(_CHARLM_ORDER_V500 - 1):
+            _flush_order(oi)
+
+        # Laplace-smoothed unigram probabilities
+        unigrams = ((uni_counts + 1.0) / (uni_counts.sum(axis=0, keepdims=True) + float(_CHARLM_VOCAB_V500))).astype(np.float32)
+
+        # 3. Prune & sort each order table to `nk_limits` (discriminative support scoring)
+        tables: List[Dict[str, np.ndarray]] = []
+        tot_neg_f = float(max(1, int(tot_ev[0])))
+        tot_pos_f = float(max(1, int(tot_ev[1])))
+        for oi in range(_CHARLM_ORDER_V500 - 1):
+            uk = run_k[oi]
+            cnt = run_c[oi]
+            mcnt = max(1, int(min_counts[oi]))
+            nk_lim = max(0, int(nk_limits[oi]))
+            if len(uk) > 0:
+                tot = cnt[:, 0].astype(np.uint64) + cnt[:, 1].astype(np.uint64)
+                keep = tot >= np.uint64(mcnt)
+                uk = uk[keep]
+                cnt = cnt[keep]
+                tot = tot[keep]
+            if len(uk) > nk_lim > 0:
+                p0 = (cnt[:, 0].astype(np.float64) + 0.5) / (tot_neg_f + 1.0)
+                p1 = (cnt[:, 1].astype(np.float64) + 0.5) / (tot_pos_f + 1.0)
+                score = tot.astype(np.float64) * (np.abs(np.log(p1 / p0)) + 0.15)
+                top_i = np.argpartition(score, -nk_lim)[-nk_lim:]
+                uk = uk[top_i]
+                cnt = cnt[top_i]
+            elif nk_lim == 0:
+                uk = np.zeros((0,), dtype=np.uint64)
+                cnt = np.zeros((0, 2), dtype=np.uint32)
+            if len(uk) > 0:
+                ord_k = np.argsort(uk, kind="mergesort")
+                uk = uk[ord_k].astype(np.uint64, copy=False)
+                cnt = cnt[ord_k].astype(np.uint32, copy=False)
+                contexts, at = np.unique(uk >> _CHARLM_BITS_V500, return_index=True)
+                den = np.add.reduceat(cnt, at, axis=0, dtype=np.uint32)
+            else:
+                contexts = np.zeros((0,), dtype=np.uint64)
+                den = np.zeros((0, 2), dtype=np.uint32)
+            tables.append({"keys": uk, "counts": cnt, "contexts": contexts, "den": den})
+
+        # 4. Fit standardized 33-dim balanced L2 logistic head (IRLS Newton-Raphson, pure NumPy)
+        proto = cls(
+            vocabulary=vocabulary,
+            unigrams=unigrams,
+            tables=tables,
+            feat_mean=np.zeros((33,), dtype=np.float32),
+            feat_scale=np.ones((33,), dtype=np.float32),
+            coef=np.zeros((33,), dtype=np.float32),
+            bias=0.0,
+            max_chars=mc,
+        )
+        rng = np.random.default_rng(int(seed))
+        pos_idx = np.flatnonzero(y_all == 1)
+        neg_idx = np.flatnonzero(y_all == 0)
+        cap_each = max(1, int(max_lr_rows) // 2)
+        if len(pos_idx) > cap_each:
+            pos_idx = rng.choice(pos_idx, size=cap_each, replace=False)
+        if len(neg_idx) > cap_each:
+            neg_idx = rng.choice(neg_idx, size=cap_each, replace=False)
+        fit_idx = np.concatenate((neg_idx, pos_idx))
+        fit_texts = [str(clean_texts[int(i)] or "") for i in fit_idx]
+        fit_y = y_all[fit_idx].astype(np.float64)
+        raw33 = proto.extract_raw33(fit_texts, batch_size=2048).astype(np.float64)
+        f_mean = np.mean(raw33, axis=0)
+        f_scale = np.maximum(np.std(raw33, axis=0), 1e-3)
+        xs = np.clip((raw33 - f_mean) / f_scale, -8.0, 8.0)
+        # Class-balanced sample weights
+        w_s = np.where(fit_y > 0.5, 0.5 / float(max(1, len(pos_idx))), 0.5 / float(max(1, len(neg_idx)))) * float(len(fit_y))
+        X_aug = np.column_stack((xs, np.ones((len(xs),), dtype=np.float64)))
+        theta = np.zeros((34,), dtype=np.float64)
+        reg = np.diag([1e-2] * 33 + [1e-6])
+        for _ in range(14):
+            z = np.clip(X_aug @ theta, -30.0, 30.0)
+            p = 1.0 / (1.0 + np.exp(-z))
+            g = (X_aug.T @ (w_s * (p - fit_y))) / float(len(xs)) + (reg @ theta)
+            wt = np.maximum(w_s * p * (1.0 - p), 1e-6) / float(len(xs))
+            H = (X_aug.T * wt) @ X_aug + reg
+            try:
+                step = np.linalg.solve(H, g)
+            except np.linalg.LinAlgError:
+                break
+            theta -= step
+            if float(np.max(np.abs(step))) < 1e-6:
+                break
+        proto.feat_mean = f_mean.astype(np.float32)
+        proto.feat_scale = f_scale.astype(np.float32)
+        proto.coef = theta[:33].astype(np.float32)
+        proto.bias = float(theta[33])
+        return proto
+
+
+def rebuild_charlm_v500(
+    *,
+    text_train_jsonl: Path | str,
+    out_charlm: Path | str,
+    splits_json: Optional[Path | str] = None,
+    video_meta_backfill: Optional[Path | str] = None,
+    cacbench_id_holdout: Optional[Sequence[Path | str] | str] = None,
+    max_chars: int = 256,
+    nk_limits: Tuple[int, int, int] = (24000, 15000, 10000),
+    min_counts: Tuple[int, int, int] = (3, 3, 4),
+    max_bytes: int = 1024 * 1024,
+) -> Dict[str, Any]:
+    """Rebuild high-capacity `charlm_v500.bin` strictly from 0/0/0 quarantined train-only texts."""
+    t0 = time.perf_counter()
+    train_p = Path(text_train_jsonl)
+    if not train_p.is_file():
+        raise FileNotFoundError(f"text_train_jsonl not found: {train_p}")
+
+    backfill_map: Dict[str, Dict[str, Any]] = {}
+    if video_meta_backfill and Path(video_meta_backfill).is_file():
+        backfill_map = _load_video_meta_backfill_v500(video_meta_backfill)
+
+    sp: Dict[str, Any] = {}
+    if splits_json and Path(splits_json).is_file():
+        sp = load_splits_json_v500(splits_json)
+
+    holdout_lists: List[List[Any]] = []
+    for k in (
+        "cal_fit_v5", "cal_fit", "cal_cert_v5", "cal_cert",
+        "cac_video_bench", "cac_video_bench_ids_only", "cacbench_vid", "cac_bench_vid",
+        "eval_frozen", "val", "val_vid", "test", "test_vid", "dev", "meta_quar", "holdout",
+    ):
+        v = sp.get(k)
+        if isinstance(v, list) and v:
+            holdout_lists.append(v)
+
+    v_hold, up_hold = collect_holdout_vids_and_ups_v500(holdout_lists, backfill_map=backfill_map)
+
+    explicit_cb_paths: List[Path] = []
+    if isinstance(cacbench_id_holdout, str):
+        for part in cacbench_id_holdout.split(","):
+            ps = part.strip()
+            if ps:
+                explicit_cb_paths.append(Path(ps))
+    elif cacbench_id_holdout is not None:
+        for p_item in cacbench_id_holdout:
+            ps = str(p_item or "").strip()
+            if ps:
+                explicit_cb_paths.append(Path(ps))
+    auto_cb_paths: List[Path] = []
+    par_tt = train_p.parent
+    for pat_cb in ("v320_final_pack_cert*.json", "cacbench*_ids_only*.json", "cac_bench*_ids*.json"):
+        for cand_cb in sorted(par_tt.glob(pat_cb)):
+            if cand_cb.is_file() and cand_cb not in explicit_cb_paths and cand_cb not in auto_cb_paths:
+                auto_cb_paths.append(cand_cb)
+    if explicit_cb_paths:
+        cb_v, cb_u = collect_cacbench_id_holdouts_v500(explicit_cb_paths, strict=True)
+        v_hold = set(v_hold) | cb_v
+        up_hold = set(up_hold) | cb_u
+    if auto_cb_paths:
+        cb_v, cb_u = collect_cacbench_id_holdouts_v500(auto_cb_paths, strict=False)
+        v_hold = set(v_hold) | cb_v
+        up_hold = set(up_hold) | cb_u
+
+    raw_rows = load_v320_jsonl_gz(train_p)
+    kept_rows, q_stats = filter_cross_modal_quarantine_v500(
+        raw_rows, v_hold, up_hold, backfill_map=backfill_map, return_stats=True,
+    )
+
+    clean_texts: List[str] = []
+    labels: List[int] = []
+    for r in kept_rows:
+        if not isinstance(r, Mapping):
+            continue
+        soft_v, _ = _safe_float(r.get("is_soft_t2"), 0.0)
+        if soft_v > 0.5:
+            continue
+        ya_v, ok_ya = _safe_float(r.get("y_ai"), -1.0)
+        if (not ok_ya) or ya_v < 0.0:
+            continue
+        if abs(ya_v - round(ya_v)) > 1e-6:
+            continue
+        yi = int(round(ya_v))
+        if yi not in (0, 1):
+            continue
+        raw_t = str(r.get("text") if r.get("text") is not None else (r.get("raw_text") or ""))
+        ct = canonicalize_text_v500(raw_t)[0].strip()
+        if not ct:
+            continue
+        clean_texts.append(ct)
+        labels.append(yi)
+
+    if not clean_texts:
+        raise RuntimeError(f"rebuild_charlm_v500 produced 0 usable binary texts from {train_p} (kept={len(kept_rows)})")
+
+    lm = _NativeCompactCharLMV500.fit_from_texts(
+        clean_texts,
+        labels,
+        max_chars=int(max_chars),
+        nk_limits=tuple(int(x) for x in nk_limits),
+        min_counts=tuple(int(x) for x in min_counts),
+    )
+    out_p = Path(out_charlm)
+    n_bytes = lm.save(out_p)
+    if n_bytes > int(max_bytes):
+        raise ValueError(f"Rebuilt CharLM exceeds max_bytes cap: {n_bytes} > {int(max_bytes)}")
+
+    # Immediate binary roundtrip integrity check
+    lm_rt = _NativeCompactCharLMV500.load(out_p)
+    assert len(lm_rt.vocabulary) == len(lm.vocabulary), "CharLM roundtrip vocab mismatch"
+    for oi in range(_CHARLM_ORDER_V500 - 1):
+        assert len(lm_rt.tables[oi]["keys"]) == len(lm.tables[oi]["keys"]), f"CharLM roundtrip table {oi} mismatch"
+    probe_llr, probe_hit = lm_rt.extract_char_level_llr_and_hits(clean_texts[0])
+    probe_9d = lm_rt.extract_9d(clean_texts[: min(8, len(clean_texts))])
+    if (not bool(np.isfinite(probe_llr).all())) or (not bool(np.isfinite(probe_hit).all())) or (not bool(np.isfinite(probe_9d).all())):
+        raise RuntimeError("Rebuilt CharLM produced non-finite probe features after roundtrip!")
+
+    dt = time.perf_counter() - t0
+    receipt: Dict[str, Any] = {
+        "out_charlm": str(out_p),
+        "size_bytes": int(n_bytes),
+        "size_kib": round(float(n_bytes) / 1024.0, 2),
+        "n_raw": int(len(raw_rows)),
+        "n_after_quarantine": int(len(kept_rows)),
+        "n_quarantined": int(q_stats.get("n_dropped", len(raw_rows) - len(kept_rows))) if isinstance(q_stats, Mapping) else int(len(raw_rows) - len(kept_rows)),
+        "n_used": int(len(clean_texts)),
+        "n_pos": int(sum(labels)),
+        "n_neg": int(len(labels) - sum(labels)),
+        "vocab_size": int(len(lm_rt.vocabulary)),
+        "nk_actual": [int(len(tb["keys"])) for tb in lm_rt.tables],
+        "holdout_vids": int(len(v_hold)),
+        "holdout_ups": int(len(up_hold)),
+        "elapsed_s": round(float(dt), 2),
+    }
+    print(
+        f"[rebuild_charlm_v500] PASS in {dt:.2f}s | out={out_p} ({receipt['size_kib']:.1f} KiB) | "
+        f"raw={receipt['n_raw']} -> quar_kept={receipt['n_after_quarantine']} -> used={receipt['n_used']} "
+        f"(pos={receipt['n_pos']}, neg={receipt['n_neg']}) | vocab={receipt['vocab_size']} nk={receipt['nk_actual']}"
+    )
+    return receipt
 
 
 def _load_v500_tokenizer(path: Optional[Path | str]) -> Any:
@@ -3290,19 +3964,94 @@ def _derive_up_id_int32_v500(rec: Dict[str, Any], backfill: Optional[Dict[str, A
     return 0
 
 
+def select_foveated_3zone_indices_v500(
+    seq_len: int,
+    max_len: int = 510,
+    head_len: int = 224,
+    mid_len: int = 160,
+    tail_len: int = 126,
+    r0_ai_peak_rel: Optional[float] = None,
+    r0_pr_peak_rel: Optional[float] = None,
+    ai_susp_weight: float = 1.0,
+    pr_susp_weight: float = 0.0,
+) -> List[int]:
+    """Deterministically select `[Head | R0-Foveated Mid | Tail]` token indices (DAG-pure v500 native)."""
+    assert head_len + mid_len + tail_len == max_len, "3-zone sum must equal max_len"
+    if seq_len <= max_len:
+        return list(range(seq_len))
+    mid_lo = head_len
+    mid_hi = seq_len - tail_len
+    mid_avail = mid_hi - mid_lo
+    if mid_avail <= mid_len:
+        return list(range(max_len))
+
+    def _clamp_rel(v: Optional[float]) -> Optional[float]:
+        if v is None or not math.isfinite(float(v)):
+            return None
+        return float(min(1.0, max(0.0, float(v))))
+
+    p_ai = _clamp_rel(r0_ai_peak_rel)
+    p_pr = _clamp_rel(r0_pr_peak_rel)
+
+    def _window_around(rel: float, width: int, lo: int, hi: int) -> Tuple[int, int]:
+        center = int(round(rel * seq_len))
+        s = max(lo, min(hi - width, center - width // 2))
+        return s, s + width
+
+    use_dual = (
+        p_ai is not None
+        and p_pr is not None
+        and pr_susp_weight > 0.25
+        and abs(p_ai - p_pr) >= 0.18
+        and mid_avail >= mid_len + 16
+    )
+    if use_dual:
+        half_w = mid_len // 2
+        r1, r2 = (p_ai, p_pr) if p_ai <= p_pr else (p_pr, p_ai)
+        s1, e1 = _window_around(r1, half_w, mid_lo, mid_hi - half_w)
+        s2, e2 = _window_around(r2, half_w, max(e1, mid_lo), mid_hi)
+        if e2 - s2 < half_w:
+            s2 = max(e1, mid_hi - half_w)
+            e2 = s2 + half_w
+        mid_idx = list(range(s1, e1)) + list(range(s2, e2))
+    else:
+        if p_ai is not None and p_pr is not None:
+            tot_w = max(1e-6, ai_susp_weight + pr_susp_weight)
+            rel = (ai_susp_weight * p_ai + pr_susp_weight * p_pr) / tot_w
+        elif p_ai is not None:
+            rel = p_ai
+        elif p_pr is not None:
+            rel = p_pr
+        else:
+            rel = 0.5
+        s, e = _window_around(rel, mid_len, mid_lo, mid_hi)
+        mid_idx = list(range(s, e))
+
+    idx = list(range(0, head_len)) + mid_idx + list(range(mid_hi, seq_len))
+    return idx
+
+
 def _encode_head_tail_side20_v500(
     raw_text: str,
     max_len: int,
     tok: Any,
     charlm: Any = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
-    """Canonicalize, head+tail tokenize (`0` `[UNK]`), and compute real `tok_side20` features."""
+    *,
+    r0_ai_peak_rel: Optional[float] = None,
+    r0_pr_peak_rel: Optional[float] = None,
+    ai_susp_weight: float = 1.0,
+    pr_susp_weight: float = 0.0,
+    return_char_offsets: bool = False,
+) -> Any:
+    """Canonicalize, 3-zone tokenize (`[224|160|126]`, `0 [UNK]`), and compute upgraded `tok_side20` (`P1 === 0.0`)."""
     L = max(2, int(max_len))
     ids = torch.zeros((L,), dtype=torch.int32)
     mask = torch.zeros((L,), dtype=torch.float32)
     side = torch.zeros((L, 20), dtype=torch.float32)
-    clean_text, cmeta = canonicalize_text_v500(str(raw_text or ""))
+    clean_text, _cmeta = canonicalize_text_v500(str(raw_text or ""))
     if not clean_text:
+        if return_char_offsets:
+            return ids, mask, side, "", []
         return ids, mask, side, ""
 
     tok_ids_raw, offsets_raw = tok.encode_with_offsets(clean_text)
@@ -3331,16 +4080,46 @@ def _encode_head_tail_side20_v500(
         offsets.append((ai, bi))
 
     budget = max(0, L - 2)
-    if len(tok_ids) > budget:
+    if len(tok_ids) > budget and budget >= 16:
+        # 3-Zone foveated windowing `[Head 224 | R0-Mid 160 | Tail 126]` at L=512 (scales proportionally!)
+        head_n = max(1, int(round(budget * 224.0 / 510.0)))
+        mid_n = max(1, int(round(budget * 160.0 / 510.0)))
+        tail_n = max(1, budget - head_n - mid_n)
+        while head_n + mid_n + tail_n > budget:
+            if mid_n > 1:
+                mid_n -= 1
+            elif head_n > 1:
+                head_n -= 1
+            else:
+                tail_n -= 1
+        while head_n + mid_n + tail_n < budget:
+            tail_n += 1
+        keep_idx = select_foveated_3zone_indices_v500(
+            len(tok_ids),
+            max_len=budget,
+            head_len=head_n,
+            mid_len=mid_n,
+            tail_len=tail_n,
+            r0_ai_peak_rel=r0_ai_peak_rel,
+            r0_pr_peak_rel=r0_pr_peak_rel,
+            ai_susp_weight=ai_susp_weight,
+            pr_susp_weight=pr_susp_weight,
+        )
+        sub_ids = [tok_ids[j] for j in keep_idx]
+        sub_offs = [offsets[j] for j in keep_idx]
+    elif len(tok_ids) > budget:
         head_n = (budget + 1) // 2
         tail_n = budget - head_n
         if tail_n > 0:
+            keep_idx = list(range(head_n)) + list(range(len(tok_ids) - tail_n, len(tok_ids)))
             sub_ids = tok_ids[:head_n] + tok_ids[-tail_n:]
             sub_offs = offsets[:head_n] + offsets[-tail_n:]
         else:
+            keep_idx = list(range(head_n))
             sub_ids = tok_ids[:head_n]
             sub_offs = offsets[:head_n]
     else:
+        keep_idx = list(range(len(tok_ids)))
         sub_ids = tok_ids
         sub_offs = offsets
 
@@ -3349,35 +4128,15 @@ def _encode_head_tail_side20_v500(
     ids[:n] = torch.tensor(seq_ids[:n], dtype=torch.int32)
     mask[:n] = 1.0
 
-    # QuoteScope (per-char {0=body, 1=quoted_or_code, 2=unclosed_cn_quote})
+    # 4-state QuoteScope: ch8=body, ch9=quoted/code, ch10=unclosed, ch11=quote/code delimiter boundary
     qscope = compute_quote_scope_v500(clean_text)
     loc8_np: Optional[np.ndarray] = None
-    g19 = 0.0
     if charlm is not None and sub_offs:
         try:
             full_offs = [(0, 0)] + list(sub_offs) + [(0, 0)]
             loc8_np = np.asarray(charlm.extract_token_local_8ch(clean_text, full_offs), dtype=np.float32)
         except Exception:
             loc8_np = None
-        try:
-            g9 = np.asarray(charlm.extract_9d([clean_text]), dtype=np.float32).reshape(-1)
-            if g9.size > 0 and np.isfinite(g9).any():
-                gf = np.nan_to_num(g9, nan=0.0, posinf=4.0, neginf=-4.0)
-                if gf.size >= 9:
-                    g19 = float(math.tanh(float(gf[8]) / 4.0))
-                else:
-                    g19 = float(math.tanh(float(gf[0])))
-        except Exception:
-            g19 = 0.0
-
-    canon_b6 = (
-        float(cmeta.homoglyph_ratio),
-        float(cmeta.invisible_log),
-        float(cmeta.astral_math_ratio),
-        float(cmeta.bidi_flag),
-        float(cmeta.fullwidth_ratio),
-        float(cmeta.spoof_any),
-    )
 
     n_sub = min(len(sub_ids), max(0, L - 2))
     if loc8_np is not None and loc8_np.ndim == 2 and loc8_np.shape[1] >= 8:
@@ -3387,22 +4146,79 @@ def _encode_head_tail_side20_v500(
         elif int(loc8_np.shape[0]) >= n_sub:
             side[1 : 1 + n_sub, 0:8] = torch.from_numpy(loc8_np[:n_sub, :8])
 
-    for k in range(n_sub):
-        pos = 1 + k
-        a, b = sub_offs[k]
-        qs = int(qscope[a:b].max()) if (b > a and qscope.size > 0) else 0
-        side[pos, 8 + max(0, min(2, qs))] = 1.0
-        side[pos, 11] = 1.0 if int(sub_ids[k]) >= byte_off else 0.0
-        side[pos, 12] = min(1.0, float(max(0, b - a)) / 8.0)
-        side[pos, 13] = canon_b6[0]
-        side[pos, 14] = canon_b6[1]
-        side[pos, 15] = canon_b6[2]
-        side[pos, 16] = canon_b6[3]
-        side[pos, 17] = canon_b6[4]
-        side[pos, 18] = canon_b6[5]
-        side[pos, 19] = g19
+    if n_sub > 0:
+        side_np = np.zeros((n_sub, 12), dtype=np.float32)  # ch8..ch19 strictly over valid sub-tokens!
+        for k in range(n_sub):
+            a, b = sub_offs[k]
+            qs = int(qscope[a:b].max()) if (b > a and qscope.size > 0) else 0
+            side_np[k, max(0, min(2, qs))] = 1.0
+            if b > a:
+                span_s = clean_text[a:b]
+                if any(ch in _QUOTE_DELIM_CHARS_V500 for ch in span_s):
+                    side_np[k, 3] = 1.0
 
+        # ch12..ch16: Exact contiguous-segment CharLM LLR kinematics & dispersion (0 3-zone splice artifacts, P1 === 0.0!)
+        ppl = side[1 : 1 + n_sub, 0].numpy().astype(np.float32, copy=False)
+        seg_bounds: List[Tuple[int, int]] = []
+        s_start = 0
+        for ki in range(1, n_sub):
+            if int(keep_idx[ki]) != int(keep_idx[ki - 1]) + 1:
+                seg_bounds.append((s_start, ki))
+                s_start = ki
+        seg_bounds.append((s_start, n_sub))
+        for sa, sb in seg_bounds:
+            sln = sb - sa
+            seg = ppl[sa:sb]
+            if sln >= 2:
+                vel = np.zeros((sln,), dtype=np.float32)
+                vel[1:] = seg[1:] - seg[:-1]
+                side_np[sa:sb, 4] = np.clip(vel, -8.0, 8.0)  # ch12
+            if sln >= 3:
+                acc = np.zeros((sln,), dtype=np.float32)
+                acc[1:-1] = seg[2:] - 2.0 * seg[1:-1] + seg[:-2]
+                side_np[sa:sb, 5] = np.clip(acc, -10.0, 10.0)  # ch13
+            if sln >= 2:
+                seg_pad = np.pad(seg, (2, 2), mode="edge")
+                w0, w1, w2, w3, w4 = seg_pad[0:sln], seg_pad[1:sln + 1], seg_pad[2:sln + 2], seg_pad[3:sln + 3], seg_pad[4:sln + 4]
+                w_mu = (w0 + w1 + w2 + w3 + w4) * 0.2
+                w_var = ((w0 - w_mu) ** 2 + (w1 - w_mu) ** 2 + (w2 - w_mu) ** 2 + (w3 - w_mu) ** 2 + (w4 - w_mu) ** 2) * 0.2
+                side_np[sa:sb, 6] = np.clip(np.sqrt(np.maximum(0.0, w_var)), 0.0, 8.0)  # ch14
+                w_max = np.maximum(np.maximum(np.maximum(w0, w1), np.maximum(w2, w3)), w4)
+                w_min = np.minimum(np.minimum(np.minimum(w0, w1), np.minimum(w2, w3)), w4)
+                side_np[sa:sb, 7] = np.clip(w_max - w_min, 0.0, 10.0)  # ch15
+        mu_f64 = float(ppl.sum(dtype=np.float64)) / float(max(1, n_sub))
+        side_np[:, 8] = np.clip(ppl - np.float32(mu_f64), -8.0, 8.0)  # ch16
+
+        # ch17..ch19: Exact sub_offs-projected enum / newline / contact-model-price structural masks (P1 === 0.0!)
+        enum_spans = [(m.start(), min(clen, m.end())) for m in _ENUM_MARKER_RE_V500.finditer(clean_text)]
+        nl_spans: List[Tuple[int, int]] = []
+        if "\n" in clean_text:
+            pos_nl = clean_text.find("\n")
+            while pos_nl != -1:
+                nl_spans.append((max(0, pos_nl - 1), min(clen, pos_nl + 2)))
+                pos_nl = clean_text.find("\n", pos_nl + 1)
+        cm_spans = [(m.start(), min(clen, m.end())) for m in _CONTACT_MODEL_RE_V500.finditer(clean_text)]
+        if enum_spans or nl_spans or cm_spans:
+            for k in range(n_sub):
+                a, b = sub_offs[k]
+                if b <= a:
+                    continue
+                if enum_spans and any((s < b and e > a) for s, e in enum_spans):
+                    side_np[k, 9] = 1.0  # ch17
+                if nl_spans and any((s < b and e > a) for s, e in nl_spans):
+                    side_np[k, 10] = 1.0  # ch18
+                if cm_spans and any((s < b and e > a) for s, e in cm_spans):
+                    side_np[k, 11] = 1.0  # ch19
+
+        side[1 : 1 + n_sub, 8:20] = torch.from_numpy(side_np)
+
+    # Enforce strict zeroing at BOS (0) and EOS/PAD (>= 1 + n_sub) for bit-exact P1 === 0.0!
+    side[0, :] = 0.0
+    if 1 + n_sub < L:
+        side[1 + n_sub :, :] = 0.0
     side = torch.nan_to_num(side, nan=0.0, posinf=0.0, neginf=0.0)
+    if return_char_offsets:
+        return ids, mask, side, clean_text, sub_offs[:n_sub]
     return ids, mask, side, clean_text
 
 
@@ -3611,6 +4427,14 @@ def extract_meta_features_v500(
                 x48[i, 46] = min(6.0, math.log1p(max(0.0, dur_s)) * 0.5)
                 x48[i, 47] = 1.0 if (has_view and has_coin and coin_c > 0.0 and like_c > 0.0) else 0.0
                 m7[i, 6] = 1.0
+            # Lead Catch 4: gate bare-text m7[0, 2] strictly on real browser/thread/page/video context
+            # so text-only inputs always yield m7 === 0 -> drift0 === 0.0!
+            has_real_ctx = bool(
+                m7[i, 1] > 0.5 or m7[i, 3] > 0.5 or m7[i, 4] > 0.5 or m7[i, 5] > 0.5 or m7[i, 6] > 0.5
+            )
+            if not has_real_ctx:
+                m7[i, 0] = 0.0
+                m7[i, 2] = 0.0
 
         if want_pr:
             # Group 0 (0..3): risk jump-link/pin/top/dup cues
@@ -3722,7 +4546,7 @@ def extract_meta_features_v500(
 _E1_EMOJIS_V500: Tuple[str, ...] = ("😊", "🐧", "✨", "🔥", "🎉", "💡", "👍", "😂")
 _E1_EMOTES_V500: Tuple[str, ...] = ("[doge]", "[吃瓜]", "[笑哭]", "[捂脸]", "[思考]")
 _E1_TRAILING_MENTIONS_V500: Tuple[str, ...] = (" @好友", " @路人", " @UP主")
-_E1_LEADING_MENTIONS_V500: Tuple[str, ...] = ("@路人甲 ", "@网友B ", "@UP主 ")
+_E1_LEADING_MENTIONS_V500: Tuple[str, ...] = ("@路人甲 ", "@网友B ", "@UP主 ", "回复 @用户 : ")
 _E1_ALL_PUNCT_RE_V500 = re.compile(r"[，,。！？!?;；：:、]+")
 _LN2_F32 = float(math.log(2.0))
 
@@ -3896,7 +4720,7 @@ def splice_hah_text_v500(
 
 
 class TextCommentDatasetV500(torch.utils.data.Dataset):
-    """Pure-text dataset emitting `INT32` `token_ids` & `eg_ids` + `tok_side20` (`canon_ver=5`)."""
+    """Pure-text dataset emitting `INT32` `token_ids` & `eg_ids` + `tok_side20` (`canon_ver=5`), gold/HAH `span_mask`, and 4T bridge arrays."""
 
     def __init__(
         self,
@@ -3911,6 +4735,8 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         seed: int = 500,
         enable_hah_splice: Optional[bool] = None,
         hah_splice_p: float = 0.08,
+        teacher_bridge: Optional[Mapping[str, np.ndarray]] = None,
+        feature_cache: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.records = list(records)
         self.max_len = int(max_len)
@@ -3922,6 +4748,8 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         self.seed = int(seed)
         self.enable_hah_splice = bool(self.training) if enable_hah_splice is None else bool(enable_hah_splice)
         self.hah_splice_p = float(np.clip(hah_splice_p, 0.0, 1.0))
+        self.teacher_bridge = dict(teacher_bridge) if teacher_bridge is not None else None
+        self.feature_cache = feature_cache
         self._draw_seq: int = 0
 
         self._hu_pool: List[int] = []
@@ -3942,13 +4770,19 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                 ya_v, ok_ya = _safe_float(rec.get("y_ai"), -1.0)
                 if (not ok_ya) or ya_v < 0.0:
                     continue
-                if ya_v <= 0.05:
+                # Exclude Q3 / promo humans from `_hu_pool` (prevents 9,478 Q3 promo donors leaking into H-A-H!)
+                raw_pr_d = rec.get("y_pr") if rec.get("y_pr") is not None else rec.get("y_promo")
+                y_pr_d, ok_prd = _safe_float(raw_pr_d, 0.0)
+                has_pr_d = _safe_float(rec.get("has_pr"), 1.0 if (raw_pr_d is not None and ok_prd and y_pr_d >= 0.0) else 0.0)[0]
+                is_q3_d = (_safe_float(rec.get("is_q3"), 0.0)[0] > 0.5) or (has_pr_d > 0.5 and y_pr_d >= 0.5)
+                if ya_v < 0.5 and (not is_q3_d):
                     self._hu_pool.append(i_r)
                     if tl <= 110:
                         self._hu_short_pool.append(i_r)
                     elif tl >= 120:
                         self._hu_long_pool.append(i_r)
-                elif ya_v >= 0.95 and tl >= 32:
+                elif ya_v >= 0.85 and tl >= 32:
+                    # Widened from >=0.95 to >=0.85 (+64,253 clean AI donors!)
                     self._ai_pool.append(i_r)
             if not self._hu_short_pool:
                 self._hu_short_pool = list(self._hu_pool)
@@ -4036,7 +4870,8 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         if has_ai <= 0.5:
             is_hu_clean = 0.0
         else:
-            default_hu = 1.0 if (bool(r.get("is_ood_clean_hu")) or y_ai_f <= 0.05) else 0.0
+            # P0 fix (#745): restore 11,318 clean borderline humans (0.05 < y_ai < 0.50, is_soft_t2 <= 0.5)!
+            default_hu = 1.0 if (bool(r.get("is_ood_clean_hu")) or (y_ai_f < 0.5 and is_soft_t2 <= 0.5)) else 0.0
             is_hu_clean, _ = _safe_float(r.get("is_hu_clean"), default_hu)
         y_sub8_f, has_sub8 = _safe_float(r.get("y_sub8"), -1.0)
         y_sub8_i = int(round(y_sub8_f)) if has_sub8 else -1
@@ -4046,7 +4881,11 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         tok_obj = _load_v500_tokenizer(self.tokenizer_path) if self.tokenizer_path else None
         charlm_obj = _load_v500_charlm(self.charlm_path) if (self.tokenizer_path and self.charlm_path) else None
 
-        # Optional `L4` online `H-A-H` / `H-H` splicing (100% `ai_token_overlap >= 16` inside `max_len`!)
+        did_splice = False
+        spliced_ai = False
+        splice_ai_substr = ""
+
+        # Optional `L4` online `H-A-H` / `H-H` splicing (100% `ai_token_overlap >= 16` inside 3-zone `max_len`!)
         if (
             self.enable_hah_splice
             and self.hah_splice_p > 0.0
@@ -4059,11 +4898,10 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
             and self._ai_pool
         ):
             orig_len = len(raw_text_in)
-            did_splice = False
-            spliced_ai = False
             def _donor_text(rec_d: Mapping[str, Any]) -> str:
                 return str(rec_d.get("text") if rec_d.get("text") is not None else (rec_d.get("raw_text") or ""))
-            if orig_len >= 150 and float(rng.random()) < min(0.48, self.hah_splice_p * 3.2):
+            # Lowered >=150c splice prob 25.6% -> ~10.8% (min(0.16, p*1.35)) to stop starving clean long humans!
+            if orig_len >= 150 and float(rng.random()) < min(0.16, self.hah_splice_p * 1.35):
                 did_splice = True
                 if float(rng.random()) < 0.65:
                     spliced_ai = True
@@ -4077,11 +4915,12 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                         if tok_obj is None or _count_tok_len_v500(cand_ai, tok_obj) >= min_ai_t:
                             break
                     raw_text_in, _n_ai_t = splice_hah_text_v500(h1_s, ai_s, h2_s, max_len=L, tok=tok_obj, min_ai_tokens=min_ai_t)
+                    splice_ai_substr = ai_s[: min(len(ai_s), 160)].strip()
                 else:
                     h1_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:240]
                     h2_s = _donor_text(self.records[self._hu_pool[int(rng.integers(len(self._hu_pool)))]])[:240]
                     raw_text_in = f"{h1_s}\n{h2_s}"
-            elif 65 <= orig_len < 150 and float(rng.random()) < min(0.32, self.hah_splice_p * 2.2):
+            elif 65 <= orig_len < 150 and float(rng.random()) < min(0.14, self.hah_splice_p * 1.25):
                 did_splice = True
                 if float(rng.random()) < 0.72:
                     spliced_ai = True
@@ -4094,6 +4933,7 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                         if tok_obj is None or _count_tok_len_v500(cand_ai, tok_obj) >= min_ai_t:
                             break
                     raw_text_in, _n_ai_t = splice_hah_text_v500(h1_s, ai_s, "", max_len=L, tok=tok_obj, min_ai_tokens=min_ai_t)
+                    splice_ai_substr = ai_s[: min(len(ai_s), 160)].strip()
                 else:
                     h1_s = _donor_text(self.records[self._hu_short_pool[int(rng.integers(len(self._hu_short_pool)))]])[:95]
                     h2_s = _donor_text(self.records[self._hu_short_pool[int(rng.integers(len(self._hu_short_pool)))]])[:95]
@@ -4102,6 +4942,7 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                 has_ai = 1.0
                 has_st = 0.0
                 is_q3 = 0.0
+                sample_w = 1.0
                 if spliced_ai:
                     y_ai_i = 1
                     y_ai_soft = 1.0
@@ -4115,33 +4956,138 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                     y_sub8_i = 1
                     is_hu_clean = 1.0
 
-        if r.get("token_ids") is not None:
-            raw_ids = list(r.get("token_ids") or [])
-            ids = torch.zeros((L,), dtype=torch.int32)
-            mask = torch.zeros((L,), dtype=torch.float32)
-            n = min(L, len(raw_ids))
-            if n > 0:
-                ids[:n] = torch.tensor(raw_ids[:n], dtype=torch.int32)
-                mask[:n] = 1.0
-            side = torch.zeros((L, 20), dtype=torch.float32)
-            if r.get("tok_side20") is not None and n > 0:
-                s_t = torch.as_tensor(r["tok_side20"], dtype=torch.float32)
-                nr = min(n, int(s_t.shape[0]))
-                side[:nr] = s_t[:nr, :20]
-            clean_text = raw_text_in
-        elif tok_obj is not None and raw_text_in:
-            ids, mask, side, clean_text = _encode_head_tail_side20_v500(raw_text_in, L, tok_obj, charlm_obj)
-        else:
-            ids = torch.zeros((L,), dtype=torch.int32)
-            mask = torch.zeros((L,), dtype=torch.float32)
-            side = torch.zeros((L, 20), dtype=torch.float32)
-            clean_text = raw_text_in
+        sub_offs_enc: List[Tuple[int, int]] = []
+        used_cache = False
+        if (not did_splice) and (self.feature_cache is not None) and (r.get("token_ids") is None):
+            fc_off = self.feature_cache.get("offsets")
+            if fc_off is not None and idx + 1 < len(fc_off):
+                s_c = int(fc_off[idx])
+                e_c = int(fc_off[idx + 1])
+                n_c = min(L, max(0, e_c - s_c))
+                ids = torch.zeros((L,), dtype=torch.int32)
+                mask = torch.zeros((L,), dtype=torch.float32)
+                side = torch.zeros((L, 20), dtype=torch.float32)
+                if n_c > 0:
+                    ids[:n_c] = torch.from_numpy(np.asarray(self.feature_cache["ids"][s_c : s_c + n_c], dtype=np.int32).copy())
+                    mask[:n_c] = 1.0
+                    side[:n_c] = torch.from_numpy(np.asarray(self.feature_cache["side_f16"][s_c : s_c + n_c], dtype=np.float32))
+                fc_span = self.feature_cache.get("span_u8")
+                span_mask = torch.zeros((L,), dtype=torch.float32)
+                has_span_f = 0.0
+                if fc_span is not None and n_c > 0:
+                    sp_v = np.asarray(fc_span[s_c : s_c + n_c], dtype=np.float32)
+                    if float(sp_v.sum()) > 0.5:
+                        span_mask[:n_c] = torch.from_numpy(sp_v)
+                        has_span_f = 1.0
+                if has_span_f <= 0.5 and has_ai > 0.5 and is_soft_t2 <= 0.5 and y_ai_i == 0:
+                    # Clean human rows provide negative span supervision in CSR cached path too (mirrors uncached!)
+                    has_span_f = 1.0
+                fc_ct = self.feature_cache.get("clean_texts")
+                clean_text = str(fc_ct[idx]) if (fc_ct is not None and idx < len(fc_ct)) else raw_text_in
+                used_cache = True
+
+        if not used_cache:
+            span_mask = torch.zeros((L,), dtype=torch.float32)
+            has_span_f = 0.0
+            if r.get("token_ids") is not None:
+                raw_ids = list(r.get("token_ids") or [])
+                ids = torch.zeros((L,), dtype=torch.int32)
+                mask = torch.zeros((L,), dtype=torch.float32)
+                n = min(L, len(raw_ids))
+                if n > 0:
+                    ids[:n] = torch.tensor(raw_ids[:n], dtype=torch.int32)
+                    mask[:n] = 1.0
+                side = torch.zeros((L, 20), dtype=torch.float32)
+                if r.get("tok_side20") is not None and n > 0:
+                    s_t = torch.as_tensor(r["tok_side20"], dtype=torch.float32)
+                    nr = min(n, int(s_t.shape[0]))
+                    side[:nr] = s_t[:nr, :20]
+                clean_text = raw_text_in
+            elif tok_obj is not None and raw_text_in:
+                ids, mask, side, clean_text, sub_offs_enc = _encode_head_tail_side20_v500(
+                    raw_text_in, L, tok_obj, charlm_obj, return_char_offsets=True
+                )
+            else:
+                ids = torch.zeros((L,), dtype=torch.int32)
+                mask = torch.zeros((L,), dtype=torch.float32)
+                side = torch.zeros((L, 20), dtype=torch.float32)
+                clean_text = raw_text_in
+
+            # Project gold `ai_char_spans` (12,124 D2a rows) OR online HAH spliced AI span -> token `span_mask`!
+            if sub_offs_enc:
+                char_spans: List[Tuple[int, int]] = []
+                if did_splice and spliced_ai and splice_ai_substr:
+                    c_ai, _ = canonicalize_text_v500(splice_ai_substr)
+                    if c_ai:
+                        probe = c_ai[: min(len(c_ai), 24)]
+                        p_hit = clean_text.find(probe)
+                        if p_hit >= 0:
+                            char_spans.append((p_hit, min(len(clean_text), p_hit + len(c_ai))))
+                elif (not did_splice) and isinstance(r.get("ai_char_spans"), list) and r.get("ai_char_spans"):
+                    raw_len = len(raw_text_in)
+                    for sp in r["ai_char_spans"]:
+                        if isinstance(sp, (list, tuple)) and len(sp) >= 2:
+                            try:
+                                a_sp, b_sp = int(sp[0]), int(sp[1])
+                                if b_sp > a_sp:
+                                    if clean_text != raw_text_in and 0 <= a_sp < b_sp <= raw_len:
+                                        c_sp, _ = canonicalize_text_v500(raw_text_in[a_sp:b_sp])
+                                        if c_sp:
+                                            p_hit = clean_text.find(c_sp[: min(len(c_sp), 24)])
+                                            if p_hit >= 0:
+                                                char_spans.append((p_hit, min(len(clean_text), p_hit + len(c_sp))))
+                                                continue
+                                    char_spans.append((a_sp, b_sp))
+                            except Exception:
+                                pass
+                if char_spans:
+                    n_pos_sp = 0
+                    for k_sp, (a_t, b_t) in enumerate(sub_offs_enc):
+                        if b_t > a_t and any((sa < b_t and sb > a_t) for sa, sb in char_spans):
+                            span_mask[1 + k_sp] = 1.0
+                            n_pos_sp += 1
+                    if n_pos_sp > 0:
+                        has_span_f = 1.0
+                elif has_ai > 0.5 and is_soft_t2 <= 0.5 and y_ai_i == 0:
+                    # Clean human rows provide negative span supervision (all valid tokens = 0.0)
+                    has_span_f = 1.0
+
+        # Post-quarantine 4-Teacher bridge targets (zeroed automatically on online HAH-spliced rows!)
+        tb_ai = 0.0
+        tb_pr = 0.0
+        tb_var_ai = 0.0
+        tb_var_pr = 0.0
+        tb_has = 0.0
+        tb_has_pr = 0.0
+        tb_has_sub8 = 0.0
+        tb_sub8 = torch.zeros((8,), dtype=torch.float32)
+        if (not did_splice) and (self.teacher_bridge is not None):
+            hb_arr = self.teacher_bridge.get("has_bridge_ai", self.teacher_bridge.get("has_bridge"))
+            hb_pr_arr = self.teacher_bridge.get("has_bridge_pr", hb_arr)
+            if hb_arr is not None and idx < len(hb_arr) and float(hb_arr[idx]) > 0.5:
+                tb_has = 1.0
+                tb_ai = float(self.teacher_bridge["t_ai_4t"][idx])
+                if "t_ev_var_ai" in self.teacher_bridge:
+                    tb_var_ai = float(self.teacher_bridge["t_ev_var_ai"][idx])
+            if hb_pr_arr is not None and idx < len(hb_pr_arr) and float(hb_pr_arr[idx]) > 0.5:
+                tb_has_pr = 1.0
+                tb_pr = float(self.teacher_bridge["t_pr_4t"][idx])
+                if "t_ev_var_pr" in self.teacher_bridge:
+                    tb_var_pr = float(self.teacher_bridge["t_ev_var_pr"][idx])
+            if tb_has > 0.5 or tb_has_pr > 0.5:
+                hs8_arr = self.teacher_bridge.get("has_sub8_bridge")
+                s8_arr = self.teacher_bridge.get("t_sub8_3oof")
+                if hs8_arr is not None and s8_arr is not None and idx < len(hs8_arr) and float(hs8_arr[idx]) > 0.5:
+                    tb_has_sub8 = 1.0
+                    tb_sub8 = torch.from_numpy(np.asarray(s8_arr[idx], dtype=np.float32).copy())
 
         item: Dict[str, Any] = {
             "token_ids": ids,
             "attn_mask": mask,
             "eg_ids": compute_engram_ids_v500(ids, vocab_mod=self.engram_prime_mod),
             "tok_side20": side,
+            "span_mask": span_mask,
+            "has_span": torch.tensor(has_span_f, dtype=torch.float32),
             "has_ai": torch.tensor(has_ai, dtype=torch.float32),
             "y_ai": torch.tensor(y_ai_i, dtype=torch.int32),
             "y_ai_cls": torch.tensor(y_ai_i, dtype=torch.int32),
@@ -4156,6 +5102,14 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
             "t_pr_s012_3": t_pr_3,
             "has_st_3class": torch.tensor(has_st_3class, dtype=torch.float32),
             "has_st": torch.tensor(has_st, dtype=torch.float32),
+            "t_ai_4t": torch.tensor(tb_ai, dtype=torch.float32),
+            "t_pr_4t": torch.tensor(tb_pr, dtype=torch.float32),
+            "t_ev_var_ai": torch.tensor(tb_var_ai, dtype=torch.float32),
+            "t_ev_var_pr": torch.tensor(tb_var_pr, dtype=torch.float32),
+            "has_bridge": torch.tensor(tb_has, dtype=torch.float32),
+            "has_bridge_pr": torch.tensor(tb_has_pr, dtype=torch.float32),
+            "t_sub8_3oof": tb_sub8,
+            "has_sub8_bridge": torch.tensor(tb_has_sub8, dtype=torch.float32),
             "is_soft_t2": torch.tensor(is_soft_t2, dtype=torch.float32),
             "is_q3": torch.tensor(is_q3, dtype=torch.float32),
             "is_hu_clean": torch.tensor(is_hu_clean, dtype=torch.float32),
@@ -4163,6 +5117,7 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
             "cleanlab_w": torch.tensor(cleanlab_w, dtype=torch.float32),
             "sample_weight": torch.tensor(sample_w, dtype=torch.float32),
             "raw_text": clean_text,
+            "e1_raw_text": raw_text_in,
         }
         if self.emit_e1 and tok_obj is not None and raw_text_in:
             e1_rng = rng if rng is not None else self._next_rng(idx)
@@ -4293,7 +5248,7 @@ def build_text_sample_weights_v500(
     *,
     max_weight_cap: float = 4.5,
 ) -> np.ndarray:
-    """Build `v320` bucket/slice sampling weights (`56/36/8` HU/AI/T2, `~3.87%` Q3, `len>300`, `<=4.5x` cap per `L2`)."""
+    """Build L33-balanced `v320` per-pack sampling weights (`56/36/8` HU/AI/T2, `ge300 HU:AI ~1.83`, `eff_ep <= 4.0`)."""
     n = len(records)
     if n == 0:
         return np.zeros((0,), dtype=np.float64)
@@ -4318,35 +5273,43 @@ def build_text_sample_weights_v500(
         t_len = int(t_len_f) if (has_tl and t_len_f > 0.0) else len(str(r.get("text") or r.get("raw_text") or ""))
         pack_id = str(r.get("pack_id") or "")
 
+        # Faithful L33 v3.2.0 --v320-sampler per-pack weights (restores v300_legacy ~68%, W3/D4_or ~1.25%, D3 ~4.3%!)
         w = 1.0
         if is_q3 or pack_id == "v320_D1b_q3_hu_pr":
-            w = 3.6
+            w = 1.85
         elif s8 == 6 or pack_id == "v320_D1a_q1_ai_pr":
-            w = 2.6
+            w = 2.20
         elif s8 == 5 or pack_id == "v320_D2a_hybrid_long":
-            w = 2.4
+            w = 2.20
         elif s8 == 4 or pack_id == "v320_D3_stealth_ai":
-            w = 1.5
-        elif s8 == 7:
-            w = 1.0
+            w = 1.40
         elif s8 == 1:
-            w = 1.45
+            w = 1.25
+        elif s8 == 7:
+            w = 1.00
 
-        if _safe_float(r.get("hard_neg"), 0.0)[0] > 0.5:
-            w = max(w, 2.8)
+        if pack_id == "v320_D2b_pre2022_long_armor":
+            w = 1.15 if t_len >= 600 else 0.55
+        elif pack_id == "v320_D1c_q4_brand_hn":
+            w = 1.10
+        elif pack_id == "v320_D4_antiai_quoted_hu":
+            w = 1.75
+        elif pack_id == "v320_D2b_modern_long_hu":
+            w = 1.50
+
+        if _safe_float(r.get("hard_neg"), 0.0)[0] > 0.5 and pack_id == "":
+            w = max(w, 2.40)
+        if _safe_float(r.get("has_quoted_ai"), 0.0)[0] > 0.5:
+            w = max(w, 2.60)
         orig6 = str(r.get("eff_origin_6way") or "")
         if orig6 == "Script-Plugin-Bot":
-            w = max(w, 3.6)
+            w = max(w, 2.40)
         elif orig6 == "Human-Assisted":
-            w = max(w, 4.5)
-        if _safe_float(r.get("is_hybrid"), 0.0)[0] > 0.5:
-            w = max(w, 3.0)
-        if _safe_float(r.get("has_quoted_ai"), 0.0)[0] > 0.5 or pack_id == "v320_D4_antiai_quoted_hu":
-            w = max(w, 3.8)
-        if t_len > 300 and is_soft == 0:
-            w = min(float(max_weight_cap), w * 2.0)
+            w = max(w, 2.40)
+        if ok_ai and y_ai_f >= 0.5 and is_soft == 0 and t_len >= 260:
+            w = max(w, 2.20)
         if _safe_float(r.get("is_targeted_v215"), 0.0)[0] > 0.5:
-            w = min(float(max_weight_cap), w * 1.15)
+            w = min(float(max_weight_cap), w * 1.20)
         raw_w[i] = min(float(max_weight_cap), max(0.25, w))
 
         if is_soft == 1 or s8 == 7:
@@ -4362,9 +5325,10 @@ def build_text_sample_weights_v500(
         for c_i, m_v in tgt_mass.items():
             cm = cls_id == c_i
             if bool(cm.any()):
-                s_c = float(raw_w[cm].sum())
+                sub_w = _cap_and_normalize_sample_weights_v500(raw_w[cm], max_weight_cap=max_weight_cap)
+                s_c = float(sub_w.sum())
                 if s_c > 0.0:
-                    raw_w[cm] = raw_w[cm] / s_c * (m_v / present_mass)
+                    raw_w[cm] = sub_w / s_c * (m_v / present_mass)
     return _cap_and_normalize_sample_weights_v500(raw_w, max_weight_cap=max_weight_cap)
 
 
@@ -5574,10 +6538,46 @@ def _smoke_test() -> None:
     print(f"[v500_firewall_and_data] SMOKE PASS in {dt:.3f}s | g0_purged={receipt['g0_post']['n_purged_total']} | omni_keys={len(ob)}")
 
 
-if __name__ == "__main__":
-    import sys
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    import argparse
 
-    if "--smoke-test" in sys.argv:
+    ap = argparse.ArgumentParser(description="MeguvizCAC v5.0.0 Data Firewall, Smoke Suite & Quarantined CharLM Rebuilder")
+    ap.add_argument("--smoke-test", action="store_true", help="Run self-contained CPU firewall & dataset verification suite")
+    ap.add_argument("--rebuild-charlm", action="store_true", help="Rebuild high-capacity MGLM140 charlm_v500.bin from quarantined train texts")
+    ap.add_argument("--text-train-jsonl", type=str, default="", help="Path to quarantined text training .jsonl/.jsonl.gz")
+    ap.add_argument("--splits-json", type=str, default="", help="Path to splits JSON for 0/0/0 video/creator holdout quarantine")
+    ap.add_argument("--video-meta-backfill", type=str, default="", help="Optional video_meta_backfill JSON for creator quarantine")
+    ap.add_argument("--cacbench-id-holdout", type=str, default="", help="Comma-separated ID-only CACBench v1/v2 pack_cert JSONs (0 raw text reads)")
+    ap.add_argument("--out-charlm", type=str, default="", help="Output path for rebuilt MGLM140 CharLM binary")
+    ap.add_argument("--max-chars", type=int, default=256, help="Max characters scored per document in CharLM")
+    ap.add_argument("--nk-order2", type=int, default=24000, help="Top-K retained 2-gram entries")
+    ap.add_argument("--nk-order3", type=int, default=15000, help="Top-K retained 3-gram entries")
+    ap.add_argument("--nk-order4", type=int, default=10000, help="Top-K retained 4-gram entries")
+    ap.add_argument("--min-count2", type=int, default=3, help="Minimum count for 2-gram retention")
+    ap.add_argument("--min-count3", type=int, default=3, help="Minimum count for 3-gram retention")
+    ap.add_argument("--min-count4", type=int, default=4, help="Minimum count for 4-gram retention")
+    args = ap.parse_args(list(argv) if argv is not None else None)
+
+    if args.smoke_test:
         _smoke_test()
-    else:
-        print("Use --smoke-test to run the CPU verification suite.")
+        return 0
+    if args.rebuild_charlm:
+        if not args.text_train_jsonl or not args.out_charlm:
+            ap.error("--rebuild-charlm requires both --text-train-jsonl and --out-charlm")
+        rebuild_charlm_v500(
+            text_train_jsonl=args.text_train_jsonl,
+            out_charlm=args.out_charlm,
+            splits_json=(args.splits_json or None),
+            video_meta_backfill=(args.video_meta_backfill or None),
+            cacbench_id_holdout=(args.cacbench_id_holdout or None),
+            max_chars=int(args.max_chars),
+            nk_limits=(int(args.nk_order2), int(args.nk_order3), int(args.nk_order4)),
+            min_counts=(int(args.min_count2), int(args.min_count3), int(args.min_count4)),
+        )
+        return 0
+    print("Use --smoke-test or --rebuild-charlm (see --help).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

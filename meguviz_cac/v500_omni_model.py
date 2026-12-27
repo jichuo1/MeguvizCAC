@@ -61,6 +61,7 @@ from .v500_omni_spec import (
     CTC_BLANK_IDX,
     CTC_SPECIAL_PREFIX_LEN,
     CTC_STUDENT_LOGITS,
+    DEFAULT_LARDO_PLAN_V500,
     FORBIDDEN_ONNX_OPS_V500,
     FP16_LN_EPS_SUBLN,
     FP16_LN_EPS_TRUNK,
@@ -329,6 +330,28 @@ class QLoraLinearV500(nn.Module):
             self.w_eff_f32 = weff_f32
             self.w_eff = weff_f32.to(self.weight.dtype)
 
+    def _load_from_state_dict(
+        self,
+        state_dict: Dict[str, Any],
+        prefix: str,
+        local_metadata: Dict[str, Any],
+        strict: bool,
+        missing_keys: List[str],
+        unexpected_keys: List[str],
+        error_msgs: List[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        if self.lora_a is not None and self.lora_b is not None:
+            self.refresh_lora_buffers()
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "QLoraLinearV500":
+        res = super()._apply(fn, recurse=recurse)
+        if self.lora_a is not None and self.lora_b is not None:
+            self.refresh_lora_buffers()
+        return res
+
     def fold_lora_inplace(self) -> bool:
         """Fold affine LoRA delta into weight in FP32 so runtime LoRA nodes === 0."""
         if self.lora_a is None or self.lora_b is None:
@@ -398,6 +421,7 @@ class QConv1dV500(nn.Module):
         kernel_size: int,
         stride: int = 1,
         padding: int = 0,
+        dilation: int = 1,
         groups: int = 1,
         bias: bool = True,
         quant_mode: str = "w8_cout",
@@ -408,6 +432,7 @@ class QConv1dV500(nn.Module):
         self.kernel_size = int(kernel_size)
         self.stride = int(stride)
         self.padding = int(padding)
+        self.dilation = int(dilation)
         self.groups = int(groups)
         numel = self.out_ch * (self.in_ch // self.groups) * self.kernel_size
         qm = "fp16" if (self.groups > 1 or numel < 4096) else validate_no_u4_codec(quant_mode)
@@ -426,7 +451,7 @@ class QConv1dV500(nn.Module):
         w = _fake_quant_w8(self.weight, self.quant_mode) if self.qat_active else self.weight
         w = w if w.dtype == x.dtype else w.to(x.dtype)
         b = None if self.bias is None else (self.bias if self.bias.dtype == x.dtype else self.bias.to(x.dtype))
-        return F.conv1d(x, w, b, stride=self.stride, padding=self.padding, groups=self.groups)
+        return F.conv1d(x, w, b, stride=self.stride, padding=self.padding, dilation=self.dilation, groups=self.groups)
 
 
 class QConv2dV500(nn.Module):
@@ -649,6 +674,8 @@ def is_v500_decay_matrix_weight(name: str, p: torch.Tensor, dw_ids: Optional[Set
     if dw_ids is not None and id(p) in dw_ids:
         return False
     low = str(name or "").lower()
+    if low.endswith(".id_scale") or ".emb_eg" in low:
+        return False
     if "conv_pre_" in low or "canon_" in low:
         return True
     qat_flags, is_engram_emb = _tl.classify_v500_no_decay_and_engram_row0(name, tuple(p.shape))
@@ -751,24 +778,238 @@ def _sdpa_gqa_4d(
 # 3. Block 0: R0 Fast Router + 4H x [16,382, 32] Prime W8 Engram
 # ---------------------------------------------------------------------------
 
-class R0FastRouterV500(nn.Module):
-    """Lightweight Tier-0 text fast-filter (blocks ~70% clean short comments)."""
+class DilatedRepConv17V500(nn.Module):
+    """UniRepLKNet Dilated Reparam Block: trains 5 parallel branches, fuses algebraically into 1 Conv1d(k=17)."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.channels = int(channels)
+        self.fused = False
+        self.dw_main = QConv1dV500(self.channels, self.channels, kernel_size=17, padding=8, groups=self.channels, bias=False, quant_mode="fp16")
+        self.dw_k3 = QConv1dV500(self.channels, self.channels, kernel_size=3, padding=1, groups=self.channels, bias=False, quant_mode="fp16")
+        self.dw_k5_d1 = QConv1dV500(self.channels, self.channels, kernel_size=5, padding=2, dilation=1, groups=self.channels, bias=False, quant_mode="fp16")
+        self.dw_k5_d2 = QConv1dV500(self.channels, self.channels, kernel_size=5, padding=4, dilation=2, groups=self.channels, bias=False, quant_mode="fp16")
+        self.dw_k5_d4 = QConv1dV500(self.channels, self.channels, kernel_size=5, padding=8, dilation=4, groups=self.channels, bias=False, quant_mode="fp16")
+        self.id_scale = nn.Parameter(torch.full((1, self.channels, 1), 0.1, dtype=torch.float32))
+
+    def _merged_kernel(self) -> torch.Tensor:
+        w = self.dw_main.weight.detach().float().clone()
+        w[:, :, 7:10] = w[:, :, 7:10] + self.dw_k3.weight.detach().float()
+        w[:, :, 6:11] = w[:, :, 6:11] + self.dw_k5_d1.weight.detach().float()
+        w[:, :, 4:13:2] = w[:, :, 4:13:2] + self.dw_k5_d2.weight.detach().float()
+        w[:, :, 0:17:4] = w[:, :, 0:17:4] + self.dw_k5_d4.weight.detach().float()
+        w[:, :, 8] = w[:, :, 8] + self.id_scale.detach().float().view(self.channels, 1)
+        return w
+
+    @torch.no_grad()
+    def fuse_inplace(self) -> int:
+        if self.fused:
+            return 0
+        merged = self._merged_kernel()
+        self.dw_main.weight.copy_(merged.to(self.dw_main.weight.dtype))
+        self.dw_k3.weight.zero_()
+        self.dw_k5_d1.weight.zero_()
+        self.dw_k5_d2.weight.zero_()
+        self.dw_k5_d4.weight.zero_()
+        self.id_scale.zero_()
+        self.fused = True
+        return 1
+
+    def _load_from_state_dict(
+        self,
+        state_dict: Dict[str, Any],
+        prefix: str,
+        local_metadata: Dict[str, Any],
+        strict: bool,
+        missing_keys: List[str],
+        unexpected_keys: List[str],
+        error_msgs: List[str],
+    ) -> None:
+        # L1.1 6-state reload parity: inspect incoming state_dict directly before child loads!
+        branch_keys = (
+            prefix + "dw_k3.weight",
+            prefix + "dw_k5_d1.weight",
+            prefix + "dw_k5_d2.weight",
+            prefix + "dw_k5_d4.weight",
+            prefix + "id_scale",
+        )
+        has_main = (prefix + "dw_main.weight") in state_dict
+        present = [state_dict[k] for k in branch_keys if k in state_dict]
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        if (not has_main) and (not present):
+            # Partial warm-start (e.g. Peak v5.0.0 ZIP lacking RepConv17): preserve fresh multi-branch init!
+            self.fused = False
+        elif not present:
+            with torch.no_grad():
+                self.dw_k3.weight.zero_()
+                self.dw_k5_d1.weight.zero_()
+                self.dw_k5_d2.weight.zero_()
+                self.dw_k5_d4.weight.zero_()
+                self.id_scale.zero_()
+            self.fused = True
+        else:
+            branch_max = max(float(t.detach().abs().max().item()) for t in present)
+            self.fused = bool(branch_max <= 0.0)
+
+    def forward(self, x_bcl: torch.Tensor) -> torch.Tensor:
+        if self.fused:
+            return self.dw_main(x_bcl)
+        return (
+            self.dw_main(x_bcl)
+            + self.dw_k3(x_bcl)
+            + self.dw_k5_d1(x_bcl)
+            + self.dw_k5_d2(x_bcl)
+            + self.dw_k5_d4(x_bcl)
+            + self.id_scale.to(x_bcl.dtype) * x_bcl
+        )
+
+
+class R0StarRepASPV500(nn.Module):
+    """True-Peak Tier-0 R0StarRepASP-ANE (ZERO-U4, <=16,382 ANE Gather, 2xRepConv17-StarNet, 2H-ASP, F6-Isolated)."""
 
     def __init__(self, cfg: V500OmniConfig) -> None:
         super().__init__()
-        self.emb = QEmbeddingV500(cfg.vocab_size, cfg.r0_emb_dim, padding_idx=0, quant_mode="fp16")
-        self.conv = QConv1dV500(cfg.r0_emb_dim, cfg.r0_hid, kernel_size=3, padding=1, quant_mode="w8_cout")
-        self.fc = QLoraLinearV500(cfg.r0_hid, cfg.r0_hid, bias=True, quant_mode="w8_cout")
-        self.head_ai = QLoraLinearV500(cfg.r0_hid, 1, bias=True, quant_mode="fp16")
-        self.head_pr = QLoraLinearV500(cfg.r0_hid, 1, bias=True, quant_mode="fp16")
+        self.hid = int(cfg.r0_hid)
+        self.d_tok = int(cfg.r0_emb_dim)
+        self.d_eg = int(getattr(cfg, "r0_eg_dim", 8))
+        self.buckets = int(cfg.engram_buckets)
+        self.pr_hid = min(112, max(24, int(round(self.hid * 0.70))))
 
-    def forward(self, token_ids: torch.Tensor, attn_mask: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        m = attn_mask.to(self.emb.weight.dtype).unsqueeze(-1)
-        x = self.emb(token_ids) * m
-        h = F.silu(self.conv(x.transpose(1, 2))).transpose(1, 2) * m
-        pooled = h.sum(dim=1) / m.sum(dim=1).clamp_min(1.0)
-        z = F.silu(self.fc(pooled))
-        return self.head_ai(z).squeeze(-1), self.head_pr(z).squeeze(-1)
+        self.emb_tok = QEmbeddingV500(cfg.vocab_size, self.d_tok, padding_idx=0, quant_mode="fp16")
+        self.emb_eg0 = QEmbeddingV500(self.buckets, self.d_eg, padding_idx=0, quant_mode="w8_cout")
+        self.emb_eg1 = QEmbeddingV500(self.buckets, self.d_eg, padding_idx=0, quant_mode="w8_cout")
+        self.emb_eg2 = QEmbeddingV500(self.buckets, self.d_eg, padding_idx=0, quant_mode="w8_cout")
+        self.emb_eg3 = QEmbeddingV500(self.buckets, self.d_eg, padding_idx=0, quant_mode="w8_cout")
+
+        in_d = self.d_tok + 4 * self.d_eg
+        self.in_proj = QLoraLinearV500(in_d, self.hid, bias=False, quant_mode="w8_cout")
+
+        self.rep1 = DilatedRepConv17V500(self.hid)
+        self.ln1 = RMSNormV500(self.hid, eps=FP16_LN_EPS_TRUNK)
+        self.star1_a = QLoraLinearV500(self.hid, self.hid * 2, bias=False, quant_mode="w8_cout")
+        self.star1_b = QLoraLinearV500(self.hid, self.hid * 2, bias=False, quant_mode="w8_cout")
+        self.star1_o = QLoraLinearV500(self.hid * 2, self.hid, bias=False, quant_mode="w8")
+
+        self.rep2 = DilatedRepConv17V500(self.hid)
+        self.ln2 = RMSNormV500(self.hid, eps=FP16_LN_EPS_TRUNK)
+        self.star2_a = QLoraLinearV500(self.hid, self.hid * 2, bias=False, quant_mode="w8_cout")
+        self.star2_b = QLoraLinearV500(self.hid, self.hid * 2, bias=False, quant_mode="w8_cout")
+        self.star2_o = QLoraLinearV500(self.hid * 2, self.hid, bias=False, quant_mode="w8")
+
+        # 2-head Attentive Statistics Pooling (ASP)
+        self.asp_q = QLoraLinearV500(self.hid, 2, bias=False, quant_mode="fp16")
+
+        # Strictly F6-isolated AI branch + detached APD exit head + token span seam
+        self.ai_fc = QLoraLinearV500(self.hid * 4, self.hid, bias=True, quant_mode="w8")
+        self.ai_head = QLoraLinearV500(self.hid, 1, bias=True, quant_mode="fp16")
+        self.z_char_ai = QLoraLinearV500(self.hid, 32, bias=True, quant_mode="fp16")
+        self.apd_fc1 = QLoraLinearV500(33, 48, bias=True, quant_mode="fp16")
+        self.apd_fc2 = QLoraLinearV500(48, 1, bias=True, quant_mode="fp16")
+        self.tok_span_ai = QLoraLinearV500(self.hid, 1, bias=True, quant_mode="fp16")
+
+        # Strictly F6-isolated Promo branch + token span seam (ZERO AI tensors!)
+        self.pr_fc = QLoraLinearV500(self.hid * 4, self.pr_hid, bias=True, quant_mode="w8")
+        self.pr_head = QLoraLinearV500(self.pr_hid, 1, bias=True, quant_mode="fp16")
+        self.tok_span_pr = QLoraLinearV500(self.hid, 1, bias=True, quant_mode="fp16")
+
+        self.zero_r0_engram_row0_and_grads()
+
+    def zero_r0_engram_row0_and_grads(self) -> None:
+        for tbl in (self.emb_eg0, self.emb_eg1, self.emb_eg2, self.emb_eg3):
+            with torch.no_grad():
+                tbl.weight[0].zero_()
+            if tbl.weight.grad is not None:
+                tbl.weight.grad[0].zero_()
+
+    def fuse_repconv_inplace(self) -> int:
+        return int(self.rep1.fuse_inplace()) + int(self.rep2.fuse_inplace())
+
+    def _star(
+        self,
+        x: torch.Tensor,
+        m: torch.Tensor,
+        rep: DilatedRepConv17V500,
+        ln: RMSNormV500,
+        fa: QLoraLinearV500,
+        fb: QLoraLinearV500,
+        fo: QLoraLinearV500,
+    ) -> torch.Tensor:
+        h = rep((x * m).transpose(1, 2)).transpose(1, 2) * m
+        h = ln(h)
+        y = fo(fa(h) * F.silu(fb(h)))
+        return (x + y) * m
+
+    def forward(
+        self,
+        token_ids: torch.Tensor,
+        attn_mask: torch.Tensor,
+        eg_ids: Optional[torch.Tensor] = None,
+        *,
+        return_full: bool = False,
+    ) -> Tuple[torch.Tensor, ...]:
+        m = attn_mask.to(self.emb_tok.weight.dtype).unsqueeze(-1)
+        m1 = attn_mask.to(self.emb_tok.weight.dtype)
+        et = self.emb_tok(token_ids)
+        if eg_ids is None:
+            eg_ids = token_ids.new_zeros((token_ids.shape[0], 4, token_ids.shape[1]))
+        ids = eg_ids.clamp(0, self.buckets - 1)
+        e0 = self.emb_eg0(ids[:, 0, :])
+        e1 = self.emb_eg1(ids[:, 1, :])
+        e2 = self.emb_eg2(ids[:, 2, :])
+        e3 = self.emb_eg3(ids[:, 3, :])
+        x = self.in_proj(torch.cat([et, e0, e1, e2, e3], dim=-1)) * m
+        x = self._star(x, m, self.rep1, self.ln1, self.star1_a, self.star1_b, self.star1_o)
+        x = self._star(x, m, self.rep2, self.ln2, self.star2_a, self.star2_b, self.star2_o)
+
+        att_lg = self.asp_q(x) + (1.0 - m) * FP16_MASK_NEG
+        w = F.softmax(att_lg, dim=1) * m
+        w0 = w[:, :, 0:1]
+        w1 = w[:, :, 1:2]
+        mu0 = (w0 * x).sum(dim=1)
+        std0 = torch.sqrt(((w0 * (x - mu0.unsqueeze(1)) ** 2).sum(dim=1)).clamp_min(1e-6))
+        mu1 = (w1 * x).sum(dim=1)
+        std1 = torch.sqrt(((w1 * (x - mu1.unsqueeze(1)) ** 2).sum(dim=1)).clamp_min(1e-6))
+        asp = torch.cat([mu0, std0, mu1, std1], dim=-1)
+
+        h_ai = F.silu(self.ai_fc(asp))
+        z_r0_ai = _canon_zero(self.ai_head(h_ai).squeeze(-1))
+        h_pr = F.silu(self.pr_fc(asp))
+        z_r0_pr = _canon_zero(self.pr_head(h_pr).squeeze(-1))
+        if not return_full:
+            return z_r0_ai, z_r0_pr
+
+        z_char = self.z_char_ai(h_ai)
+        apd_in = torch.cat([z_char.detach(), z_r0_ai.detach().unsqueeze(-1)], dim=-1)
+        p_apd_safe = _canon_zero(torch.sigmoid(self.apd_fc2(F.silu(self.apd_fc1(apd_in))).squeeze(-1)))
+        r0_span_ai = _canon_zero(self.tok_span_ai(x).squeeze(-1) * m1)
+        r0_span_pr = _canon_zero(self.tok_span_pr(x).squeeze(-1) * m1)
+        return z_r0_ai, z_r0_pr, r0_span_ai, r0_span_pr, p_apd_safe
+
+
+# Backward-compatible class alias
+R0FastRouterV500 = R0StarRepASPV500
+
+
+class EBAHFusionV500(nn.Module):
+    """FP32-Monotonic Hard-Bounded R0+Deep Residual Arbitration (pure Min/Max, 0 Where, 0 ULP drift)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Exact identity at init (`w_r0 = 0.22 * sigmoid(-30) ~ 0`); `_fit_eba_head` resets r_raw=-0.8 before opt.
+        self.r_raw = nn.Parameter(torch.tensor(-30.0, dtype=torch.float32))
+        self.theta = nn.Parameter(torch.tensor(1.0, dtype=torch.float32))
+        self.bias = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        self.m_pos = nn.Parameter(torch.tensor(1.2, dtype=torch.float32))
+        self.m_neg = nn.Parameter(torch.tensor(1.2, dtype=torch.float32))
+
+    def forward(self, a_r0: torch.Tensor, b_deep: torch.Tensor) -> torch.Tensor:
+        w_r0 = 0.22 * torch.sigmoid(self.r_raw.float())
+        lin = self.theta.float().clamp(0.75, 1.25) * b_deep.float() + w_r0 * a_r0.float() + self.bias.float()
+        mp = self.m_pos.float().clamp(0.25, 1.80)
+        mn = self.m_neg.float().clamp(0.25, 1.80)
+        return _canon_zero(torch.minimum(b_deep.float() + mp, torch.maximum(b_deep.float() - mn, lin)).to(b_deep.dtype))
 
 
 class Engram4H16382V500(nn.Module):
@@ -993,7 +1234,7 @@ class PreLnTransformerBlockV500(nn.Module):
 
 
 class HoloBlock2DofV500(nn.Module):
-    """Lightweight isolated 3-class residual calibration head with FP32 2-DOF scale."""
+    """Legacy lightweight isolated 3-class residual calibration head (kept for compat)."""
 
     def __init__(self, dim: int) -> None:
         super().__init__()
@@ -1006,6 +1247,438 @@ class HoloBlock2DofV500(nn.Module):
         h = F.silu(self.proj(pooled))
         raw = self.out(h).mean(dim=-1, keepdim=True)
         return F.softplus(self.alpha_cp) * raw + self.beta_cp
+
+
+class Dynamic12LDepthRouterV500(nn.Module):
+    """Input-conditioned dynamic all-layer depth router (AI-only G3, 0 extra backbone FLOPs, P1===0.0)."""
+
+    def __init__(self, n_layers: int = 12, tok_side_dim: int = 20) -> None:
+        super().__init__()
+        self.n_layers = int(n_layers)
+        self.tok_side_dim = int(tok_side_dim)
+        in_d = 2 + self.tok_side_dim
+        self.in_ln = NoBiasLayerNormV500(in_d, FP16_LN_EPS_TRUNK)
+        self.fc1 = QLoraLinearV500(in_d, 32, bias=True, quant_mode="fp16")
+        self.fc2 = QLoraLinearV500(32, self.n_layers * 3, bias=True, quant_mode="fp16", init_mode="zero")
+        with torch.no_grad():
+            b = torch.zeros(self.n_layers * 3, dtype=torch.float32)
+            if self.n_layers >= 12:
+                b[1] = 2.4
+                b[self.n_layers + 5] = 2.4
+                b[2 * self.n_layers + 8] = 2.4
+            elif self.n_layers >= 2:
+                b[0] = 2.4
+                b[self.n_layers + 0] = 2.4
+                b[2 * self.n_layers + (self.n_layers - 1)] = 2.4
+            self.fc2.bias.copy_(b)
+
+    def forward(
+        self,
+        all_layer_toks: Sequence[torch.Tensor],
+        mask_u: torch.Tensor,
+        tok_side20: torch.Tensor,
+    ) -> List[torch.Tensor]:
+        denom = mask_u.sum(dim=1).clamp_min(1.0)
+        log_len = torch.log(1.0 + denom) / 6.24
+        short_ind = 1.0 / (1.0 + denom / 32.0)
+        side_mean = (tok_side20.to(denom.dtype) * mask_u).sum(dim=1) / denom
+        desc = torch.cat([log_len, short_ind, side_mean], dim=-1)
+        g = self.fc2(F.silu(self.fc1(self.in_ln(desc))))
+        dt = all_layer_toks[0].dtype
+        w_lex = F.softmax(g[:, : self.n_layers], dim=-1).to(dt)
+        w_mid = F.softmax(g[:, self.n_layers : 2 * self.n_layers], dim=-1).to(dt)
+        w_disc = F.softmax(g[:, 2 * self.n_layers :], dim=-1).to(dt)
+        n = min(self.n_layers, len(all_layer_toks))
+        h_lex = w_lex[:, 0].unsqueeze(1).unsqueeze(2) * all_layer_toks[0]
+        h_mid = w_mid[:, 0].unsqueeze(1).unsqueeze(2) * all_layer_toks[0]
+        h_disc = w_disc[:, 0].unsqueeze(1).unsqueeze(2) * all_layer_toks[0]
+        for i in range(1, n):
+            hi = all_layer_toks[i]
+            h_lex = h_lex + w_lex[:, i].unsqueeze(1).unsqueeze(2) * hi
+            h_mid = h_mid + w_mid[:, i].unsqueeze(1).unsqueeze(2) * hi
+            h_disc = h_disc + w_disc[:, i].unsqueeze(1).unsqueeze(2) * hi
+        h_last = all_layer_toks[-1]
+        return [h_lex * mask_u, h_mid * mask_u, h_disc * mask_u, h_last * mask_u]
+
+
+class HoloCadence1DStreamV500(nn.Module):
+    """Lexicon-blind 1D cadence TCN stream on `tok_side20` (d=1,2,4; P1===0.0, pure Opset-17, AI-only G3)."""
+
+    def __init__(self, in_dim: int = 20, hid: int = 32) -> None:
+        super().__init__()
+        self.hid = int(hid)
+        self.in_ln = NoBiasLayerNormV500(in_dim, FP16_LN_EPS_TRUNK)
+        self.in_proj = QLoraLinearV500(in_dim, self.hid, bias=True, quant_mode="fp16")
+        self.dw1 = QConv1dV500(self.hid, self.hid, kernel_size=3, padding=1, dilation=1, groups=self.hid, bias=False, quant_mode="fp16")
+        self.pw1 = QLoraLinearV500(self.hid, self.hid, bias=True, quant_mode="fp16")
+        self.ln1 = RMSNormV500(self.hid, eps=FP16_LN_EPS_TRUNK)
+        self.dw2 = QConv1dV500(self.hid, self.hid, kernel_size=3, padding=2, dilation=2, groups=self.hid, bias=False, quant_mode="fp16")
+        self.pw2 = QLoraLinearV500(self.hid, self.hid, bias=True, quant_mode="fp16")
+        self.ln2 = RMSNormV500(self.hid, eps=FP16_LN_EPS_TRUNK)
+        self.dw3 = QConv1dV500(self.hid, self.hid, kernel_size=3, padding=4, dilation=4, groups=self.hid, bias=False, quant_mode="fp16")
+        self.pw3 = QLoraLinearV500(self.hid, self.hid, bias=True, quant_mode="fp16")
+        self.ln3 = RMSNormV500(self.hid, eps=FP16_LN_EPS_TRUNK)
+
+    def _tcn(self, x: torch.Tensor, m: torch.Tensor, dw: QConv1dV500, pw: QLoraLinearV500, ln: RMSNormV500) -> torch.Tensor:
+        h = dw((x * m).transpose(1, 2)).transpose(1, 2) * m
+        h = F.silu(pw(ln(h)))
+        return (x + h) * m
+
+    def forward(self, tok_side20: torch.Tensor, mask_u: torch.Tensor) -> torch.Tensor:
+        x = F.silu(self.in_proj(self.in_ln(tok_side20.to(mask_u.dtype)))) * mask_u
+        x = self._tcn(x, mask_u, self.dw1, self.pw1, self.ln1)
+        x = self._tcn(x, mask_u, self.dw2, self.pw2, self.ln2)
+        x = self._tcn(x, mask_u, self.dw3, self.pw3, self.ln3)
+        return x
+
+
+class HoloBlockChangepointV500(nn.Module):
+    """Strict-4D K=8 Soft-Block Attn + d1/d2/cos/Haar/Hadamard + Bidir 1&2-Step Block-JEPA (zero-init -> 2)."""
+
+    def __init__(self, span_r: int = 64, cad_dim: int = 32, k_blocks: int = 8, blk_dim: int = 48) -> None:
+        super().__init__()
+        self.span_r = int(span_r)
+        self.cad_dim = int(cad_dim)
+        self.k_blocks = int(k_blocks)
+        self.blk_dim = int(blk_dim)
+        self.head_dim = self.blk_dim // 2
+        self.attn_scale = float(self.head_dim ** -0.5)
+        centers = torch.linspace(0.5 / self.k_blocks, 1.0 - 0.5 / self.k_blocks, self.k_blocks, dtype=torch.float32)
+        self.register_buffer("blk_centers", centers.view(1, self.k_blocks, 1), persistent=False)
+        self.inv_sigma2 = float(1.0 / ((0.85 / self.k_blocks) ** 2))
+
+        self.blk_in = QLoraLinearV500(self.span_r + self.cad_dim, self.blk_dim, bias=True, quant_mode="w8_cout")
+        self.blk_ln1 = RMSNormV500(self.blk_dim, eps=FP16_LN_EPS_TRUNK)
+        self.blk_qkv = QLoraLinearV500(self.blk_dim, self.blk_dim * 3, bias=False, quant_mode="w8_cout")
+        self.blk_o = QLoraLinearV500(self.blk_dim, self.blk_dim, bias=False, quant_mode="w8_cout")
+        self.blk_ln2 = RMSNormV500(self.blk_dim, eps=FP16_LN_EPS_TRUNK)
+        self.blk_ffn1 = QLoraLinearV500(self.blk_dim, self.blk_dim * 2, bias=True, quant_mode="w8_cout")
+        self.blk_ffn2 = QLoraLinearV500(self.blk_dim * 2, self.blk_dim, bias=True, quant_mode="w8_cout")
+        self.blk_logit = QLoraLinearV500(self.blk_dim, 1, bias=True, quant_mode="fp16")
+
+        jhid = max(8, self.blk_dim // 2)
+        self.jepa_f1_a = QLoraLinearV500(self.blk_dim, jhid, bias=True, quant_mode="fp16")
+        self.jepa_f1_b = QLoraLinearV500(jhid, self.blk_dim, bias=True, quant_mode="fp16")
+        self.jepa_b1_a = QLoraLinearV500(self.blk_dim, jhid, bias=True, quant_mode="fp16")
+        self.jepa_b1_b = QLoraLinearV500(jhid, self.blk_dim, bias=True, quant_mode="fp16")
+        self.jepa_f2_a = QLoraLinearV500(self.blk_dim, jhid, bias=True, quant_mode="fp16")
+        self.jepa_f2_b = QLoraLinearV500(jhid, self.blk_dim, bias=True, quant_mode="fp16")
+        self.jepa_b2_a = QLoraLinearV500(self.blk_dim, jhid, bias=True, quant_mode="fp16")
+        self.jepa_b2_b = QLoraLinearV500(jhid, self.blk_dim, bias=True, quant_mode="fp16")
+
+        in_d = self.blk_dim * 2 + 24
+        self.cp_ln = NoBiasLayerNormV500(in_d, FP16_LN_EPS_TRUNK)
+        self.cp_fc1 = QLoraLinearV500(in_d, 64, bias=True, quant_mode="w8_cout")
+        self.cp_fc2 = QLoraLinearV500(64, 2, bias=True, quant_mode="fp16", init_mode="zero")
+
+    def forward(
+        self,
+        s: torch.Tensor,
+        h_cad: torch.Tensor,
+        z_j: torch.Tensor,
+        m1: torch.Tensor,
+        r_t: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        m_u = m1.unsqueeze(-1)
+        denom = m1.sum(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1.0)
+        s_dc = (s - ((s * m_u).sum(dim=1, keepdim=True) / denom)) * m_u
+
+        dist2 = (r_t.unsqueeze(1) - self.blk_centers.to(s.dtype)) ** 2
+        lg_w = (-dist2 * self.inv_sigma2) + (1.0 - m1.unsqueeze(1)) * FP16_MASK_NEG
+        w_blk = F.softmax(lg_w, dim=-1) * m1.unsqueeze(1)
+        w_blk = w_blk / w_blk.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+
+        scz_blk = torch.bmm(w_blk, torch.cat([s_dc, h_cad, z_j.unsqueeze(-1)], dim=-1))
+        sc_blk = scz_blk[:, :, : self.span_r + self.cad_dim]
+        c_blk = sc_blk[:, :, self.span_r : self.span_r + self.cad_dim]
+        z_blk_raw = scz_blk[:, :, -1]
+
+        b_x = F.silu(self.blk_in(sc_blk))
+        h1 = self.blk_ln1(b_x)
+        # Strict Rank-4 ONNX-legal 2-head attention (0 Rank-5 views, 0 Cast(INT64)!)
+        q_r, k_r, v_r = self.blk_qkv(h1).chunk(3, dim=-1)
+        q = q_r.reshape(-1, int(self.k_blocks), 2, int(self.head_dim)).transpose(1, 2)
+        k = k_r.reshape(-1, int(self.k_blocks), 2, int(self.head_dim)).transpose(1, 2)
+        v = v_r.reshape(-1, int(self.k_blocks), 2, int(self.head_dim)).transpose(1, 2)
+        att = F.softmax((torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.attn_scale), dim=-1).to(v.dtype)
+        a_out = torch.matmul(att, v).transpose(1, 2).reshape(-1, int(self.k_blocks), int(self.blk_dim))
+        b_x = b_x + self.blk_o(a_out)
+        b_x = b_x + self.blk_ffn2(F.silu(self.blk_ffn1(self.blk_ln2(b_x))))
+        z_blk = self.blk_logit(b_x).squeeze(-1)
+
+        d1 = b_x[:, 1:, :] - b_x[:, :-1, :]
+        d1_norm = torch.sqrt((d1 * d1).sum(dim=-1).clamp_min(1e-6))
+        d1_mean = d1_norm.mean(dim=-1, keepdim=True)
+        d1_max = d1_norm.amax(dim=-1, keepdim=True)
+        d1_std = torch.sqrt(((d1_norm - d1_mean) ** 2).mean(dim=-1, keepdim=True) + 1e-6)
+
+        had = b_x[:, 1:, :] * b_x[:, :-1, :]
+        had_norm = torch.sqrt((had * had).sum(dim=-1).clamp_min(1e-6))
+        had_mean = had_norm.mean(dim=-1, keepdim=True)
+        had_max = had_norm.amax(dim=-1, keepdim=True)
+
+        b_n = b_x / torch.sqrt((b_x * b_x).sum(dim=-1, keepdim=True).clamp_min(1e-6))
+        cos_jump = 1.0 - (b_n[:, 1:, :] * b_n[:, :-1, :]).sum(dim=-1)
+        cos_mean = cos_jump.mean(dim=-1, keepdim=True)
+        cos_max = cos_jump.amax(dim=-1, keepdim=True)
+
+        d2 = b_x[:, 2:, :] - 2.0 * b_x[:, 1:-1, :] + b_x[:, :-2, :]
+        d2_norm = torch.sqrt((d2 * d2).sum(dim=-1).clamp_min(1e-6))
+        d2_mean = d2_norm.mean(dim=-1, keepdim=True)
+        d2_max = d2_norm.amax(dim=-1, keepdim=True)
+
+        pf1 = self.jepa_f1_b(F.silu(self.jepa_f1_a(b_x[:, :-1, :]))) - b_x[:, 1:, :].detach()
+        pb1 = self.jepa_b1_b(F.silu(self.jepa_b1_a(b_x[:, 1:, :]))) - b_x[:, :-1, :].detach()
+        jepa_e1 = 0.5 * (
+            torch.sqrt((pf1 * pf1).sum(dim=-1).clamp_min(1e-6))
+            + torch.sqrt((pb1 * pb1).sum(dim=-1).clamp_min(1e-6))
+        )
+        e1_mean = jepa_e1.mean(dim=-1, keepdim=True)
+        e1_max = jepa_e1.amax(dim=-1, keepdim=True)
+        e1_spike = (e1_max / (e1_mean + 1e-3)).clamp(0.0, 10.0)
+
+        pf2 = self.jepa_f2_b(F.silu(self.jepa_f2_a(b_x[:, :-2, :]))) - b_x[:, 2:, :].detach()
+        pb2 = self.jepa_b2_b(F.silu(self.jepa_b2_a(b_x[:, 2:, :]))) - b_x[:, :-2, :].detach()
+        jepa_e2 = 0.5 * (
+            torch.sqrt((pf2 * pf2).sum(dim=-1).clamp_min(1e-6))
+            + torch.sqrt((pb2 * pb2).sum(dim=-1).clamp_min(1e-6))
+        )
+        e2_mean = jepa_e2.mean(dim=-1, keepdim=True)
+        e2_max = jepa_e2.amax(dim=-1, keepdim=True)
+        e2_spike = (e2_max / (e2_mean + 1e-3)).clamp(0.0, 10.0)
+
+        zc = 0.5 * (z_blk + z_blk_raw)
+        haar_s1 = (zc[:, 1:] - zc[:, :-1]).abs().amax(dim=-1, keepdim=True)
+        z_pair = 0.5 * (zc[:, 0:7] + zc[:, 1:8])
+        haar_s2 = (z_pair[:, 2:] - z_pair[:, :-2]).abs().amax(dim=-1, keepdim=True)
+        haar_s4 = (zc[:, 4:].mean(dim=-1, keepdim=True) - zc[:, :4].mean(dim=-1, keepdim=True)).abs()
+
+        c_mu = c_blk.mean(dim=1, keepdim=True)
+        c_disp = torch.sqrt(((c_blk - c_mu) ** 2).mean(dim=1).clamp_min(1e-6))
+        cad_disp_mean = c_disp.mean(dim=-1, keepdim=True)
+        cad_disp_max = c_disp.amax(dim=-1, keepdim=True)
+        cad_burst = (cad_disp_max / (cad_disp_mean + 1e-3)).clamp(0.0, 10.0)
+        cd1 = c_blk[:, 1:, :] - c_blk[:, :-1, :]
+        cad_d1_max = torch.sqrt((cd1 * cd1).sum(dim=-1).clamp_min(1e-6)).amax(dim=-1, keepdim=True)
+        z_blk_max = z_blk.amax(dim=-1, keepdim=True)
+        z_blk_spread = (z_blk_max - z_blk.amin(dim=-1, keepdim=True)).clamp(0.0, 20.0)
+
+        blk_mean = b_x.mean(dim=1)
+        blk_max = b_x.amax(dim=1)
+        cp_feats = torch.cat(
+            [
+                blk_mean, blk_max,
+                d1_mean, d1_max, d1_std, cos_mean, cos_max,
+                d2_mean, d2_max,
+                haar_s1, haar_s2, haar_s4,
+                cad_disp_mean, cad_disp_max, cad_d1_max,
+                z_blk_max, z_blk_spread,
+                e1_mean, e1_max, e1_spike,
+                e2_mean, e2_max, e2_spike,
+                had_mean, had_max, cad_burst,
+            ],
+            dim=-1,
+        )
+        dz_cp2 = 3.5 * torch.tanh(self.cp_fc2(F.silu(self.cp_fc1(self.cp_ln(cp_feats)))) / 3.5)
+        return dz_cp2, z_blk, w_blk, jepa_e1, jepa_e2
+
+
+class SpanHoloResidualAIHeadV500(nn.Module):
+    """AI-only SpanMIL + P1/J_HGH + GTCL + Rank-4 HoloBlockChangepoint zero-init residual head (`G3`)."""
+
+    def __init__(
+        self,
+        dim: int,
+        n_skips: int = 4,
+        sub_dim: int = 128,
+        span_r: int = 64,
+        tok_side_dim: int = 20,
+        blk_dim: int = 48,
+    ) -> None:
+        super().__init__()
+        self.n_skips = int(n_skips)
+        self.sub_dim = int(sub_dim)
+        self.span_r = int(span_r)
+        self.skip_w = nn.Parameter(torch.zeros(self.n_skips, dtype=torch.float32))
+        self.proj_ai = QLoraLinearV500(dim, self.sub_dim, bias=False, quant_mode="w8")
+        self.span_dw1 = QConv1dV500(self.sub_dim, self.sub_dim, kernel_size=7, padding=3, groups=self.sub_dim, bias=False, quant_mode="fp16")
+        self.span_dw2 = QConv1dV500(self.sub_dim, self.sub_dim, kernel_size=15, padding=7, groups=self.sub_dim, bias=False, quant_mode="fp16")
+        self.span_mix = QLoraLinearV500(self.sub_dim * 2, self.span_r, bias=False, quant_mode="w8")
+        self.mil_v = QLoraLinearV500(self.span_r, self.span_r // 2, bias=False, quant_mode="fp16")
+        self.mil_u = QLoraLinearV500(self.span_r, self.span_r // 2, bias=False, quant_mode="fp16")
+        self.mil_w = QLoraLinearV500(self.span_r // 2, 1, bias=False, quant_mode="fp16")
+        self.span_logit = QLoraLinearV500(self.span_r, 1, bias=True, quant_mode="fp16")
+        self.event_proj = QLoraLinearV500(self.span_r, 2, bias=True, quant_mode="fp16")
+        self.side_proj = QLoraLinearV500(int(tok_side_dim), 32, bias=True, quant_mode="fp16")
+
+        in_d = self.sub_dim * 2 + self.span_r + 32 + 11
+        self.out_ln = NoBiasLayerNormV500(in_d, FP16_LN_EPS_TRUNK)
+        self.out_fc1 = QLoraLinearV500(in_d, 128, bias=True, quant_mode="w8_cout")
+        self.out_fc2 = QLoraLinearV500(128, 2, bias=True, quant_mode="fp16", init_mode="zero")
+        self.blk_cp = HoloBlockChangepointV500(span_r=self.span_r, cad_dim=32, k_blocks=8, blk_dim=int(blk_dim))
+
+    def forward(
+        self,
+        routed_toks: Sequence[torch.Tensor],
+        mask_u: torch.Tensor,
+        tok_side20: torch.Tensor,
+        h_cad: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        sw = F.softmax(self.skip_w, dim=0).to(routed_toks[0].dtype)
+        h = sw[0] * routed_toks[0]
+        for i in range(1, min(self.n_skips, len(routed_toks))):
+            h = h + sw[i] * routed_toks[i]
+        h = h * mask_u
+
+        u = self.proj_ai(h) * mask_u
+        denom = mask_u.sum(dim=1).clamp_min(1.0)
+        has_tok = mask_u.sum(dim=1).clamp(0.0, 1.0)
+        u_mean = u.sum(dim=1) / denom
+        u_max = ((u + (1.0 - mask_u) * FP16_MASK_NEG).amax(dim=1)) * has_tok
+
+        ut = u.transpose(1, 2)
+        s1 = self.span_dw1(ut).transpose(1, 2) * mask_u
+        s2 = self.span_dw2(ut).transpose(1, 2) * mask_u
+        s = F.silu(self.span_mix(torch.cat([s1, s2], dim=-1))) * mask_u
+
+        att_lg = self.mil_w(torch.tanh(self.mil_v(s)) * torch.sigmoid(self.mil_u(s))) + (1.0 - mask_u) * FP16_MASK_NEG
+        u_mil = (F.softmax(att_lg, dim=1) * mask_u * s).sum(dim=1)
+
+        z_j = self.span_logit(s).squeeze(-1)
+        m1 = mask_u.squeeze(-1)
+        tau = 0.8
+        zm = (z_j / tau) + (1.0 - m1) * FP16_MASK_NEG
+        zmax = zm.amax(dim=1, keepdim=True)
+        z_lse = (tau * (zmax + torch.log(((torch.exp(zm - zmax) * m1).sum(dim=1, keepdim=True) / denom).clamp_min(1e-6)))) * has_tok
+        z_peak = ((z_j + (1.0 - m1) * FP16_MASK_NEG).amax(dim=1, keepdim=True)) * has_tok
+        z_min = ((z_j + (1.0 - m1) * (-FP16_MASK_NEG)).amin(dim=1, keepdim=True)) * has_tok
+        z_spread = (z_peak - z_min).clamp(0.0, 20.0) * has_tok
+
+        p_j = 0.92 * torch.sigmoid(z_j) * m1
+        log_1mp = (torch.log((1.0 - p_j).clamp_min(1e-5)) * m1).sum(dim=1, keepdim=True)
+        denom_pow = torch.exp(0.60 * torch.log(denom.clamp_min(1.0)))
+        z_nor = (1.0 - torch.exp(log_1mp / denom_pow)).clamp(1e-5, 1.0 - 1e-5)
+        z_nor_lg = torch.log(z_nor / (1.0 - z_nor)) * has_tok
+
+        ev = F.softplus(self.event_proj(s)) * mask_u
+        h_ev = ev[:, :, 0] * m1
+        g_ev = ev[:, :, 1] * m1
+        r_t = (torch.cumsum(m1, dim=1) - 0.5) / denom
+        m0 = g_ev.sum(dim=1, keepdim=True)
+        mu_r = (g_ev * r_t).sum(dim=1, keepdim=True) / (m0 + 1e-4)
+        sig_mid = (g_ev * (r_t - 0.5) * (r_t - 0.5)).sum(dim=1, keepdim=True) / (m0 + 1e-4)
+        cum_h = torch.cumsum(h_ev, dim=1)
+        tot_h = cum_h[:, -1:]
+        pref_h = cum_h - h_ev
+        suff_h = (tot_h - cum_h).clamp_min(0.0)
+        j_hgh = (4.0 * (g_ev * pref_h * suff_h).sum(dim=1, keepdim=True) / (1e-3 + m0 * tot_h * tot_h)).clamp(0.0, 1.0)
+
+        # Unconditional 2-step zero right-pad guarantees identical PT & ONNX GTCL for ALL L >= 1 (0 If, 0 Cast64!)
+        z1_u = u[:, :1, :] * 0.0
+        u_p = torch.cat([u, z1_u, z1_u], dim=1)
+        z1_m = m1[:, :1] * 0.0
+        m1_p = torch.cat([m1, z1_m, z1_m], dim=1)
+        du = u_p[:, 1:, :] - u_p[:, :-1, :]
+        m_step = m1_p[:, 1:] * m1_p[:, :-1]
+        d_cnt = m_step.sum(dim=1, keepdim=True).clamp_min(1.0)
+        step_norm = torch.sqrt((du * du).sum(dim=-1).clamp_min(1e-6)) * m_step
+        sn_mean = step_norm.sum(dim=1, keepdim=True) / d_cnt
+        sn_std = torch.sqrt((((step_norm - sn_mean) ** 2) * m_step).sum(dim=1, keepdim=True) / d_cnt + 1e-6)
+        du_n = du / torch.sqrt((du * du).sum(dim=-1, keepdim=True).clamp_min(1e-6))
+        m_turn = m_step[:, 1:] * m_step[:, :-1]
+        t_cnt = m_turn.sum(dim=1, keepdim=True).clamp_min(1.0)
+        turn = (1.0 - (du_n[:, 1:, :] * du_n[:, :-1, :]).sum(dim=-1)) * m_turn
+        tn_mean = turn.sum(dim=1, keepdim=True) / t_cnt
+        tn_std = torch.sqrt((((turn - tn_mean) ** 2) * m_turn).sum(dim=1, keepdim=True) / t_cnt + 1e-6)
+
+        side_m = (tok_side20.to(u_mean.dtype) * mask_u).sum(dim=1) / denom
+        side = F.silu(self.side_proj(side_m))
+
+        feats = torch.cat(
+            [u_mean, u_max, u_mil, side, z_lse, z_peak, z_spread, z_nor_lg, mu_r, sig_mid, j_hgh, sn_mean, sn_std, tn_mean, tn_std],
+            dim=-1,
+        )
+        dz_span = self.out_fc2(F.silu(self.out_fc1(self.out_ln(feats)))) * has_tok
+        dz_cp, z_blk, w_blk, jepa_e1, jepa_e2 = self.blk_cp(s, h_cad.to(s.dtype), z_j, m1, r_t)
+        return dz_span + dz_cp * has_tok, z_j, z_blk, w_blk, jepa_e1, jepa_e2
+
+
+class SpanHoloResidualPromoHeadV500(nn.Module):
+    """Strictly F6-isolated Promo-only SpanMIL zero-init residual head (`G4`, ZERO AI tensors!)."""
+
+    def __init__(
+        self,
+        dim: int,
+        n_skips: int = 12,
+        sub_dim: int = 96,
+        span_r: int = 48,
+        tok_side_dim: int = 20,
+    ) -> None:
+        super().__init__()
+        self.n_skips = int(n_skips)
+        self.sub_dim = int(sub_dim)
+        self.span_r = int(span_r)
+        self.skip_w = nn.Parameter(torch.zeros(self.n_skips, dtype=torch.float32))
+        with torch.no_grad():
+            if self.n_skips > 0:
+                self.skip_w[-1] = 2.4
+        self.proj_pr = QLoraLinearV500(dim, self.sub_dim, bias=False, quant_mode="w8")
+        self.span_dw1 = QConv1dV500(self.sub_dim, self.sub_dim, kernel_size=5, padding=2, groups=self.sub_dim, bias=False, quant_mode="fp16")
+        self.span_dw2 = QConv1dV500(self.sub_dim, self.sub_dim, kernel_size=11, padding=5, groups=self.sub_dim, bias=False, quant_mode="fp16")
+        self.span_mix = QLoraLinearV500(self.sub_dim * 2, self.span_r, bias=False, quant_mode="w8")
+        self.mil_v = QLoraLinearV500(self.span_r, self.span_r // 2, bias=False, quant_mode="fp16")
+        self.mil_u = QLoraLinearV500(self.span_r, self.span_r // 2, bias=False, quant_mode="fp16")
+        self.mil_w = QLoraLinearV500(self.span_r // 2, 1, bias=False, quant_mode="fp16")
+        self.span_logit = QLoraLinearV500(self.span_r, 1, bias=True, quant_mode="fp16")
+        self.side_proj = QLoraLinearV500(int(tok_side_dim), 32, bias=True, quant_mode="fp16")
+        in_d = self.sub_dim * 2 + self.span_r + 32 + 3
+        self.out_ln = NoBiasLayerNormV500(in_d, FP16_LN_EPS_TRUNK)
+        self.out_fc1 = QLoraLinearV500(in_d, 96, bias=True, quant_mode="w8_cout")
+        self.out_fc2 = QLoraLinearV500(96, 2, bias=True, quant_mode="fp16", init_mode="zero")
+
+    def forward(
+        self,
+        all_layer_toks: Sequence[torch.Tensor],
+        mask_u: torch.Tensor,
+        tok_side20: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        n = min(self.n_skips, len(all_layer_toks))
+        sw = F.softmax(self.skip_w[:n], dim=0).to(all_layer_toks[0].dtype)
+        h = sw[0] * all_layer_toks[0]
+        for i in range(1, n):
+            h = h + sw[i] * all_layer_toks[i]
+        h = h * mask_u
+
+        u = self.proj_pr(h) * mask_u
+        denom = mask_u.sum(dim=1).clamp_min(1.0)
+        has_tok = mask_u.sum(dim=1).clamp(0.0, 1.0)
+        u_mean = u.sum(dim=1) / denom
+        u_max = ((u + (1.0 - mask_u) * FP16_MASK_NEG).amax(dim=1)) * has_tok
+
+        ut = u.transpose(1, 2)
+        s1 = self.span_dw1(ut).transpose(1, 2) * mask_u
+        s2 = self.span_dw2(ut).transpose(1, 2) * mask_u
+        s = F.silu(self.span_mix(torch.cat([s1, s2], dim=-1))) * mask_u
+
+        att_lg = self.mil_w(torch.tanh(self.mil_v(s)) * torch.sigmoid(self.mil_u(s))) + (1.0 - mask_u) * FP16_MASK_NEG
+        u_mil = (F.softmax(att_lg, dim=1) * mask_u * s).sum(dim=1)
+
+        z_j = self.span_logit(s).squeeze(-1)
+        m1 = mask_u.squeeze(-1)
+        tau = 0.8
+        zm = (z_j / tau) + (1.0 - m1) * FP16_MASK_NEG
+        zmax = zm.amax(dim=1, keepdim=True)
+        z_lse = (tau * (zmax + torch.log(((torch.exp(zm - zmax) * m1).sum(dim=1, keepdim=True) / denom).clamp_min(1e-6)))) * has_tok
+        z_peak = ((z_j + (1.0 - m1) * FP16_MASK_NEG).amax(dim=1, keepdim=True)) * has_tok
+        z_min = ((z_j + (1.0 - m1) * (-FP16_MASK_NEG)).amin(dim=1, keepdim=True)) * has_tok
+        z_spread = (z_peak - z_min).clamp(0.0, 20.0) * has_tok
+
+        side_m = (tok_side20.to(u_mean.dtype) * mask_u).sum(dim=1) / denom
+        side = F.silu(self.side_proj(side_m))
+
+        feats = torch.cat([u_mean, u_max, u_mil, side, z_lse, z_peak, z_spread], dim=-1)
+        dz_pr = self.out_fc2(F.silu(self.out_fc1(self.out_ln(feats)))) * has_tok
+        return dz_pr, z_j
 
 
 class PreLnMmBertBackboneV500(nn.Module):
@@ -1049,19 +1722,36 @@ class PreLnMmBertBackboneV500(nn.Module):
             )
             for i in range(self.n_layers)
         ])
+        self.swa_window_radius = tuple(int(b.swa_window_radius) for b in self.blocks)
         self.final_norm = NoBiasLayerNormV500(self.dim, FP16_LN_EPS_TRUNK)
 
         # Physically isolated dual 3-class subtrees (F6_u32_xor === 0!)
+        # Exact Peak attribute paths preserved for 0.000000 Step-0 warm-start & preflight:560!
         self.ai_norm = NoBiasLayerNormV500(self.dim, FP16_LN_EPS_TRUNK)
         self.ai_fc = QLoraLinearV500(self.dim, self.dim // 2, bias=True, quant_mode="w8_cout")
         self.ai_cls3 = QLoraLinearV500(self.dim // 2, 3, bias=True, quant_mode="fp16")
-        self.ai_holo = HoloBlock2DofV500(self.dim // 2)
+        self.ai_depth_router = Dynamic12LDepthRouterV500(n_layers=self.n_layers, tok_side_dim=cfg.tok_side_dim)
+        self.ai_cadence = HoloCadence1DStreamV500(in_dim=cfg.tok_side_dim, hid=32)
+        self.ai_span_holo = SpanHoloResidualAIHeadV500(
+            dim=self.dim,
+            n_skips=4,
+            sub_dim=int(getattr(cfg, "ai_span_sub_dim", min(128, self.dim))),
+            span_r=int(getattr(cfg, "ai_span_r", min(64, self.dim))),
+            tok_side_dim=cfg.tok_side_dim,
+            blk_dim=int(getattr(cfg, "ai_blk_dim", min(48, max(16, self.dim // 2)))),
+        )
         self.ai_raid32 = QLoraLinearV500(self.dim // 2, 32, bias=False, quant_mode="fp16")
 
         self.pr_norm = NoBiasLayerNormV500(self.dim, FP16_LN_EPS_TRUNK)
         self.pr_fc = QLoraLinearV500(self.dim, self.dim // 2, bias=True, quant_mode="w8_cout")
         self.pr_cls3 = QLoraLinearV500(self.dim // 2, 3, bias=True, quant_mode="fp16")
-        self.pr_holo = HoloBlock2DofV500(self.dim // 2)
+        self.pr_span_holo = SpanHoloResidualPromoHeadV500(
+            dim=self.dim,
+            n_skips=self.n_layers,
+            sub_dim=int(getattr(cfg, "pr_span_sub_dim", min(96, self.dim))),
+            span_r=int(getattr(cfg, "pr_span_r", min(48, self.dim))),
+            tok_side_dim=cfg.tok_side_dim,
+        )
 
         hd = self.dim // int(cfg.text_n_heads)
         rope_len = max(int(cfg.max_pos), 3072)
@@ -1127,12 +1817,14 @@ class PreLnMmBertBackboneV500(nn.Module):
                     setattr(self, nm, _BaseLinProxy(sub) if isinstance(sub, QLoraLinearV500) else sub)
                 for nm in ("ln1", "ln2", "attn_sub_ln", "ffn_sub_ln", "q_norm", "k_norm", "conv_pre_attn", "conv_pre_ffn", "headwise_gate", "vres_logit"):
                     setattr(self, nm, getattr(blk, nm, None))
+                self.swa_window_radius = int(blk.swa_window_radius)
 
         class _BaseBbProxy:
             def __init__(self, bb: "PreLnMmBertBackboneV500") -> None:
                 self.blocks = [_BaseBlkProxy(b) for b in bb.blocks]
                 self.skip_layers = bb.skip_layers
                 self.tier1_layers = bb.tier1_layers
+                self.swa_window_radius = tuple(int(b.swa_window_radius) for b in bb.blocks)
 
         return _BaseBbProxy(self)
 
@@ -1168,6 +1860,7 @@ class PreLnMmBertBackboneV500(nn.Module):
                 bwd_start_layer=bwd_start_layer,
                 forbid_sub8=True,
                 recompute_ffn_up=recompute_ffn_up,
+                config_overrides={"swa_window_radius": tuple(int(b.swa_window_radius) for b in self.blocks)},
             )
             if tl_res is not None:
                 m_tok_tl = attn_mask.to(tl_res[0].dtype).unsqueeze(-1)
@@ -1307,33 +2000,64 @@ class PreLnMmBertBackboneV500(nn.Module):
         self,
         h_last: torch.Tensor,
         attn_mask: torch.Tensor,
+        *,
+        skip_toks: Optional[Sequence[torch.Tensor]] = None,
+        tok_side20: Optional[torch.Tensor] = None,
         temperature: float = 1.0,
+        return_span_aux: bool = False,
     ) -> Dict[str, torch.Tensor]:
         m = attn_mask.to(h_last.dtype).unsqueeze(-1)
         denom = m.sum(dim=1).clamp_min(1.0)
-        # Explicit masked pooling (L17!)
+        # Base masked pooling path (exact Peak v5.0.0 warm-start continuity)
+        h_last_pool = (h_last * m).sum(dim=1) / denom
         u_ai = F.silu(self.ai_fc((self.ai_norm(h_last) * m).sum(dim=1) / denom))
         z_ai3 = self.ai_cls3(u_ai)
-        d_ai = self.ai_holo(u_ai)
-        z_ai3_s = torch.cat([z_ai3[:, :1], z_ai3[:, 1:] + d_ai], dim=-1)
         e_raid32 = F.normalize(self.ai_raid32(u_ai).float(), dim=-1, eps=1e-6)
 
         u_pr = F.silu(self.pr_fc((self.pr_norm(h_last) * m).sum(dim=1) / denom))
         z_pr3 = self.pr_cls3(u_pr)
-        d_pr = self.pr_holo(u_pr)
+
+        all_toks: List[torch.Tensor] = (
+            list(skip_toks)
+            if (skip_toks is not None and len(skip_toks) == self.n_layers)
+            else [h_last for _ in range(self.n_layers)]
+        )
+        ts20 = (
+            tok_side20.to(h_last.dtype)
+            if tok_side20 is not None
+            else h_last.new_zeros((h_last.shape[0], h_last.shape[1], int(self.cfg.tok_side_dim)))
+        )
+
+        # AI-only SpanMIL + Dynamic 12L Depth Router + Cadence1D + Rank-4 HoloBlockChangepoint (G3)
+        routed_ai = self.ai_depth_router(all_toks, m, ts20)
+        h_cad = self.ai_cadence(ts20, m)
+        d_ai, z_span_ai, z_blk, w_blk, jepa_e1, jepa_e2 = self.ai_span_holo(routed_ai, m, ts20, h_cad)
+        z_ai3_s = torch.cat([z_ai3[:, :1], z_ai3[:, 1:] + d_ai], dim=-1)
+
+        # Strictly F6-isolated Promo-only SpanMIL (G4, ZERO AI tensors!)
+        d_pr, z_span_pr = self.pr_span_holo(all_toks, m, ts20)
         z_pr3_s = torch.cat([z_pr3[:, :1], z_pr3[:, 1:] + d_pr], dim=-1)
 
         inv_t = 1.0 / max(float(temperature), 0.1)
         ln2 = math.log(2.0)
         z_ai = torch.logsumexp(z_ai3_s.float()[:, 1:] * inv_t, dim=-1) - z_ai3_s.float()[:, 0] * inv_t - ln2
         z_pr = torch.logsumexp(z_pr3_s.float()[:, 1:] * inv_t, dim=-1) - z_pr3_s.float()[:, 0] * inv_t - ln2
-        return {
+        out: Dict[str, torch.Tensor] = {
             "logit_ai_3": _canon_zero(z_ai3_s),
             "logit_pr_3": _canon_zero(z_pr3_s),
             "z_ai": _canon_zero(z_ai),
             "z_pr": _canon_zero(z_pr),
             "e_raid32": _canon_zero(e_raid32),
         }
+        if return_span_aux:
+            out["z_span"] = _canon_zero(z_span_ai)
+            out["z_blk"] = _canon_zero(z_blk)
+            out["w_blk"] = w_blk
+            out["jepa_e1"] = jepa_e1
+            out["jepa_e2"] = jepa_e2
+            out["z_pr_span"] = _canon_zero(z_span_pr)
+            out["h_last_pool"] = h_last_pool
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -2176,7 +2900,8 @@ class System2VerifierV500(nn.Module):
         self.n_layers = max(1, int(cfg.sys2_n_layers))
         self.roi_proj = QLoraLinearV500(self.dim, self.sdim, bias=False, quant_mode="fp16")
         self.layers = nn.ModuleList([_Sys2CrossAttnLayerV500(self.dim, self.sdim) for _ in range(self.n_layers)])
-        self.delta_head = QLoraLinearV500(self.dim, 1, bias=True, quant_mode="fp16", init_mode="zero")
+        # RC-08 lock: bias=False prevents global intercept collapse; zero-init guarantees step-0 delta===0.0!
+        self.delta_head = QLoraLinearV500(self.dim, 1, bias=False, quant_mode="fp16", init_mode="zero")
 
     def forward(
         self,
@@ -2187,6 +2912,7 @@ class System2VerifierV500(nn.Module):
     ) -> torch.Tensor:
         # h_1hz: [B, T, dim], feat_roi: [B, S_roi, dim]
         roi_bias: Optional[torch.Tensor] = None
+        has_roi: Optional[torch.Tensor] = None
         if roi_mask is not None:
             rm = roi_mask.to(feat_roi.dtype)
             if (not torch.onnx.is_in_onnx_export()) and rm.ndim == 2 and int(rm.shape[1]) != int(feat_roi.shape[1]):
@@ -2200,6 +2926,8 @@ class System2VerifierV500(nn.Module):
             feat_roi = feat_roi * rm.unsqueeze(-1)
             z_null = rm[:, :1] * 0.0
             roi_bias = torch.cat([z_null, (1.0 - rm) * FP16_MASK_NEG], dim=1).unsqueeze(1).unsqueeze(2)
+            # Pure-arithmetic zero-ROI presence gate (ReduceMax + Clip, 0 Where, 0 Cast!)
+            has_roi = rm.amax(dim=1).clamp(0.0, 1.0)
         r = self.roi_proj(feat_roi)
         h = h_1hz
         for layer in self.layers:
@@ -2209,7 +2937,11 @@ class System2VerifierV500(nn.Module):
             h_pool = (h * m_s).sum(dim=1) / m_s.sum(dim=1).clamp_min(1.0)
         else:
             h_pool = h.mean(dim=1)
-        return _canon_zero(self.delta_head(h_pool).squeeze(-1))
+        raw_d = self.delta_head(h_pool).squeeze(-1)
+        delta = 2.0 * torch.tanh(raw_d * 0.5)
+        if has_roi is not None:
+            delta = delta * has_roi.to(delta.dtype)
+        return _canon_zero(delta)
 
 
 # ---------------------------------------------------------------------------
@@ -2336,6 +3068,7 @@ class _IsolatedDualTailGamV500(nn.Module):
         mu_new = np.zeros(self.in_dim, dtype=np.float32)
         knots_new = np.zeros((self.in_dim, self.n_knots), dtype=np.float32)
         inv_w_new = np.ones((self.in_dim, self.n_knots), dtype=np.float32)
+        is_risk_np = self.is_risk.detach().cpu().float().numpy()
 
         for j in range(self.in_dim):
             col = xn_np[:, j]
@@ -2348,7 +3081,9 @@ class _IsolatedDualTailGamV500(nn.Module):
                 mu_j = 0.0
                 u_pos = np.empty((0,), dtype=np.float32)
             else:
-                mu_j = float(np.quantile(col, 0.50))
+                # Risk cols centered at median (0.50); protective cols at q=0.75 so normal metadata sits at ReLU==0!
+                q_center = 0.50 if float(is_risk_np[j]) >= 0.5 else 0.75
+                mu_j = float(np.quantile(col, q_center))
                 u = np.maximum(col - mu_j, 0.0)
                 u_pos = u[u > 1e-6]
             mu_new[j] = mu_j
@@ -2646,8 +3381,10 @@ class MeguvizOmniV500Model(nn.Module):
         self.cfg = cfg if cfg is not None else V500OmniConfig.opt2_full()
         # Exact canonical 6-block attribute prefixes matching infer_block_id()
         self.b0_r0 = nn.ModuleDict({
-            "r0": R0FastRouterV500(self.cfg),
+            "r0": R0StarRepASPV500(self.cfg),
             "engram": Engram4H16382V500(self.cfg),
+            "eba_ai": EBAHFusionV500(),
+            "eba_pr": EBAHFusionV500(),
         })
         self.b1_text = PreLnMmBertBackboneV500(self.cfg, self.b0_r0["engram"])  # type: ignore[arg-type]
         self.b2_aud = ZipS16DualAudioV500(self.cfg)
@@ -2658,6 +3395,9 @@ class MeguvizOmniV500Model(nn.Module):
 
     def zero_engram_row0_and_grads(self) -> None:
         self.b0_r0["engram"].zero_engram_row0_and_grads()  # type: ignore[operator]
+        r0_m = self.b0_r0["r0"]
+        if hasattr(r0_m, "zero_r0_engram_row0_and_grads"):
+            r0_m.zero_r0_engram_row0_and_grads()  # type: ignore[operator]
 
     def set_qat_mode(self, active: bool, codec_map: Optional[Mapping[str, Any]] = None) -> int:
         return set_v500_qat_mode(self, active, codec_map=codec_map)
@@ -2686,8 +3426,30 @@ class MeguvizOmniV500Model(nn.Module):
     def set_omni_lora_enabled(self, enabled: bool) -> int:
         return self.b1_text.set_omni_lora_enabled(enabled)
 
-    def fit_and_set_shrinkage_zca(self, shrinkage_lambda: float = 0.05) -> Dict[str, Any]:
-        """Fit FP64 Shrinkage-ZCA on word_emb_a[8:cjk_end] and install on Audio/Vision tie heads."""
+    @torch.no_grad()
+    def snapshot_whitened_cjk_basis(self) -> torch.Tensor:
+        """Snapshot normalized FP64 whitened CJK basis `E_old [N_cjk, emb_dim]` from active ZCA buffers (`b2_aud`/`b4_vis`/`b1_text`)."""
+        cjk_end = int(self.cfg.cjk_vocab_end)
+        start = CTC_SPECIAL_PREFIX_LEN if cjk_end > CTC_SPECIAL_PREFIX_LEN else 0
+        w_all = self.b1_text.word_emb_a.weight.detach().to(torch.float64)
+        # Prefer active fitted ZCA on b2_aud / b4_vis (Peak v5.0.0 keeps b1_text.zca_w == I_128!)
+        src: Any = self.b1_text
+        if float(self.b2_aud.zca_active.item()) > 0.5:
+            src = self.b2_aud
+        elif float(self.b4_vis.zca_active.item()) > 0.5:
+            src = self.b4_vis
+        mu = src.zca_mu.detach().to(device=w_all.device, dtype=torch.float64)
+        zw = src.zca_w.detach().to(device=w_all.device, dtype=torch.float64)
+        ew = torch.matmul(w_all[start:cjk_end] - mu.unsqueeze(0), zw.T)
+        inv_n = torch.rsqrt((ew * ew).sum(dim=-1, keepdim=True).clamp_min(1e-8))
+        return (ew * inv_n).cpu()
+
+    def fit_and_set_shrinkage_zca(
+        self,
+        shrinkage_lambda: float = 0.05,
+        ref_whitened_emb: Optional[torch.Tensor] = None,
+    ) -> Dict[str, Any]:
+        """Fit FP64 Shrinkage-ZCA on word_emb_a[8:cjk_end] with optional 128x128 SVD Orthogonal Procrustes."""
         cjk_end = int(self.cfg.cjk_vocab_end)
         start = CTC_SPECIAL_PREFIX_LEN if cjk_end > CTC_SPECIAL_PREFIX_LEN else 0
         w_all = self.b1_text.word_emb_a.weight.detach().to(torch.float64)
@@ -2702,6 +3464,32 @@ class MeguvizOmniV500Model(nn.Module):
         evals, evecs = torch.linalg.eigh(cov_s)
         evals = evals.clamp_min(1e-8)
         zca_w = torch.matmul(evecs * torch.rsqrt(evals).unsqueeze(0), evecs.T)
+
+        procrustes_applied = False
+        cos_before: Optional[float] = None
+        cos_after: Optional[float] = None
+        if ref_whitened_emb is not None:
+            ref_t = ref_whitened_emb.detach()
+            if tuple(ref_t.shape) == (cjk_end, d):
+                ref_t = ref_t[start:cjk_end]
+            elif tuple(ref_t.shape) != (cjk_end - start, d):
+                raise ValueError(
+                    f"Procrustes ref_whitened_emb shape mismatch: got {tuple(ref_t.shape)}, "
+                    f"expected ({cjk_end - start}, {d}) or ({cjk_end}, {d})"
+                )
+            e_old = ref_t.to(device=cov.device, dtype=torch.float64)
+            e_old = e_old * torch.rsqrt((e_old * e_old).sum(dim=-1, keepdim=True).clamp_min(1e-8))
+            e_new = torch.matmul(ec, zca_w.T)
+            e_new = e_new * torch.rsqrt((e_new * e_new).sum(dim=-1, keepdim=True).clamp_min(1e-8))
+            cos_before = float((e_new * e_old).sum(dim=-1).mean().item())
+            u_svd, _s_svd, vt_svd = torch.linalg.svd(torch.matmul(e_new.T, e_old), full_matrices=False)
+            q_orth = torch.matmul(u_svd, vt_svd)
+            # Align basis: (ec @ zca_w.T) @ q_orth = ec @ (q_orth.T @ zca_w).T (exact norm invariance!)
+            zca_w = torch.matmul(q_orth.T, zca_w)
+            e_aligned = torch.matmul(e_new, q_orth)
+            cos_after = float((e_aligned * e_old).sum(dim=-1).mean().item())
+            procrustes_applied = True
+
         ew = torch.matmul(w_all[:cjk_end] - mu.unsqueeze(0), zca_w.T)
         inv_norm = torch.rsqrt((ew * ew).sum(dim=-1).clamp_min(1e-8))
         if start > 0:
@@ -2724,6 +3512,9 @@ class MeguvizOmniV500Model(nn.Module):
             "shrinkage_lambda": lam,
             "eig_min": float(evals.min().item()),
             "eig_max": float(evals.max().item()),
+            "procrustes_applied": procrustes_applied,
+            "procrustes_mean_cos_before": cos_before,
+            "procrustes_mean_cos_after": cos_after,
         }
 
     def init_from_mmbert_small(self, mmbert_dir: Union[str, Path]) -> Dict[str, Any]:
@@ -2825,7 +3616,10 @@ class MeguvizOmniV500Model(nn.Module):
         return n_folded
 
     def reparameterize_inplace(self) -> int:
-        n = self.b4_vis.reparameterize_inplace()
+        n = int(self.b4_vis.reparameterize_inplace())
+        r0_m = self.b0_r0["r0"]
+        if hasattr(r0_m, "fuse_repconv_inplace"):
+            n += int(r0_m.fuse_repconv_inplace())  # type: ignore[operator]
         self.invalidate_eval_caches()
         return n
 
@@ -2924,6 +3718,9 @@ class MeguvizOmniV500Model(nn.Module):
         return n_rt
 
     def invalidate_eval_caches(self) -> None:
+        for mod in self.modules():
+            if isinstance(mod, QLoraLinearV500) and mod.lora_a is not None and mod.lora_b is not None:
+                mod.refresh_lora_buffers()
         _tl.invalidate_scoped_eval_cache(self)
         _tl.invalidate_scoped_eval_cache(self.b1_text)
         _tl.invalidate_scoped_eval_cache(self.b3_omni_tmp)
@@ -2939,13 +3736,30 @@ class MeguvizOmniV500Model(nn.Module):
         return_features: bool = False,
         temperature: float = 1.0,
     ) -> Dict[str, torch.Tensor]:
-        z_r0_ai, z_r0_pr = self.b0_r0["r0"](token_ids, attn_mask)  # type: ignore[operator]
+        r0_res = self.b0_r0["r0"](token_ids, attn_mask, eg_ids, return_full=True)  # type: ignore[operator]
+        z_r0_ai, z_r0_pr, r0_span_ai, r0_span_pr, p_apd_safe = r0_res
         x = self.b1_text._embed_tokens(token_ids, attn_mask, eg_ids, tok_side20)
         h_last, skip_toks, h_t1 = self.b1_text.forward_blocks(x, attn_mask, mode=mode, use_lora=False)
-        out = self.b1_text.forward_readouts(h_last, attn_mask, temperature=temperature)
+        out = self.b1_text.forward_readouts(
+            h_last,
+            attn_mask,
+            skip_toks=skip_toks,
+            tok_side20=tok_side20,
+            temperature=temperature,
+            return_span_aux=return_features,
+        )
         out["z_r0"] = _canon_zero(z_r0_ai)
         out["z_r0_pr"] = _canon_zero(z_r0_pr)
-        out["h_l5"] = skip_toks[0] if skip_toks else (h_t1 if h_t1 is not None else h_last)
+        out["r0_span_ai"] = _canon_zero(r0_span_ai)
+        out["r0_span_pr"] = _canon_zero(r0_span_pr)
+        out["p_apd_safe"] = _canon_zero(p_apd_safe)
+        if h_t1 is not None:
+            out["h_l5"] = h_t1
+        elif skip_toks:
+            t1_i = min(self.b1_text.tier1_layers - 1, len(skip_toks) - 1)
+            out["h_l5"] = skip_toks[max(0, t1_i)]
+        else:
+            out["h_l5"] = h_last
         out["h_last"] = h_last
         if return_features:
             out["skip_toks"] = skip_toks  # type: ignore[assignment]
@@ -3168,8 +3982,13 @@ class _R0ExportWrap(nn.Module):
         super().__init__()
         self.r0 = m.b0_r0["r0"]
 
-    def forward(self, token_ids: torch.Tensor, attn_mask: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.r0(token_ids, attn_mask)  # type: ignore[operator]
+    def forward(
+        self,
+        token_ids: torch.Tensor,
+        attn_mask: torch.Tensor,
+        eg_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.r0(token_ids, attn_mask, eg_ids, return_full=True)  # type: ignore[operator,return-value]
 
 
 class _TextExportWrap(nn.Module):
@@ -3186,8 +4005,8 @@ class _TextExportWrap(nn.Module):
         tok_side20: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.b1._embed_tokens(token_ids, attn_mask, eg_ids, tok_side20)
-        h_last, _, _ = self.b1.forward_blocks(x, attn_mask, mode="off", use_lora=False)
-        out = self.b1.forward_readouts(h_last, attn_mask)
+        h_last, skip_toks, _ = self.b1.forward_blocks(x, attn_mask, mode="off", use_lora=False)
+        out = self.b1.forward_readouts(h_last, attn_mask, skip_toks=skip_toks, tok_side20=tok_side20)
         return out["logit_ai_3"], out["logit_pr_3"], out["z_ai"], out["z_pr"]
 
 
@@ -3774,7 +4593,7 @@ def export_v500_bootable_bundle(
     model: MeguvizOmniV500Model,
     out_dir: Union[str, Path],
     *,
-    plan_name: str = "opt2_b6m_9m",
+    plan_name: str = DEFAULT_LARDO_PLAN_V500,
     manifest: Optional[Mapping[str, Any]] = None,
     charlm_path: Optional[Union[str, Path]] = None,
     vocab_path: Optional[Union[str, Path]] = None,
@@ -3835,16 +4654,20 @@ def export_v500_bootable_bundle(
     ts20 = torch.zeros((B_tr, L_t, cfg.tok_side_dim), dtype=torch.float32)
     skel_reports["r0"] = _export_clean_onnx(
         _R0ExportWrap(cpu_model),
-        (t_ids, t_msk),
-        ("token_ids", "attn_mask"),
-        ("z_r0_ai", "z_r0_pr"),
+        (t_ids, t_msk, eg_ids),
+        ("token_ids", "attn_mask", "eg_ids"),
+        ("z_r0_ai", "z_r0_pr", "r0_span_ai", "r0_span_pr", "p_apd_safe"),
         work_dir / "v500_r0_fp32.skel.onnx",
         mgvz_keys=deploy_sd,
         dynamic_axes={
             "token_ids": {0: "B", 1: "L"},
             "attn_mask": {0: "B", 1: "L"},
+            "eg_ids": {0: "B", 2: "L"},
             "z_r0_ai": {0: "B"},
             "z_r0_pr": {0: "B"},
+            "r0_span_ai": {0: "B", 1: "L"},
+            "r0_span_pr": {0: "B", 1: "L"},
+            "p_apd_safe": {0: "B"},
         },
     )
     skel_reports["text"] = _export_clean_onnx(
@@ -4022,7 +4845,10 @@ def export_v500_bootable_bundle(
         "skel_io_abi": {
             "abi_version": 2,
             "dynamic_axes": True,
-            "r0": {"inputs": ["token_ids", "attn_mask"], "outputs": ["z_r0_ai", "z_r0_pr"]},
+            "r0": {
+                "inputs": ["token_ids", "attn_mask", "eg_ids"],
+                "outputs": ["z_r0_ai", "z_r0_pr", "r0_span_ai", "r0_span_pr", "p_apd_safe"],
+            },
             "text": {"inputs": ["token_ids", "attn_mask", "eg_ids", "tok_side20"], "outputs": ["logit_ai_3", "logit_pr_3", "z_ai", "z_pr"]},
             "aud": {"inputs": ["mel", "ring_state"], "outputs": ["aud_tok", "ctc_logits_12hz", "vad_logits_12hz", "pre_l6_ring"], "tie_word_emb": "b1_text.word_emb_a.weight"},
             "vis": {"inputs": ["frames"], "outputs": ["vis_tok", "feat_roi", "cbm_vis2"], "tie_word_emb": "b1_text.word_emb_a.weight"},
@@ -4106,7 +4932,12 @@ def export_v500_bootable_bundle(
         t_msk_v = torch.ones((1, L_v), dtype=torch.float32)
         eg_ids_v = torch.randint(0, cfg.engram_prime_mod, (1, 4, L_v), dtype=torch.int32)
         ts20_v = torch.zeros((1, L_v, cfg.tok_side_dim), dtype=torch.float32)
-        rehyd_p1_diffs["r0"] = _check_skel("r0", _R0ExportWrap(m2), ("token_ids", "attn_mask"), (t_ids_v, t_msk_v))
+        rehyd_p1_diffs["r0"] = _check_skel(
+            "r0",
+            _R0ExportWrap(m2),
+            ("token_ids", "attn_mask", "eg_ids"),
+            (t_ids_v, t_msk_v, eg_ids_v),
+        )
         rehyd_p1_diffs["text"] = _check_skel("text", _TextExportWrap(m2), ("token_ids", "attn_mask", "eg_ids", "tok_side20"), (t_ids_v, t_msk_v, eg_ids_v, ts20_v))
 
         # Odd-T6 test: T_mel=144 -> T6=9 (odd!) -> T3=5

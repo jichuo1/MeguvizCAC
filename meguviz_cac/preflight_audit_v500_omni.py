@@ -465,7 +465,9 @@ def _check_g05_engram_and_tl_attrs(spec: Any, model_mod: Any) -> Dict[str, Any]:
         assert tuple(blk.ffn_sub_ln.weight.shape) == (expected_fuse_ffn,)
         assert tuple(blk.conv_pre_attn.shape) == (cfg_s.dim, 4)
         assert tuple(blk.conv_pre_ffn.shape) == (cfg_s.dim, 4)
-    assert tuple(ms.b1_text.skip_layers) == (5,) or len(ms.b1_text.blocks) < 6
+    assert tuple(ms.b1_text.skip_layers) == tuple(range(len(ms.b1_text.blocks))), (
+        f"Expected all-layer skip_layers, got {ms.b1_text.skip_layers}"
+    )
     assert int(ms.b1_text.rope_cos.shape[2]) >= 3072, f"b1_text rope_cos too short for 50Hz TMRoPE (#635.1): {ms.b1_text.rope_cos.shape}"
 
     # Check opt2_full() widths strictly match TensorLeap preln_varlen_bridge.rs (#533/#534/#536)
@@ -874,7 +876,7 @@ def _check_sh_cli_flag_parity() -> Dict[str, Any]:
     if buf.strip():
         logical_cmds.append(buf)
 
-    targets = ("v500_teacher_factory", "train_v500_omni", "eval_v500_comprehensive")
+    targets = ("v500_firewall_and_data", "v500_teacher_factory", "train_v500_omni", "eval_v500_comprehensive")
     known: Dict[str, Set[str]] = {}
     used: Dict[str, Set[str]] = {}
     for mod in targets:
@@ -888,7 +890,7 @@ def _check_sh_cli_flag_parity() -> Dict[str, Any]:
         "run_final_eval": "eval_v500_comprehensive",
     }
     fn_open_rx = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
-    cmd_rx = re.compile(r"-m\s+meguviz_cac\.(v500_teacher_factory|train_v500_omni|eval_v500_comprehensive)\b(.*)$")
+    cmd_rx = re.compile(r"-m\s+meguviz_cac\.(v500_firewall_and_data|v500_teacher_factory|train_v500_omni|eval_v500_comprehensive)\b(.*)$")
     flag_rx = re.compile(r"(?<![A-Za-z0-9_])(--[a-z][a-z0-9-]*)")
     cur_mod: Optional[str] = None
     for cmd in logical_cmds:
@@ -904,8 +906,10 @@ def _check_sh_cli_flag_parity() -> Dict[str, Any]:
             tail = re.split(r"\|\||&&|\||;", tail, maxsplit=1)[0]
             if mod in used:
                 used[mod].update(flag_rx.findall(tail))
-        elif "extra_args+=(" in cmd and cur_mod in used:
+        elif ("extra_args+=(" in cmd or "extra_train_args+=(" in cmd) and cur_mod in used:
             used[cur_mod].update(flag_rx.findall(cmd))
+        elif "local_cb_arg+=(" in cmd and "v500_firewall_and_data" in used:
+            used["v500_firewall_and_data"].update(flag_rx.findall(cmd))
 
     missing: Dict[str, List[str]] = {}
     for mod, uflags in used.items():
@@ -970,7 +974,8 @@ def _check_g69_g72_tensorleap_and_layer3(tl_mod: Any, allow_partial: bool) -> Di
             _mdl_m = importlib.import_module("meguviz_cac.v500_omni_model")
             _ms = _mdl_m.MeguvizOmniV500Model(_spec_m.V500OmniConfig.smoke_d64())
             _plans_s = _spec_m.build_v500_opt2_lardo_plans(_ms)
-            _ov_s = _plans_s["opt2_b6m_9m"].get("codec_overrides", {})
+            _def_pl = str(getattr(_spec_m, "DEFAULT_LARDO_PLAN_V500", "opt2_v500_z5"))
+            _ov_s = _plans_s[_def_pl].get("codec_overrides", {})
             _spans = tr_mod._try_build_qat_row_spans(_ms, _ov_s)
             l3_info["qat_spans_count"] = len(_spans) if _spans is not None else 0
             assert _spans is not None and len(_spans) > 0, "_try_build_qat_row_spans returned None/empty (#579)!"
@@ -981,7 +986,7 @@ def _check_g69_g72_tensorleap_and_layer3(tl_mod: Any, allow_partial: bool) -> Di
             _q_base = sum(1 for sp in _spans if int(sp[5]) != 0)
             _ms.attach_omni_lora(rank=4, alpha=8.0, freeze_base=True)
             _plans_l = _spec_m.build_v500_opt2_lardo_plans(_ms)
-            _ov_l = _plans_l["opt2_b6m_9m"].get("codec_overrides", {})
+            _ov_l = _plans_l[_def_pl].get("codec_overrides", {})
             _spans_l = tr_mod._try_build_qat_row_spans(_ms, _ov_l)
             _q_lora = sum(1 for sp in _spans_l if int(sp[5]) != 0)
             assert len(_spans_l) > len(_spans) and _q_lora == _q_base, f"LoRA quantized in QAT spans (#637): q_base={_q_base}, q_lora={_q_lora}"
@@ -1051,8 +1056,10 @@ def _check_g70_codec_and_qconv_parity(spec: Any, model_mod: Any) -> Dict[str, An
     m_f = model_mod.MeguvizOmniV500Model(cfg_f).eval()
     m_f.attach_omni_lora(rank=16, alpha=32.0, freeze_base=True)
     plans = spec.build_v500_opt2_lardo_plans(m_f)
-    assert "opt2_b6m_9m" in plans and "codec_overrides" in plans["opt2_b6m_9m"], "Missing codec_overrides in opt2_b6m_9m!"
-    ov = plans["opt2_b6m_9m"]["codec_overrides"]
+    def_plan = str(getattr(spec, "DEFAULT_LARDO_PLAN_V500", "opt2_v500_z5"))
+    assert def_plan in plans and "codec_overrides" in plans[def_plan], f"Missing codec_overrides in {def_plan}!"
+    assert "opt2_b6m_9m" in plans and "codec_overrides" in plans["opt2_b6m_9m"], "Missing legacy opt2_b6m_9m plan!"
+    ov = plans[def_plan]["codec_overrides"]
     assert isinstance(ov, dict) and len(ov) >= 100, f"Unexpectedly small codec_overrides: {len(ov)}"
 
     # Check mandatory codecs on real opt2_full() + LoRA r=16
@@ -1339,9 +1346,10 @@ def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str,
         for k in ("b0_r0", "b1_text", "b2_aud", "b3_omni_tmp", "b4_vis", "b5_sys2")
     }
     plans = spec.build_v500_opt2_lardo_plans(m_full)
-    ov_full = plans["opt2_b6m_9m"]["codec_overrides"]
+    def_plan_f = str(getattr(spec, "DEFAULT_LARDO_PLAN_V500", "opt2_v500_z5"))
+    ov_full = plans[def_plan_f]["codec_overrides"]
     bud = _sum_budget_from_codec_overrides(spec, m_full, ov_full)
-    assert bud["passes_l32"] and bud["passes_d9"] and bud["passes_boot_zip"], f"opt2_full budget exceeded: {bud}"
+    assert bud["passes_l32"] and bud["passes_d9"] and bud["passes_boot_zip"], f"opt2_full budget exceeded ({def_plan_f}): {bud}"
     # Guard #553.1: 1-frame opt2_full() vision forward (catches qb_heads / shape regressions)
     m_full.eval()
     with torch.no_grad():
@@ -1355,9 +1363,9 @@ def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str,
     total_params_lora = sum(p.numel() for p in m_full.parameters())
     assert 54_500_000 <= total_params_lora <= 58_500_000, f"opt2_full+LoRA r=16 params={total_params_lora:,} outside [54.5M, 58.5M]"
     plans_lora = spec.build_v500_opt2_lardo_plans(m_full)
-    ov_lora = plans_lora["opt2_b6m_9m"]["codec_overrides"]
+    ov_lora = plans_lora[def_plan_f]["codec_overrides"]
     bud_lora = _sum_budget_from_codec_overrides(spec, m_full, ov_lora)
-    assert bud_lora["passes_l32"] and bud_lora["passes_d9"] and bud_lora["passes_boot_zip"], f"opt2_full+LoRA budget exceeded: {bud_lora}"
+    assert bud_lora["passes_l32"] and bud_lora["passes_d9"] and bud_lora["passes_boot_zip"], f"opt2_full+LoRA budget exceeded ({def_plan_f}): {bud_lora}"
     with torch.no_grad():
         for blk in m_full.b3_omni_tmp.blocks:
             blk.conv_pre_attn.data.fill_(0.05)
@@ -1459,8 +1467,166 @@ def _check_g56_full_export_and_rehydrate(spec: Any, model_mod: Any) -> Dict[str,
     }
 
 
+def _check_g75_true_peak_zero_regression_locks(spec: Any, model_mod: Any, data_mod: Any) -> Dict[str, Any]:
+    """G75: True-Peak v5.0.0 SSOT plan, L37 EVT, v240_3zone_monotonic true-z_raw L9, Meta-V5, Sys2, RepConv17, ZCA, L=1/2 & dual-bench."""
+    import math as _math
+
+    # 1. SSOT LARDO plan (`opt2_v500_z5`) & zero hardcoded `opt2_b6m_9m` in train_v500_omni.py
+    assert str(getattr(spec, "DEFAULT_LARDO_PLAN_V500", "")) == "opt2_v500_z5", "DEFAULT_LARDO_PLAN_V500 must be opt2_v500_z5"
+    tr_txt = (PKG_DIR / "train_v500_omni.py").read_bytes().decode("utf-8")
+    assert '"opt2_b6m_9m"' not in tr_txt and "'opt2_b6m_9m'" not in tr_txt, "Hardcoded opt2_b6m_9m leaked into train_v500_omni.py!"
+    tr_mod = importlib.import_module("meguviz_cac.train_v500_omni")
+    ev_mod = importlib.import_module("meguviz_cac.eval_v500_comprehensive")
+
+    # 2. 4-Teacher bridge hard-veto on cb6
+    approved_4t = getattr(tr_mod, "_FOUR_TEACHER_SPECS_V500", ())
+    vetoed_4t = getattr(tr_mod, "_VETOED_TEACHER_PATTERNS_V500", ())
+    assert len(approved_4t) == 4 and "cb6" in vetoed_4t and not any(
+        "crossbasin" in str(sp.get("filename", "")).lower() or "cb6" in str(sp.get("name", "")).lower()
+        for sp in approved_4t
+    ), f"cb6 leaked into approved 4T bridges: {approved_4t}"
+
+    # 3. L37 4.0*MAD single-outlier trim + 4th clean_sec gate (keeps k_cp==1 for n=618!)
+    rng = np.random.default_rng(20260751)
+    z_out = rng.normal(-1.5, 0.7, size=200).astype(np.float64)
+    z_out[0] = 8.5  # single extreme mislabeled outlier (> med + 4*MAD, gap > 0.75)
+    t_out = [f"unique_q3_template_long_text_{i:04d}" for i in range(200)]
+    evt_out = tr_mod.fit_q3_dedup_evt_threshold(
+        z_out, t_out, max_q3_fpr=0.008, bonferroni_m=1,
+        z_clean_sec=rng.normal(-2.5, 0.5, size=100),
+    )
+    assert int(evt_out["l37_trimmed"]) == 1 and float(evt_out["z_thr_q3_l37"]) < 4.0, f"L37 MAD trim failed: {evt_out}"
+    assert evt_out["z_thr_clean_sec_008pct"] is not None, "4th clean_sec EVT gate missing!"
+
+    # 4. v240_3zone_monotonic 256-knot LUT: exact p(z0)==0.50, true z_raw L9, bit-exact eval mirror
+    z_c = np.concatenate([rng.normal(-2.5, 1.0, 200), rng.normal(2.8, 1.0, 200)])
+    y_c = np.concatenate([np.zeros(200), np.ones(200)])
+    cal_lut = tr_mod.fit_plateau_3zone_calibrator(z_c, y_c, z_thr=1.5, z_bin_offset=_math.log(2.0))
+    assert cal_lut["mode"] == "v240_3zone_monotonic" and len(cal_lut["lut_z"]) == 256 and len(cal_lut["lut_p"]) == 256
+    assert abs(float(cal_lut["p_zthr"]) - 0.50) < 1e-6
+    p_raw_chk = ev_mod._apply_plateau_3zone_np(
+        np.array([-7.0 + _math.log(2.0), -3.0 + _math.log(2.0), 1.5 + _math.log(2.0)]),
+        ev_mod._extract_cal_params(cal_lut),
+    )
+    assert float(p_raw_chk[0]) < 0.045 and float(p_raw_chk[1]) < 0.018 and abs(float(p_raw_chk[2]) - 0.50) < 1e-6
+
+    # 5. Meta-V5 R2 confounder mask + m_neg=0.85 wire-format roundtrip (`6,984 B`)
+    assert tuple(getattr(tr_mod, "META_AI_R2_MASKED_COLS_V500", ())) == (35, 38, 42, 45, 46)
+    mh = model_mod.OmniMetaV500Head().eval()
+    mh.meta_t_ai.m_neg = 0.85
+    tr_mod._apply_meta_r2_col_mask_v500(mh.meta_t_ai)
+    tb = mh.pack_triad_bytes()
+    assert len(tb) == 6984, f"Meta triad wire size drifted: {len(tb)} != 6984"
+    mh2 = model_mod.OmniMetaV500Head.from_triad_bytes(tb).eval()
+    assert abs(float(mh2.meta_t_ai.m_neg) - 0.85) < 1e-6
+    assert float(mh2.meta_t_ai.active_col_mask[[35, 38, 42, 45, 46]].sum().item()) == 0.0
+
+    # 6. b5_sys2 bias=False + exact 0.0 on zero ROI + RepConv17 6-state parity + L=1/2 + empty-mask + Procrustes-ZCA
+    cfg_s = spec.V500OmniConfig.smoke_d64()
+    m_s = model_mod.MeguvizOmniV500Model(cfg_s).eval()
+    assert m_s.b5_sys2.delta_head.bias is None, "b5_sys2.delta_head must have bias=False!"
+    with torch.no_grad():
+        m_s.b5_sys2.delta_head.weight.fill_(0.5)
+        z_zero_roi = m_s.b5_sys2(
+            torch.randn(2, 6, cfg_s.dim),
+            torch.randn(2, 4, cfg_s.dim),
+            roi_mask=torch.zeros(2, 4),
+            sec_mask=torch.ones(2, 6),
+        )
+        assert float(z_zero_roi.abs().max().item()) == 0.0, f"b5_sys2 non-zero on empty ROI: {z_zero_roi}"
+        # RepConv17 fusion parity (< 1e-5)
+        t_r = torch.randint(1, 32, (2, 24), dtype=torch.int32)
+        m_r = torch.ones(2, 24, dtype=torch.float32)
+        eg_r = torch.randint(0, cfg_s.engram_prime_mod, (2, cfg_s.engram_heads, 24), dtype=torch.int32)
+        r0_pre = m_s.b0_r0["r0"](t_r, m_r, eg_r, return_full=True)
+        m_s.b0_r0["r0"].fuse_repconv_inplace()
+        r0_post = m_s.b0_r0["r0"](t_r, m_r, eg_r, return_full=True)
+        rep_diff = max(float((a - b).abs().max().item()) for a, b in zip(r0_pre, r0_post))
+        assert rep_diff < 1e-5, f"RepConv17 fusion drift={rep_diff:.3e} >= 1e-5"
+        # L=1, L=2 & empty-mask finite checks
+        for l_chk in (1, 2):
+            t1 = torch.randint(1, 32, (2, l_chk), dtype=torch.int32)
+            m1 = torch.ones(2, l_chk, dtype=torch.float32)
+            eg1 = torch.randint(0, cfg_s.engram_prime_mod, (2, cfg_s.engram_heads, l_chk), dtype=torch.int32)
+            ts1 = torch.randn(2, l_chk, cfg_s.tok_side_dim, dtype=torch.float32)
+            o1 = m_s.forward_text(t1, m1, eg1, ts1)
+            assert all(bool(torch.isfinite(o1[k]).all().item()) for k in ("z_ai", "z_pr", "logit_ai_3", "logit_pr_3"))
+        o_emp = m_s.forward_text(
+            torch.zeros(2, 8, dtype=torch.int32), torch.zeros(2, 8, dtype=torch.float32),
+            torch.zeros(2, cfg_s.engram_heads, 8, dtype=torch.int32), torch.zeros(2, 8, cfg_s.tok_side_dim, dtype=torch.float32),
+        )
+        assert all(bool(torch.isfinite(o_emp[k]).all().item()) for k in ("z_ai", "z_pr"))
+        # Procrustes-ZCA alignment
+        e_ref = m_s.snapshot_whitened_cjk_basis()
+        zca_r = m_s.fit_and_set_shrinkage_zca(shrinkage_lambda=0.05, ref_whitened_emb=e_ref)
+        assert bool(zca_r.get("procrustes_applied", False)), f"Procrustes-ZCA failed: {zca_r}"
+        assert float(zca_r.get("procrustes_mean_cos_after", 0.0)) >= float(zca_r.get("procrustes_mean_cos_before", 0.0)) - 1e-6
+
+        # [P0-1] Peak partial warm-start (missing b0_r0.r0.*) MUST preserve unfused multi-branch RepConv17!
+        m_p = model_mod.MeguvizOmniV500Model(cfg_s).eval()
+        sd_peak_like = {k: v.clone() for k, v in m_p.state_dict().items() if not k.startswith("b0_r0.r0.")}
+        m_p.load_state_dict(sd_peak_like, strict=False)
+        assert (not m_p.b0_r0["r0"].rep1.fused) and (not m_p.b0_r0["r0"].rep2.fused), "Peak partial reload prematurely fused RepConv17!"
+        assert float(m_p.b0_r0["r0"].rep1.dw_k3.weight.abs().max().item()) > 0.0, "Peak partial reload zeroed dw_k3!"
+        assert float(m_p.b0_r0["r0"].rep1.id_scale.abs().max().item()) > 0.0, "Peak partial reload zeroed id_scale!"
+
+        # [P0-2] QLoraLinearV500 caches MUST refresh on load_state_dict & .to(...) after attach_omni_lora!
+        m_l = model_mod.MeguvizOmniV500Model(cfg_s).eval()
+        m_l.attach_omni_lora(rank=4, alpha=8.0, freeze_base=False)
+        sd_mut = {k: (v.clone() * 0.5 + 0.03 if k.endswith((".weight", ".lora_a", ".lora_b")) else v.clone()) for k, v in m_l.state_dict().items()}
+        m_l.load_state_dict(sd_mut, strict=True)
+        m_l.to("cpu")
+        for nm_l, mod_l in m_l.named_modules():
+            if isinstance(mod_l, model_mod.QLoraLinearV500) and mod_l.lora_a is not None and mod_l.lora_b is not None:
+                wb_exp = model_mod._dequant_w8_no_grad(mod_l.weight, mod_l.quant_mode, mod_l.gs)
+                weff_exp = wb_exp + mod_l.lora_scale * torch.matmul(mod_l.lora_b.float(), mod_l.lora_a.float())
+                d_eff = float((mod_l.w_eff_f32 - weff_exp).abs().max().item())
+                assert d_eff < 1e-5, f"Stale QLoraLinearV500 cache on {nm_l}: d_eff={d_eff:.3e}"
+                break
+
+        # [P1-6] EBAHFusionV500 MUST be exact identity at __init__!
+        eba_id = model_mod.EBAHFusionV500().eval()
+        z_chk_e = eba_id(torch.tensor([10.0, -10.0]), torch.tensor([0.5, -0.5]))
+        assert float((z_chk_e - torch.tensor([0.5, -0.5])).abs().max().item()) < 1e-6, f"Non-identity EBAHFusionV500 init: {z_chk_e}"
+
+    # 7. Native MGLM140 CharLM save/load roundtrip check + Dual CACBench v1+v2 & sys2_vid_weight decoupling contract
+    with tempfile.TemporaryDirectory(prefix="preflight_g75_clm_") as td_c:
+        clm_p = Path(td_c) / "charlm_test.bin"
+        syn_t = [f"今天天气真不错大家一起来讨论这个视频内容编号{i}" for i in range(40)] + [
+            f"综上所述通过系统化分析我们可以得出以下三点核心结论编号{i}" for i in range(40)
+        ]
+        syn_y = [0] * 40 + [1] * 40
+        lm_fit = data_mod._NativeCompactCharLMV500.fit_from_texts(
+            syn_t, syn_y, max_chars=128, nk_limits=(512, 256, 128), min_counts=(1, 1, 1),
+        )
+        n_clm_b = lm_fit.save(clm_p)
+        assert n_clm_b <= 1024 * 1024 and clm_p.read_bytes()[:8] == b"MGLM140\x00"
+        lm_rt = data_mod._NativeCompactCharLMV500.load(clm_p)
+        llr_c, hit_c = lm_rt.extract_char_level_llr_and_hits("综上所述我们可以得出以下三点核心结论")
+        assert llr_c.shape[1] == 4 and bool(np.isfinite(llr_c).all()) and float(hit_c.sum()) > 0.0
+
+    ev_txt = (PKG_DIR / "eval_v500_comprehensive.py").read_bytes().decode("utf-8")
+    sh_txt = SH_DELIVERABLE.read_bytes().decode("utf-8")
+    assert "_eval_text_cal_fit(" not in tr_txt, "Dead NameError _eval_text_cal_fit still in train_v500_omni.py!"
+    for req_ev in ("--cacbench-v2-src", "eval_cac_bench_v2.py", "/tmp/cacbench_v2_ro", "sys2_vid_weight", "v240_3zone_monotonic", "_apply_ebah_np"):
+        assert req_ev in ev_txt, f"eval_v500_comprehensive.py missing G75 token {req_ev!r}"
+    for req_sh in ("--cacbench-v2-src", "--teacher-npz-dir", "--lardo-plan", "opt2_v500_z5", "--specialist-steps", "SKIP_M2B", "charlm_v500_rebuilt.bin", 'run_train_stage "m3b-sys2" "0"'):
+        assert req_sh in sh_txt, f"run_v500_cloud_pipeline.sh missing G75 token {req_sh!r}"
+    return {
+        "lardo_plan_ssot": "opt2_v500_z5",
+        "l37_trimmed": int(evt_out["l37_trimmed"]),
+        "lut_knots": len(cal_lut["lut_z"]),
+        "p_raw_neg3": round(float(p_raw_chk[1]), 6),
+        "meta_triad_bytes": len(tb),
+        "repconv17_diff": round(rep_diff, 10),
+        "charlm_rt_bytes": int(n_clm_b),
+        "procrustes_aligned": True,
+        "dual_cacbench_ok": True,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="MeguvizCAC v5.0.0 Unified Preflight Audit Gate (G00-G74)")
+    ap = argparse.ArgumentParser(description="MeguvizCAC v5.0.0 Unified Preflight Audit Gate (G00-G75)")
     ap.add_argument("--with-l32", action="store_true", help="Run G56-L32-Full export, budget & rehydration audit")
     ap.add_argument("--allow-partial", action="store_true", help="Do not fail solely because Wave M0-3 files are absent")
     ap.add_argument("--max-fast-sec", type=float, default=5.0, help="Advisory/target fast-suite budget (seconds)")
@@ -1494,6 +1660,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     runner.run("G72_ONNX_6SKEL_AND_OVERHEAD", lambda: _check_g72_onnx_6skel_and_overhead(spec, model_mod, args.with_l32))
     runner.run("G73_EVAL_AND_CACBENCH_LOCKS", _check_g73_eval_and_cacbench_locks)
     runner.run("G74_ZERO_DRIFT_OOF_AND_SH_PARITY", lambda: _check_g74_zero_drift_oof_and_sh_parity(data_mod))
+    runner.run("G75_TRUE_PEAK_ZERO_REGRESSION_LOCKS", lambda: _check_g75_true_peak_zero_regression_locks(spec, model_mod, data_mod))
 
     if args.with_l32:
         runner.run("G56_L32_FULL_EXPORT_REHYDRATE", lambda: _check_g56_full_export_and_rehydrate(spec, model_mod))

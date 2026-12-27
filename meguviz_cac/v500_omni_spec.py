@@ -70,6 +70,7 @@ MAX_PLUGIN_ZIP_MIB = 85.00
 MAX_PLUGIN_ZIP_BYTES = 85 * 1024 * 1024  # 89,128,960 B counted-writer cap
 NON_MGVZ_OVERHEAD_MIB = 0.720            # Conservative 18-file non-.mgvz D9 cap
 MAX_ZIP_ENTRY_RATIO_1MIB = 20.0
+DEFAULT_LARDO_PLAN_V500 = "opt2_v500_z5"
 
 # Tokenizer, Prime Engram (<16,384 native CoreML ANE Gather), and timing grid
 VOCAB_SIZE_V500 = 12_288
@@ -1657,9 +1658,10 @@ class V500OmniConfig:
     max_pos: int = 1024
     rope_theta: float = ROPE_THETA_V500
     rope_theta_local: float = ROPE_THETA_LOCAL_V500
-    # Block 0: R0 + Prime Engram (4H x 16,382 x 32 W8)
+    # Block 0: R0StarRepASP-ANE + Prime Engram (4H x 16,382 x 32 W8)
     r0_hid: int = 160
     r0_emb_dim: int = 16
+    r0_eg_dim: int = 8
     r0_b2: int = 32_768
     r0_b3: int = 24_576
     tok_side_dim: int = 20
@@ -1667,17 +1669,22 @@ class V500OmniConfig:
     engram_buckets: int = ENGRAM_BUCKETS_V500
     engram_prime_mod: int = ENGRAM_PRIME_MOD_V500
     engram_dim: int = ENGRAM_DIM_V500
-    # Block 1: PreLn mmBERT-small 12L (6:6 MHA, ffn=1152, SubLN, GeGLU-c39, G1, ResFormer)
+    # Block 1: PreLn mmBERT-small 12L (6:6 full global MHA, all-12 skip, SpanMIL + HoloBlock)
     text_n_layers: int = 12
     text_n_heads: int = 6
     text_n_kv_heads: int = 6
     text_ffn_dim: int = 1152
     text_tier1_layers: int = 6
-    text_skip_layers: Tuple[int, ...] = (5,)
-    text_swa_window_radius: Tuple[int, ...] = (-1, 64, -1, 64, -1, 64, -1, -1, -1, -1, -1, -1)
+    text_skip_layers: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    text_swa_window_radius: Tuple[int, ...] = (-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)
     text_vres_anchors: Tuple[Optional[int], ...] = (None, 0, 0, 0, 0, 0, None, 6, 6, 6, 6, 6)
     g1_init_bias: float = 2.2
     geglu_clamp_abs: float = 3.9
+    ai_span_sub_dim: int = 128
+    ai_span_r: int = 64
+    ai_blk_dim: int = 48
+    pr_span_sub_dim: int = 96
+    pr_span_r: int = 48
     # Block 2: ZipS16 Dual Audio (W=16, P=2, <320 KiB causal ring, 5,377 Soft-CTC)
     n_mels: int = 80
     audio_dim: int = 384
@@ -1720,6 +1727,7 @@ class V500OmniConfig:
     b_m4_fp16_budget: int = OPT2_M4_FP16_BUDGET
     tensorleap_mode: str = "bf16"
     zero_u4_strict: bool = True
+    lardo_plan_name: str = DEFAULT_LARDO_PLAN_V500
 
     @property
     def _tensorleap_mode(self) -> str:
@@ -1769,6 +1777,7 @@ class V500OmniConfig:
             max_pos=128,
             r0_hid=32,
             r0_emb_dim=8,
+            r0_eg_dim=4,
             r0_b2=256,
             r0_b3=192,
             tok_side_dim=20,
@@ -1781,9 +1790,14 @@ class V500OmniConfig:
             text_n_kv_heads=2,
             text_ffn_dim=128,
             text_tier1_layers=1,
-            text_skip_layers=(0,),
+            text_skip_layers=(0, 1),
             text_swa_window_radius=(-1, -1),
             text_vres_anchors=(None, 0),
+            ai_span_sub_dim=64,
+            ai_span_r=32,
+            ai_blk_dim=32,
+            pr_span_sub_dim=48,
+            pr_span_r=24,
             audio_dim=64,
             audio_n_layers=2,
             audio_n_heads=2,
@@ -1866,7 +1880,7 @@ def classify_v500_conv_codec(
         return "fp16"
     is_engram_emb = (
         tuple(w.shape) == (ENGRAM_BUCKETS_V500, ENGRAM_DIM_V500)
-        or (("engram" in low) and ("proj" not in low) and ("gate" not in low))
+        or ((("engram" in low) or ("emb_eg" in low)) and ("proj" not in low) and ("gate" not in low))
     )
     if is_engram_emb:
         return "w8_cout"
@@ -1887,6 +1901,7 @@ def classify_v500_conv_codec(
     return codec
 
 
+_B1_TEXT_LOWER_ATTN_W8_RE = re.compile(r"^b1_text\.blocks\.([1234])\.(?:q_proj|k_proj|v_proj|o_proj)\.weight$")
 _B2_AUD_PW_CONV_RE = re.compile(r"^b2_aud\.blocks\.(\d+)\.pw_conv\.weight$")
 _B4_VIS_DEAD_PW_MIX_RE = re.compile(r"^b4_vis\.s[23]\.\d+\.pw_mix\.weight$")
 _FFN_WEIGHT_SUBSTRS: Tuple[str, ...] = (
@@ -1919,6 +1934,7 @@ def _classify_plan_a_rev_tensor(
     max_aud_blk_idx: int,
     peak_fill: bool,
     promote_aud_stem_pw: bool,
+    demote_lower_text_attn: bool = True,
 ) -> str:
     """Classify one tensor under Peak v5.0.0 Opt-2 LARDO `Plan A+ rev (+ Peak-Fill)`."""
     low = name.lower()
@@ -1929,9 +1945,9 @@ def _classify_plan_a_rev_tensor(
     if low.endswith(".zca_w") or low == "zca_w":
         return "f32_exact"
 
-    # 2. Prime Engram embedding tables -> w8_cout (4 tensors, 2,096,896 params)
+    # 2. Prime Engram & R0StarRepASP-ANE hash embedding tables -> w8_cout (ZERO U4, ANE <=16,384)
     if tuple(tensor.shape) == (ENGRAM_BUCKETS_V500, ENGRAM_DIM_V500) or (
-        low.startswith("b0_r0.engram.emb_") and ndim >= 2
+        (low.startswith("b0_r0.engram.emb_") or low.startswith("b0_r0.r0.emb_eg")) and ndim >= 2
     ):
         return "w8_cout"
 
@@ -1939,7 +1955,7 @@ def _classify_plan_a_rev_tensor(
     if ndim < 2 or numel < 4096:
         return "fp16"
 
-    # 4. Universal groups > 1 -> fp16 (zero exceptions, covers b2_aud DW & b4_vis.s3.*.dw)
+    # 4. Universal groups > 1 -> fp16 (zero exceptions, covers b2_aud DW, b4_vis DW, R0 RepConv17, SpanMIL DW)
     if mod is not None and ndim in (3, 4) and int(getattr(mod, "groups", 1)) > 1:
         return "fp16"
 
@@ -1957,6 +1973,29 @@ def _classify_plan_a_rev_tensor(
         if fused_pw_key in state_dict_keys:
             return "w8"
         return "fp16"
+
+    # 6b. True-Peak v5.0.0 (`opt2_v500_z5`): demote ONLY lower text-only blocks.{1..4} Attn Q/K/V/O -> w8
+    #     (-2.1797 MiB L32; keeps L0 entry, L5 page_h6 seam, word_emb_a, and ALL L6..L11 Omni-LoRA in FP16!)
+    if demote_lower_text_attn and _B1_TEXT_LOWER_ATTN_W8_RE.match(low):
+        row_len = numel // max(1, int(tensor.shape[0]))
+        return "w8" if (row_len % 64 == 0) else "w8_cout"
+
+    # 6c. Large (>=8,192, or R0 in_proj >=4,096) 2D projections in R0StarRepASP-ANE & SpanMIL/HoloBlock heads -> w8 / w8_cout
+    if ndim == 2 and (
+        (numel >= 4096 and low.startswith("b0_r0.r0.in_proj."))
+        or (
+            numel >= 8192
+            and (
+                low.startswith("b0_r0.r0.star")
+                or low.startswith("b0_r0.r0.ai_fc.")
+                or low.startswith("b0_r0.r0.pr_fc.")
+                or low.startswith("b1_text.ai_span_holo.")
+                or low.startswith("b1_text.pr_span_holo.")
+            )
+        )
+    ):
+        row_len = numel // max(1, int(tensor.shape[0]))
+        return "w8" if (row_len % 64 == 0) else "w8_cout"
 
     # 7. b1_text 12L FFN & b2_aud 8L FFN -> w8
     if (low.startswith("b1_text.blocks.") or low.startswith("b2_aud.blocks.")) and any(
@@ -2037,7 +2076,7 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
       `engram.emb_*`, `b4_vis` 4D dense `w8_cout`, `lora`, and `b5_sys2`.
     """
     plan_peak_meta: Dict[str, Any] = {
-        "plan_variant": "plan_a_plus_rev_peak_fill",
+        "plan_variant": "opt2_v500_z5_peak_fill",
         "b_m1_fp16": OPT2_M1_FP16_BUDGET,
         "b_m4_fp16": OPT2_M4_FP16_BUDGET,
         "default_linear": "w8",
@@ -2051,7 +2090,7 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
         "d9_max_mib": OPT2_D9_MAX_MIB,
         "zero_u4": True,
     }
-    plan_cons_meta: Dict[str, Any] = dict(plan_peak_meta, plan_variant="plan_a_plus_rev_conservative")
+    plan_cons_meta: Dict[str, Any] = dict(plan_peak_meta, plan_variant="opt2_v500_z5_conservative")
     plan_base_meta: Dict[str, Any] = {
         "plan_variant": "opt2_base_w8",
         "b_m1_fp16": 0,
@@ -2068,6 +2107,7 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
         "zero_u4": True,
     }
     plans: Dict[str, Dict[str, Any]] = {
+        "opt2_v500_z5": dict(plan_peak_meta),
         "opt2_b6m_9m": dict(plan_peak_meta),
         "opt2_b6m_9m_conservative": dict(plan_cons_meta),
         "opt2_base_w8": dict(plan_base_meta),
@@ -2096,6 +2136,7 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
             max_aud_blk_idx = max(aud_blk_indices)
 
         ov_peak: Dict[str, str] = {}
+        ov_b6m: Dict[str, str] = {}
         ov_cons: Dict[str, str] = {}
         ov_base: Dict[str, str] = {}
 
@@ -2111,6 +2152,17 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
                 max_aud_blk_idx=max_aud_blk_idx,
                 peak_fill=True,
                 promote_aud_stem_pw=True,
+                demote_lower_text_attn=True,
+            )
+            ov_b6m[tname] = _classify_plan_a_rev_tensor(
+                tname,
+                t,
+                mod,
+                all_tensors,
+                max_aud_blk_idx=max_aud_blk_idx,
+                peak_fill=True,
+                promote_aud_stem_pw=True,
+                demote_lower_text_attn=False,
             )
             ov_cons[tname] = _classify_plan_a_rev_tensor(
                 tname,
@@ -2120,6 +2172,7 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
                 max_aud_blk_idx=max_aud_blk_idx,
                 peak_fill=False,
                 promote_aud_stem_pw=False,
+                demote_lower_text_attn=True,
             )
 
             # Safe conservative W8 baseline (`opt2_base_w8`)
@@ -2130,24 +2183,26 @@ def build_v500_opt2_lardo_plans(model: Optional[nn.Module] = None) -> Dict[str, 
                 ov_base[tname] = "fp16"
             elif low.startswith("b5_sys2.") or "sys2" in low:
                 ov_base[tname] = "fp16"
+            elif tuple(t.shape) == (ENGRAM_BUCKETS_V500, ENGRAM_DIM_V500) or (
+                (low.startswith("b0_r0.engram.emb_") or low.startswith("b0_r0.r0.emb_eg")) and t.ndim >= 2
+            ):
+                ov_base[tname] = "w8_cout"
             elif t.ndim < 2 or t.numel() < 4096:
                 ov_base[tname] = "fp16"
             elif mod is not None and tname.endswith(".weight"):
                 ov_base[tname] = classify_v500_conv_codec(mod, "w8", parent_name)
-            elif tuple(t.shape) == (ENGRAM_BUCKETS_V500, ENGRAM_DIM_V500) or (
-                low.startswith("b0_r0.engram.emb_") and t.ndim >= 2
-            ):
-                ov_base[tname] = "w8_cout"
             else:
                 row_len = int(t.numel()) // max(1, int(t.shape[0]))
                 ov_base[tname] = "w8" if (row_len % 64 == 0) else "w8_cout"
 
         cnt_peak, bud_peak = _summarize_plan_overrides(all_tensors, ov_peak)
+        cnt_b6m, bud_b6m = _summarize_plan_overrides(all_tensors, ov_b6m)
         cnt_cons, bud_cons = _summarize_plan_overrides(all_tensors, ov_cons)
         cnt_base, bud_base = _summarize_plan_overrides(all_tensors, ov_base)
 
         for key, ov, cnt, bud in (
-            ("opt2_b6m_9m", ov_peak, cnt_peak, bud_peak),
+            ("opt2_v500_z5", ov_peak, cnt_peak, bud_peak),
+            ("opt2_b6m_9m", ov_b6m, cnt_b6m, bud_b6m),
             ("opt2_v500", ov_peak, cnt_peak, bud_peak),
             ("opt2_b6m_9m_conservative", ov_cons, cnt_cons, bud_cons),
             ("opt2_base_w8", ov_base, cnt_base, bud_base),
