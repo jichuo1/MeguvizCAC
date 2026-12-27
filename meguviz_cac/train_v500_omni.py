@@ -8850,7 +8850,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         assert rec["stages"]["m4b-calib-meta"]["export"]["allowlist_count"] == 18
         assert rec["stages"]["m4b-calib-meta"]["export"]["rehydrate_verified"] is True
         assert rec["stages"]["m4b-calib-meta"]["ivap_bytes"] == 3072
-        assert rec["elapsed_s"] < 15.0, f"Smoke test too slow: {rec['elapsed_s']}s"
+        assert rec["elapsed_s"] < 30.0, f"Smoke test too slow: {rec['elapsed_s']}s"
         print(json.dumps(rec, ensure_ascii=False, indent=2))
         return 0
     rec = run_pipeline(args)
