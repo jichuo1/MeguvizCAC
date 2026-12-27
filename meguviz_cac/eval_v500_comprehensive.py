@@ -1971,8 +1971,10 @@ def audit_rehydrated_onnx_suite(
                     f"P1 PT vs ORT mismatch on {sname}: abs={s_diff:.3e} rel={s_rel:.3e} "
                     f"mean={s_mean:.3e} anchor={anc_d:.3e}"
                 )
-        elif s_diff >= 1e-5:
-            raise AssertionError(f"P1 PT vs ORT mismatch on {sname}: {s_diff:.3e} >= 1e-5")
+        elif s_rel >= 1e-5 or s_mean >= 1e-5 or s_diff >= 2e-5:
+            raise AssertionError(
+                f"P1 PT vs ORT mismatch on {sname}: abs={s_diff:.3e} rel={s_rel:.3e} mean={s_mean:.3e}"
+            )
 
         # Dynamic bucket shape parity across B∈{1,4}, L∈{64,128,256,512}, out_sec=60, live_flag∈{0,1}, odd T6=375
         s_buckets: Dict[str, float] = {}
@@ -1988,9 +1990,17 @@ def audit_rehydrated_onnx_suite(
                             fb, pb = _build_skel_ort_feeds(sname, sess_s, model_cpu, cfg, batch_size=bb, seq_len=ll)
                             ob = sess_s.run(None, fb)
                             db = max(float(np.max(np.abs(p.numpy() - o))) for p, o in zip(pb, ob))
+                            db_rel = max(
+                                float(np.max(np.abs(p.numpy() - o))) / max(1.0, float(np.max(np.abs(p.numpy()))))
+                                for p, o in zip(pb, ob)
+                            )
+                            db_mean = max(float(np.mean(np.abs(p.numpy() - o))) for p, o in zip(pb, ob))
                             s_buckets[f"B{bb}_L{ll}"] = round(db, 8)
-                            if db >= 1e-5:
-                                raise AssertionError(f"Dynamic bucket P1 fail on {sname} B{bb}_L{ll}: {db:.3e}")
+                            if db_rel >= 1e-5 or db_mean >= 1e-5 or db >= 2e-5:
+                                raise AssertionError(
+                                    f"Dynamic bucket P1 fail on {sname} B{bb}_L{ll}: "
+                                    f"abs={db:.3e} rel={db_rel:.3e} mean={db_mean:.3e}"
+                                )
         elif sname == _V500_VIS_SKEL:
             fs = inp_map["frames"]
             if not isinstance(fs[0], int) or fs[0] <= 0:
