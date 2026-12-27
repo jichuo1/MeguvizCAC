@@ -2230,7 +2230,7 @@ def _compute_text_loss_v500(
     out: Mapping[str, torch.Tensor],
     batch: Mapping[str, torch.Tensor],
     *,
-    pauc_bank: Optional[torch.Tensor] = None,
+    pauc_bank: Optional[Any] = None,
     pauc_w: float = 0.30,
     e1_out: Optional[Mapping[str, torch.Tensor]] = None,
     e1_w: float = 0.20,
@@ -2360,7 +2360,7 @@ def _compute_text_loss_v500(
     hu_nonq3_m = (y_bin < 0.5) & (has_ai > 0.5) & (is_q3 < 0.5) & (is_hu > 0.5) & (is_soft_t2 < 0.5) & (~mislabeled_hu_m)
 
     w_pauc_batch = float(ov.get("pauc_batch_w", pauc_w))
-    w_pauc_bank = float(ov.get("pauc_bank_w", 0.14 if pauc_w > 0.0 else 0.0))
+    w_pauc_bank = float(ov.get("pauc_bank_w", 0.22 if pauc_w > 0.0 else 0.0))
     w_ext_tail = float(ov.get("ext_tail_w", 0.16 if pauc_w > 0.0 else 0.0))
     w_q3 = float(ov.get("q3_w", 0.55))
     w_hu_tail = float(ov.get("hu_tail_w", 0.16 if pauc_w > 0.0 else 0.0))
@@ -2370,10 +2370,14 @@ def _compute_text_loss_v500(
         _hu_nonq3_toppush_pauc(z_ai, y_pos_hard, inelig_neg, bank=None, margin=2.6, top_q=0.10, k_min=4, k_max=16, is_soft_t2=is_soft_t2)
         if w_pauc_batch > 0.0 else l_ai.new_tensor(0.0)
     )
-    l_pauc_bank = (
-        _hu_nonq3_toppush_pauc(z_ai, y_pos_hard, inelig_neg, bank=pauc_bank, margin=2.2, top_q=0.02, k_min=16, k_max=64, bank_only=True, is_soft_t2=is_soft_t2)
-        if (w_pauc_bank > 0.0 and pauc_bank is not None and pauc_bank.numel() > 0) else l_ai.new_tensor(0.0)
-    )
+    if w_pauc_bank > 0.0 and pauc_bank is not None and hasattr(pauc_bank, "compute_loss"):
+        # v3.2.0 symmetric 1:1 pos/neg VramHardNegBankPaucV320 (eliminates 1-sided upward logit drift!)
+        hu_bank_m = hu_nonq3_m & ((has_bridge < 0.5) | (t_ai_4t < -0.25))
+        l_pauc_bank = pauc_bank.compute_loss(z_ai, y_bin, hu_bank_m, ai_valid_mask=(has_ai > 0.5) & (is_soft_t2 < 0.5))
+    elif w_pauc_bank > 0.0 and isinstance(pauc_bank, torch.Tensor) and pauc_bank.numel() > 0:
+        l_pauc_bank = _hu_nonq3_toppush_pauc(z_ai, y_pos_hard, inelig_neg, bank=pauc_bank, margin=2.2, top_q=0.02, k_min=16, k_max=64, bank_only=True, is_soft_t2=is_soft_t2)
+    else:
+        l_pauc_bank = l_ai.new_tensor(0.0)
     l_ext_tail = (
         _compute_extreme_tail_loss_v500(z_ai, y_pos_hard, hu_nonq3_m, has_bridge, t_ai_4t, k_ext=2, margin=3.1)
         if w_ext_tail > 0.0 else l_ai.new_tensor(0.0)
@@ -2438,17 +2442,21 @@ def _compute_text_loss_v500(
             l_blk_span = (row_blk_span * has_span).sum() / has_span.sum().clamp_min(1.0)
             l_span = 0.65 * l_tok_span + 0.35 * l_blk_span
             if "jepa_e1" in out and "jepa_e2" in out:
-                je1 = out["jepa_e1"].float().clamp(0.0, 15.0)
-                je2 = out["jepa_e2"].float().clamp(0.0, 15.0)
-                chg1 = (y_blk[:, 1:] - y_blk[:, :-1]).abs().clamp(0.0, 1.0)
-                chg2 = (y_blk[:, 2:] - y_blk[:, :-2]).abs().clamp(0.0, 1.0)
-                # Same-label adjacent blocks minimize JEPA error; changepoints push JEPA error above margin 1.2
-                j1_row = ((1.0 - chg1) * je1 + chg1 * F.softplus(1.2 - je1)).mean(dim=-1)
-                j2_row = ((1.0 - chg2) * je2 + chg2 * F.softplus(1.2 - je2)).mean(dim=-1)
-                clean_hu_m = ((y_bin < 0.5) & (has_ai > 0.5) & (is_soft_t2 < 0.5)).float()
-                j_w = torch.maximum(has_span, clean_hu_m)
-                j_row = torch.where(has_span > 0.5, j1_row + 0.5 * j2_row, je1.mean(dim=-1) + 0.5 * je2.mean(dim=-1))
-                l_blk_jepa = (j_row * j_w).sum() / j_w.sum().clamp_min(1.0)
+                # Exact v3.2.0 bounded Block-JEPA aux loss (`0.10*smooth_l1` + relative seam margin, NEVER unnormalized explosion!)
+                je1 = out["jepa_e1"].float().clamp(0.0, 4.0)
+                je2 = out["jepa_e2"].float().clamp(0.0, 4.0)
+                l_jepa_base = 0.10 * (
+                    F.smooth_l1_loss(je1, torch.zeros_like(je1))
+                    + 0.5 * F.smooth_l1_loss(je2, torch.zeros_like(je2))
+                )
+                seam_str = (y_blk[:, 1:] - y_blk[:, :-1]).abs().clamp(0.0, 1.0)
+                has_seam_r = ((has_span > 0.5) & (seam_str.amax(dim=-1) > 0.25)).float()
+                seam_w = (seam_str > 0.25).float()
+                non_w = (seam_str <= 0.15).float()
+                seam_m = (je1 * seam_w).sum(dim=-1) / seam_w.sum(dim=-1).clamp_min(1.0)
+                non_m = (je1 * non_w).sum(dim=-1) / non_w.sum(dim=-1).clamp_min(1.0)
+                l_jepa_seam = (0.35 * F.relu(0.35 - (seam_m - non_m)) * has_seam_r).sum() / has_seam_r.sum().clamp_min(1.0)
+                l_blk_jepa = l_jepa_base + l_jepa_seam
         else:
             l_span = l_tok_span
 
@@ -6612,14 +6620,14 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             )
             # Standalone local `train_aux_sub8` head (NEVER attached to model -> 0 shipped bytes, 0 G56 params!)
             sub8_head = nn.Linear(cfg.dim, 8).to(device)
-            # 3-Tier LR: word_emb_a 0.15x, fresh heads/sidecar 3.0x, warm trunk & warm Peak engram 1.0x
+            # 3-Tier LR: word_emb_a 0.20x, fresh heads/sidecar 2.0x, warm trunk & warm Peak engram 1.0x
             m1_lr_mults = [
-                ("b1_text.word_emb_a", 0.15),
-                ("b1_text.ai_depth_router", 3.0),
-                ("b1_text.ai_cadence", 3.0),
-                ("b1_text.ai_span_holo", 3.0),
-                ("b1_text.pr_span_holo", 3.0),
-                ("b1_text.tok_side_", 3.0),
+                ("b1_text.word_emb_a", 0.20),
+                ("b1_text.ai_depth_router", 2.0),
+                ("b1_text.ai_cadence", 2.0),
+                ("b1_text.ai_span_holo", 2.0),
+                ("b1_text.pr_span_holo", 2.0),
+                ("b1_text.tok_side_", 2.0),
                 ("b0_r0.engram", 1.0),
                 ("b1_text.ai_", 1.25),
                 ("b1_text.pr_", 1.25),
@@ -6638,21 +6646,22 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             )
             opt.add_param_group({
                 "params": list(sub8_head.parameters()),
-                "lr": args.lr * 3.0, "base_lr": args.lr * 3.0, "weight_decay": 0.0, "group_tag": "head",
+                "lr": args.lr * 2.0, "base_lr": args.lr * 2.0, "weight_decay": 0.0, "group_tag": "head",
             })
+            # Light embedding/ZCA stability anchor ONLY (never chains b1_text to weak Peak r1=0.68!)
             m1_l2sp = (
                 _build_l2sp_anchors(
                     model,
                     [
-                        ("b1_text.word_emb_a", 2e-4),
+                        ("b1_text.word_emb_a", 2e-5),
                         ("b1_text.ai_depth_router", 0.0),
                         ("b1_text.ai_cadence", 0.0),
                         ("b1_text.ai_span_holo", 0.0),
                         ("b1_text.pr_span_holo", 0.0),
                         ("b1_text.tok_side_", 0.0),
-                        ("b0_r0.engram", 3e-5),
-                        ("b1_text.blocks.", 1.5e-4),
-                        ("b1_text.", 1e-4),
+                        ("b0_r0.engram", 5e-6),
+                        ("b1_text.blocks.", 1e-5),
+                        ("b1_text.", 5e-6),
                     ],
                     exclude_substrings=(".lora_",),
                 )
@@ -6666,7 +6675,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             qat_spans = _try_build_qat_row_spans(model, m1_plan_ov, trainable_only=True)
             best_sel = float("-inf")
             best_step = 0
-            pauc_bank_buf: List[torch.Tensor] = []
+            pauc_bank_obj = _tl.VramHardNegBankPaucV320(
+                device=device, bank_cap=16384, margin=1.5, neg_margin=0.5, top_q=0.01,
+                min_fill=8 if args.smoke_test else 512, hard_neg_topk_frac=0.25,
+                tau_clamp=(-4.0, 5.0), read_before_push=True,
+            )
             max_bank_batches = max(16, 16384 // max(1, micro_bs))
             ema_sd_cpu: Optional[Dict[str, torch.Tensor]] = (
                 {k: v.detach().cpu().float().clone() for k, v in model.state_dict().items() if _block_soup_group_of_key_v500(k) is not None and v.is_floating_point()}
@@ -6681,7 +6694,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             m1_loop_steps = 0 if resumed_m1_master else n_steps
             for s in range(1, m1_loop_steps + 1):
                 is_m1_log = (s == 1 or s % log_every == 0 or s == n_steps)
-                tr_ratio = {"trunk": 0.10, "head": 1.0} if (head_warm_steps > 0 and s <= head_warm_steps) else None
+                # Smooth linear trunk ramp 0.15x -> 1.0x over head_warm_steps (zero step-201 shock!)
+                if head_warm_steps > 0 and s <= head_warm_steps:
+                    t_ramp = 0.15 + 0.85 * (float(s) / float(head_warm_steps))
+                    tr_ratio: Optional[Dict[str, float]] = {"trunk": t_ramp, "head": 1.0}
+                else:
+                    tr_ratio = None
                 _set_optimizer_lr_ratio(opt, wsd_m1.lr_at(s) / max(args.lr, 1e-12), tag_ratios=tr_ratio)
                 opt.zero_grad(set_to_none=True)
                 tb = t_train_cyc.next_batch()
@@ -6704,9 +6722,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     out = model.forward_text(t_ids, t_msk, eg, ts20, return_features=True)
                     out_e1 = model.forward_text(e_ids, e_msk, e_eg, e_ts20)
                     s8_lg = sub8_head(out["h_last_pool"].float()) if "h_last_pool" in out else None
-                    bank_t = torch.cat(pauc_bank_buf, dim=0) if pauc_bank_buf else None
                     loss, m_t_cur = _compute_text_loss_v500(
-                        out, tb_loss, pauc_bank=bank_t, pauc_w=0.30, e1_out=out_e1, e1_w=0.20,
+                        out, tb_loss, pauc_bank=pauc_bank_obj, pauc_w=0.30, e1_out=out_e1, e1_w=0.20,
                         st_temp=st_temp, sub8_logits=s8_lg, collect_metrics=is_m1_log,
                     )
                     if is_m1_log:
@@ -6721,22 +6738,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         loss = loss + _compute_l2sp_loss(m1_l2sp, device)
                 (scaler.scale(loss) if scaler else loss).backward()
                 _optimizer_step_with_guards(model, opt, scaler=scaler, qat_spans=qat_spans)
-                # Update 16K L1-compliant `hu_nonq3`-only bank strictly excluding `is_soft_t2 > 0.5`!
                 with torch.no_grad():
-                    y_ai_b = tb["y_ai"].to(device, non_blocking=True)
-                    has_ai_b = tb.get("has_ai", (y_ai_b >= 0).float()).to(device, non_blocking=True)
-                    y_bin = (y_ai_b > 0).float()
-                    is_q3 = tb.get("is_q3", torch.zeros_like(y_bin)).to(device, non_blocking=True)
-                    is_hu = tb.get("is_hu_clean", (y_ai_b == 0).float()).to(device, non_blocking=True)
-                    is_soft_b = tb.get("is_soft_t2", torch.zeros_like(y_bin)).to(device, non_blocking=True)
-                    has_br_b = tb.get("has_bridge", torch.zeros_like(y_bin)).to(device, non_blocking=True)
-                    t_ai_b = tb.get("t_ai_4t", torch.zeros_like(y_bin)).to(device, non_blocking=True)
-                    clean_br_b = (has_br_b < 0.5) | (t_ai_b < -0.25)
-                    hn_m = (has_ai_b > 0.5) & (y_bin < 0.5) & (is_q3 < 0.5) & (is_hu > 0.5) & (is_soft_b < 0.5) & clean_br_b
-                    z_bank_row = torch.where(hn_m, out["z_ai"].detach().float().clamp(-8.0, 4.0), out["z_ai"].new_full((), -1e4))
-                    pauc_bank_buf.append(z_bank_row)
-                    if len(pauc_bank_buf) > max_bank_batches:
-                        pauc_bank_buf.pop(0)
                     if ema_sd_cpu is not None and (s % 4 == 0 or s == n_steps):
                         msd = model.state_dict()
                         for ek, ev in ema_sd_cpu.items():
@@ -6747,8 +6749,10 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     eta_m = (n_steps - s) / max(sps, 1e-6) / 60.0
                     vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
                     print(
-                        f"[m1a] step {s}/{n_steps} | loss={float(loss.detach().item()):.4f} | lr={wsd_m1.lr_at(s):.2e} "
-                        f"| best_sel={best_sel:.5f} | {sps:.2f} st/s | VRAM={vram:.1f}G | ETA={eta_m:.1f}m",
+                        f"[m1a] step {s}/{n_steps} | loss={float(loss.detach().item()):.4f} "
+                        f"(ai={last_m_t.get('l_ai',0):.2f} kd={last_m_t.get('l_kd_4t',0):.2f} q3={last_m_t.get('l_q3',0):.2f} "
+                        f"jepa={last_m_t.get('l_jepa',0):.3f} bnk={last_m_t.get('l_pauc_bank',0):.2f}) "
+                        f"| lr={wsd_m1.lr_at(s):.2e} | best_sel={best_sel:.5f} | {sps:.2f} st/s | VRAM={vram:.1f}G | ETA={eta_m:.1f}m",
                         flush=True,
                     )
                 is_canary_step = (not args.smoke_test) and (s in (800, 1600))
@@ -6887,12 +6891,16 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     sp_lr = float(args.lr) * 0.35
                     sp_opt, _ = build_decay_aware_optimizer_v500(model, peak_lr=sp_lr, weight_decay=0.01, lr_multipliers=m1_lr_mults)
                     sp_opt.add_param_group({"params": list(sub8_head.parameters()), "lr": sp_lr * 2.0, "base_lr": sp_lr * 2.0, "weight_decay": 0.0, "group_tag": "head"})
-                    sp_l2 = _build_l2sp_anchors(model, [("b1_text.", 1e-4), ("b0_r0.engram", 5e-5)], exclude_substrings=(".lora_",))
+                    sp_l2 = _build_l2sp_anchors(model, [("b1_text.", 3e-5), ("b0_r0.engram", 1e-5)], exclude_substrings=(".lora_",))
                     w_sp_st = max(1, spec_steps_cfg // 15)
                     dc_sp_st = min(350, max(1, spec_steps_cfg // 3))
                     st_sp_st = max(0, spec_steps_cfg - w_sp_st - dc_sp_st)
                     wsd_sp = WsdLrScheduleV500(sp_lr, sp_lr * 0.05, w_sp_st, st_sp_st, dc_sp_st, decay_kind="cosine")
-                    sp_bank: List[torch.Tensor] = list(pauc_bank_buf[-8:])
+                    sp_bank_obj = _tl.VramHardNegBankPaucV320(
+                        device=device, bank_cap=16384, margin=1.5, neg_margin=0.5, top_q=0.01,
+                        min_fill=8 if args.smoke_test else 512, hard_neg_topk_frac=0.25,
+                        tau_clamp=(-4.0, 5.0), read_before_push=True,
+                    )
                     # L3 Best-Step checkpoints inside specialist (>= 150 steps in non-smoke)
                     sp_eval_steps: Set[int] = {spec_steps_cfg} if args.smoke_test else {
                         st_e for st_e in (spec_steps_cfg // 2, (3 * spec_steps_cfg) // 4, spec_steps_cfg) if st_e >= 150
@@ -6926,9 +6934,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                             out = model.forward_text(t_ids, t_msk, eg, ts20, return_features=True)
                             out_e1 = model.forward_text(e_ids, e_msk, e_eg, e_ts20)
                             s8_lg = sub8_head(out["h_last_pool"].float()) if "h_last_pool" in out else None
-                            bt = torch.cat(sp_bank, dim=0) if sp_bank else None
                             loss_s, _ = _compute_text_loss_v500(
-                                out, tb_l, pauc_bank=bt, pauc_w=0.30, e1_out=out_e1, e1_w=0.20,
+                                out, tb_l, pauc_bank=sp_bank_obj, pauc_w=0.30, e1_out=out_e1, e1_w=0.20,
                                 st_temp=st_temp, sub8_logits=s8_lg, loss_overrides=sp_ov,
                             )
                             if t_cf_cyc is not None:
@@ -6937,19 +6944,6 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                 loss_s = loss_s + _compute_l2sp_loss(sp_l2, device)
                         (scaler.scale(loss_s) if scaler else loss_s).backward()
                         _optimizer_step_with_guards(model, sp_opt, scaler=scaler, qat_spans=qat_spans)
-                        with torch.no_grad():
-                            ya_s = tb["y_ai"].to(device, non_blocking=True)
-                            ha_s = tb.get("has_ai", (ya_s >= 0).float()).to(device, non_blocking=True)
-                            q3_s = tb.get("is_q3", torch.zeros_like(ha_s)).to(device, non_blocking=True)
-                            hu_s = tb.get("is_hu_clean", (ya_s == 0).float()).to(device, non_blocking=True)
-                            sf_s = tb.get("is_soft_t2", torch.zeros_like(ha_s)).to(device, non_blocking=True)
-                            hb_s = tb.get("has_bridge", torch.zeros_like(ha_s)).to(device, non_blocking=True)
-                            ta_s = tb.get("t_ai_4t", torch.zeros_like(ha_s)).to(device, non_blocking=True)
-                            cb_s = (hb_s < 0.5) | (ta_s < -0.25)
-                            hm_s = (ha_s > 0.5) & (ya_s <= 0) & (q3_s < 0.5) & (hu_s > 0.5) & (sf_s < 0.5) & cb_s
-                            sp_bank.append(torch.where(hm_s, out["z_ai"].detach().float().clamp(-8.0, 4.0), out["z_ai"].new_full((), -1e4)))
-                            if len(sp_bank) > max_bank_batches:
-                                sp_bank.pop(0)
                         if st_i in sp_eval_steps:
                             m_ev_s = _eval_text_fit_metrics(model, t_cal_eval, device)
                             sc_ev_s = float(m_ev_s[sp_sel_key])
@@ -6989,7 +6983,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             m1_qat_steps = 1 if args.smoke_test else max(int(n_qat), 600 if int(n_qat) == 400 else int(n_qat))
             m1_qat_lr = max(1e-6, args.lr * 0.08)
             opt_m1_qat, _ = build_decay_aware_optimizer_v500(model, peak_lr=m1_qat_lr, weight_decay=0.01)
-            qat_bank_buf: List[torch.Tensor] = list(pauc_bank_buf[-8:])
+            qat_bank_obj = _tl.VramHardNegBankPaucV320(
+                device=device, bank_cap=16384, margin=1.5, neg_margin=0.5, top_q=0.01,
+                min_fill=8 if args.smoke_test else 512, hard_neg_topk_frac=0.25,
+                tau_clamp=(-4.0, 5.0), read_before_push=True,
+            )
             qat_rep = _run_lardo_and_guarded_qat(
                 model,
                 stage_name="m1",
@@ -7003,7 +7001,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     ref_model=_ref, l2sp_anchors=_anc, st_temp=st_temp,
                     tok=tok_obj, charlm=clm_obj, max_len=text_max_len,
                     engram_prime_mod=cfg.engram_prime_mod, rng=e1_rng,
-                    pauc_bank_buf=qat_bank_buf, max_bank_batches=max_bank_batches, t_cf_cyc=t_cf_cyc,
+                    pauc_bank_buf=qat_bank_obj, max_bank_batches=max_bank_batches, t_cf_cyc=t_cf_cyc,
                 ),
                 qat_steps=m1_qat_steps,
                 work_dir=work_dir,
@@ -8789,7 +8787,7 @@ def _text_single_step(
     max_len: int = 512,
     engram_prime_mod: int = 16381,
     rng: Optional[random.Random] = None,
-    pauc_bank_buf: Optional[List[torch.Tensor]] = None,
+    pauc_bank_buf: Optional[Any] = None,
     max_bank_batches: int = 64,
     t_cf_cyc: Optional[_CyclicLoaderV500] = None,
 ) -> float:
@@ -8815,11 +8813,14 @@ def _text_single_step(
         with torch.no_grad():
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 ref_out = ref_model.forward_text(t_ids, t_msk, eg, ts20)
-    bank_t = torch.cat(pauc_bank_buf, dim=0) if (pauc_bank_buf is not None and len(pauc_bank_buf) > 0) else None
+    is_sym_bank = pauc_bank_buf is not None and hasattr(pauc_bank_buf, "compute_loss")
+    bank_arg = pauc_bank_buf if is_sym_bank else (
+        torch.cat(pauc_bank_buf, dim=0) if (pauc_bank_buf is not None and len(pauc_bank_buf) > 0) else None
+    )
     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
         out = model.forward_text(t_ids, t_msk, eg, ts20, return_features=True)
         out_e1 = model.forward_text(e_ids, e_msk, e_eg, e_ts20)
-        task_loss, _ = _compute_text_loss_v500(out, tb_l, pauc_bank=bank_t, pauc_w=0.30, e1_out=out_e1, e1_w=0.20, st_temp=st_temp)
+        task_loss, _ = _compute_text_loss_v500(out, tb_l, pauc_bank=bank_arg, pauc_w=0.30, e1_out=out_e1, e1_w=0.20, st_temp=st_temp)
         if t_cf_cyc is not None:
             task_loss = task_loss + 0.22 * _compute_cf_pair_loss_v500(model, t_cf_cyc.next_batch(), device, margin_ai=2.2, margin_pr=1.5)
         if ref_out is not None:
@@ -8838,7 +8839,7 @@ def _text_single_step(
             loss = loss + _compute_l2sp_loss(l2sp_anchors, device)
     (scaler.scale(loss) if scaler else loss).backward()
     _optimizer_step_with_guards(model, opt, scaler=scaler)
-    if pauc_bank_buf is not None:
+    if pauc_bank_buf is not None and (not is_sym_bank):
         with torch.no_grad():
             y_ai_b = tb["y_ai"].to(device, non_blocking=True)
             has_ai_b = tb.get("has_ai", (y_ai_b >= 0).float()).to(device, non_blocking=True)

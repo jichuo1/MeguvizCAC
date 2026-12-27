@@ -1427,8 +1427,9 @@ class HoloBlockChangepointV500(nn.Module):
         d2_mean = d2_norm.mean(dim=-1, keepdim=True)
         d2_max = d2_norm.amax(dim=-1, keepdim=True)
 
-        pf1 = self.jepa_f1_b(F.silu(self.jepa_f1_a(b_x[:, :-1, :]))) - b_x[:, 1:, :].detach()
-        pb1 = self.jepa_b1_b(F.silu(self.jepa_b1_a(b_x[:, 1:, :]))) - b_x[:, :-1, :].detach()
+        # Scale-invariant unit-norm Block-JEPA predictors (prevents Pre-LN residual norm explosion!)
+        pf1 = self.jepa_f1_b(F.silu(self.jepa_f1_a(b_n[:, :-1, :]))) - b_n[:, 1:, :].detach()
+        pb1 = self.jepa_b1_b(F.silu(self.jepa_b1_a(b_n[:, 1:, :]))) - b_n[:, :-1, :].detach()
         jepa_e1 = 0.5 * (
             torch.sqrt((pf1 * pf1).sum(dim=-1).clamp_min(1e-6))
             + torch.sqrt((pb1 * pb1).sum(dim=-1).clamp_min(1e-6))
@@ -1437,8 +1438,8 @@ class HoloBlockChangepointV500(nn.Module):
         e1_max = jepa_e1.amax(dim=-1, keepdim=True)
         e1_spike = (e1_max / (e1_mean + 1e-3)).clamp(0.0, 10.0)
 
-        pf2 = self.jepa_f2_b(F.silu(self.jepa_f2_a(b_x[:, :-2, :]))) - b_x[:, 2:, :].detach()
-        pb2 = self.jepa_b2_b(F.silu(self.jepa_b2_a(b_x[:, 2:, :]))) - b_x[:, :-2, :].detach()
+        pf2 = self.jepa_f2_b(F.silu(self.jepa_f2_a(b_n[:, :-2, :]))) - b_n[:, 2:, :].detach()
+        pb2 = self.jepa_b2_b(F.silu(self.jepa_b2_a(b_n[:, 2:, :]))) - b_n[:, :-2, :].detach()
         jepa_e2 = 0.5 * (
             torch.sqrt((pf2 * pf2).sum(dim=-1).clamp_min(1e-6))
             + torch.sqrt((pb2 * pb2).sum(dim=-1).clamp_min(1e-6))
