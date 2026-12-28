@@ -4270,7 +4270,7 @@ def fit_promo_calibrator_v500(
     y_promo: Optional[np.ndarray],
     *,
     group_ids: Optional[Sequence[int]] = None,
-    max_hn_fpr: float = 0.0030,
+    max_hn_fpr: float = 0.0015,
 ) -> Dict[str, Any]:
     """[ARB-7] Zero-coupling Promo true asymmetric 2-zone monotonic 128-knot LUT in raw `z_pr` space (`[-1.50, 3.50]`, 0 AI touch!)."""
     if z_promo is None or y_promo is None:
@@ -9978,7 +9978,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                                 ):
                                                     zpre_l.append(float(zai[ri]))
                                                     pre_gidx_l.append(g_idx)
-                                                if (float(is_hu_b[ri]) > 0.5) or (isinstance(rr, Mapping) and bool(rr.get("is_ood_clean_hu"))):
+                                                _ood_clean_flag = bool(rr.get("is_ood_clean_hu", True)) if isinstance(rr, Mapping) else True
+                                                if (float(is_hu_b[ri]) > 0.5) and _ood_clean_flag:
                                                     zood_l.append(float(zai[ri]))
                                                     ood_gidx_l.append(g_idx)
                                                 if (
