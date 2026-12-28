@@ -954,7 +954,7 @@ else
   log "Skipping stage0-pretrain (SKIP_STAGE0=1; warm-starting directly into m1-text)"
 fi
 if [[ "${SKIP_M1}" != "1" ]]; then
-  run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-3600}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-4.0e-5}}" "${M1_INIT_CKPT:-}"
+  run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-4000}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-5.5e-5}}" "${M1_INIT_CKPT:-}"
 else
   log "Skipping m1-text (SKIP_M1=1)"
 fi
