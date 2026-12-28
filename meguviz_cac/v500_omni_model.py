@@ -3799,14 +3799,24 @@ class MeguvizOmniV500Model(nn.Module):
                 # Center-First LN in R^384 (matching _pf_ln_v500 at runtime; do NOT apply emb_norm_w here — folded into L0 QKV!)
                 e_12k_ln = _pf_ln_v500(e_12k, 1e-5)
                 e_12k_ln[0].zero_()
-                u_s, s_vals, vh_s = torch.linalg.svd(e_12k_ln, full_matrices=False)
                 r_emb = int(self.b1_text.word_emb_a.weight.shape[1])
-                s_sqrt = s_vals[:r_emb].clamp_min(1e-6).sqrt()
-                # Balance wa_std ~= wp_std (~(dim/v_dst)^0.25) and cap peak_ab <= 4.0 (100% invariant under _pf_ln_v500!)
-                bal = (float(dim) / float(max(1, v_dst))) ** 0.25
-                wa_new = (u_s[:, :r_emb] * s_sqrt.unsqueeze(0)) / bal
+                # Plan-B.6 (#850/#851 Guard #4): CJK/common-weighted Rank-128 subspace with EXACT unweighted orthogonal projection!
+                cjk_cut = min(v_dst, 8192)
+                w_row = torch.ones((v_dst,), dtype=torch.float32)
+                w_row[0] = 0.0
+                if cjk_cut > 1:
+                    w_row[1:cjk_cut] = 2.5
+                _, _, vh_s = torch.linalg.svd(e_12k_ln * w_row.unsqueeze(1), full_matrices=False)
+                v_128 = vh_s[:r_emb, :].T
+                c_128 = e_12k_ln @ v_128
+                c_128[0].zero_()
+                # Balance wa_std === wp_std exactly and cap peak_ab <= 4.0 (100% invariant under _pf_ln_v500!)
+                c_std = float(c_128[1:].std().clamp_min(1e-6).item()) if v_dst > 1 else 1.0
+                v_std = float(v_128.std().clamp_min(1e-6).item())
+                bal = math.sqrt(v_std / c_std)
+                wa_new = c_128 * bal
                 wa_new[0].zero_()
-                wp_new = (vh_s[:r_emb, :].T * s_sqrt.unsqueeze(0)) * bal
+                wp_new = v_128 / bal
                 peak_ab = max(float(wa_new.abs().max().item()), float(wp_new.abs().max().item()))
                 if peak_ab > 4.0:
                     sc_cap = 4.0 / peak_ab
@@ -3821,11 +3831,16 @@ class MeguvizOmniV500Model(nn.Module):
                 self.b1_text.word_emb_a.weight.copy_(wa_new.to(self.b1_text.word_emb_a.weight.dtype))
                 self.b1_text.word_proj.weight.copy_(wp_new.to(self.b1_text.word_proj.weight.dtype))
                 n_copied += 2
-                var_kept = float((s_vals[:r_emb].square().sum() / s_vals.square().sum().clamp_min(1e-6)).item())
+                var_kept = float((c_128[1:].square().sum() / e_12k_ln[1:].square().sum().clamp_min(1e-6)).item()) if v_dst > 1 else 1.0
+                cjk_var_kept = (
+                    float((c_128[1:cjk_cut].square().sum() / e_12k_ln[1:cjk_cut].square().sum().clamp_min(1e-6)).item())
+                    if cjk_cut > 1 else var_kept
+                )
                 svd_info = {
                     "applied": True,
                     "rank": r_emb,
                     "var_explained": round(var_kept, 4),
+                    "cjk_var_explained": round(cjk_var_kept, 4),
                     "n_exact": n_exact,
                     "n_subword": n_subword,
                     "n_fallback": n_fallback,

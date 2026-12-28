@@ -709,8 +709,7 @@ run_train_stage() {
   if [[ -n "${ENGRAM_DROP:-}" && "${stg}" == "m1-text" ]]; then
     extra_train_args+=(--engram-drop "${ENGRAM_DROP}")
   fi
-  if [[ "${stg}" == "m1-text" ]]; then
-    extra_train_args+=(--specialist-steps "${SPECIALIST_STEPS}")
+  if [[ "${stg}" == "stage0-pretrain" || "${stg}" == "m1-text" ]]; then
     if [[ -n "${TEACHER_NPZ_DIR}" ]]; then
       if [[ "${DRY_RUN}" != "1" ]]; then
         local -a _tdirs=()
@@ -728,6 +727,9 @@ run_train_stage() {
       fi
       extra_train_args+=(--teacher-npz-dir "${TEACHER_NPZ_DIR}")
     fi
+  fi
+  if [[ "${stg}" == "m1-text" ]]; then
+    extra_train_args+=(--specialist-steps "${SPECIALIST_STEPS}")
     if [[ "${RESET_TOK_SIDE_8_19}" == "1" ]]; then
       extra_train_args+=(--reset-tok-side-8-19)
     fi
@@ -967,7 +969,7 @@ fi
 # Never broadcast global STEPS/QAT_STEPS/LR/INIT_CKPT blindly across heterogeneous stages.
 if [[ "${SKIP_STAGE0}" != "1" ]]; then
   if [[ "${FRESH_TEXT_BASIN}" == "1" ]]; then
-    run_train_stage "stage0-pretrain" "1" "${STAGE0_STEPS:-1200}" "" "${STAGE0_LR:-3.0e-4}" "${STAGE0_INIT_CKPT:-}"
+    run_train_stage "stage0-pretrain" "1" "${STAGE0_STEPS:-3200}" "" "${STAGE0_LR:-3.0e-4}" "${STAGE0_INIT_CKPT:-}"
   else
     run_train_stage "stage0-pretrain" "1" "${STAGE0_STEPS:-}" "" "${STAGE0_LR:-}" "${STAGE0_INIT_CKPT:-}"
   fi
@@ -976,7 +978,7 @@ else
 fi
 if [[ "${SKIP_M1}" != "1" ]]; then
   if [[ "${FRESH_TEXT_BASIN}" == "1" ]]; then
-    run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-6000}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-1.4e-4}}" "${M1_INIT_CKPT:-}"
+    run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-7200}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-1.4e-4}}" "${M1_INIT_CKPT:-}"
   else
     run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-4000}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-5.5e-5}}" "${M1_INIT_CKPT:-}"
   fi

@@ -1773,16 +1773,63 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
     assert c_wrap1_b5 == c_base_b5 and m_wrap1_b5.has_reply_hdr == 1.0, f"Plan-B.5 <REPLY_HDR> <MENTION> strip failed: {c_wrap1_b5!r}"
     assert c_wrap2_b5 == c_base_b5 and m_wrap2_b5.has_reply_hdr == 1.0, f"Plan-B.5 回复 @user strip failed: {c_wrap2_b5!r}"
     assert c_bot_b5.startswith("回复"), f"Plan-B.5 bare bot trap wrongly stripped: {c_bot_b5!r}"
-    assert "v5_z3_s20_seg_fullspan_v3_nowrap" in tr_txt, "Plan-B.5 CSR v3_nowrap cache tag missing!"
-    assert '"kd_4t_w": 0.45' in tr_txt and "(3.00, 2.50, 2.10, 1.75" in tr_txt and "max_hn_fpr: float = 0.0030" in tr_txt, (
-        "Plan-B.5 cooldown kd_4t_w=0.45 / high-purity focal gate / Promo 0.0030 missing!"
+    assert "v5_z3_s20_seg_fullspan_v4_o4_g9" in tr_txt, "Plan-B.6 CSR v4_o4_g9 cache tag missing!"
+    assert '"kd_4t_w": 0.45' in tr_txt and '"neg_tail_envelope_1dof"' in tr_txt and "max_hn_fpr: float = 0.0030" in tr_txt, (
+        "Plan-B.6 cooldown kd_4t_w=0.45 / 1-DOF neg-tail focal router / Promo 0.0030 missing!"
     )
+    assert 'any(s in ("all", "stage0-pretrain", "m1-text", "r0-distill") for s in st_list)' in tr_txt, (
+        "Plan-B.6 Guard #1a: stage0-pretrain missing from CSR cache builder!"
+    )
+    assert 'if [[ "${stg}" == "stage0-pretrain" || "${stg}" == "m1-text" ]]; then' in sh_txt, (
+        "Plan-B.6 Guard #1b: stage0-pretrain missing --teacher-npz-dir forwarding in .sh!"
+    )
+    # Plan-B.6 (#849) live tok_side20 verification: 4-gram ch3 kinematics + ch4 (g9[3]-g9[0]) + ch8 (g9[8]/4) + P1 === 0.0!
+    class _MockCharLMPlanB6:
+        def extract_token_local_8ch(self, _txt: str, offs: Any) -> np.ndarray:
+            arr = np.zeros((len(offs), 8), dtype=np.float32)
+            for idx_k in range(1, max(1, len(offs) - 1)):
+                arr[idx_k, 0] = 0.0  # unigram ch0 flat -> if kinematics read ch0, vel/acc/std5 would be 0!
+                arr[idx_k, 3] = float(idx_k) * 0.5  # 4-gram ch3 ramp -> vel == 0.5!
+                arr[idx_k, 4] = 1.0  # legacy unigram hit -> MUST be overwritten by g9[3]-g9[0]!
+            return arr
+        def extract_9d(self, _txts: Any) -> np.ndarray:
+            return np.asarray([[0.25, 0.0, 0.0, 1.75, 0.0, 0.0, 0.0, 0.0, -2.40]], dtype=np.float32)
+    class _MockTokPlanB6:
+        bos_id, eos_id, unk_id, byte_offset = 1, 2, 7, 12032
+        def encode_with_offsets(self, s: str) -> Any:
+            return [10 + i for i in range(len(s))], [(i, i + 1) for i in range(len(s))]
+    _, mk_b6, sd_b6, _ = data_mod._encode_head_tail_side20_v500(
+        "测试这段短评的四元组信息增益", 32, _MockTokPlanB6(), _MockCharLMPlanB6(),
+    )
+    n_v_b6 = int((mk_b6 > 0.5).sum().item()) - 2
+    assert n_v_b6 >= 3, f"Plan-B.6 mock text too short: {n_v_b6}"
+    assert abs(float(sd_b6[1, 4].item()) - 1.50) < 1e-5, f"Plan-B.6 ch4 (g9[3]-g9[0]) failed: {sd_b6[1, 4].item()}"
+    assert abs(float(sd_b6[1, 8].item()) - (-0.60)) < 1e-5, f"Plan-B.6 ch8 (g9[8]/4) overwritten or wrong: {sd_b6[1, 8].item()}"
+    assert abs(float(sd_b6[2, 12].item()) - 0.50) < 1e-4, f"Plan-B.6 ch12 velocity did NOT use 4-gram ch3: {sd_b6[2, 12].item()}"
+    assert float(sd_b6[0].abs().max().item()) == 0.0 and float(sd_b6[1 + n_v_b6 :].abs().max().item()) == 0.0, "Plan-B.6 P1 pad/BOS leak!"
+    # Plan-B.6 (#848) 1-DOF Negative-Tail Envelope long_focal_router live check (enables with 0 cal_fit HAH TP gain & 0 neg FPs!)
+    rng_fr = np.random.default_rng(20260848)
+    zf_fit_b6 = np.concatenate([rng_fr.normal(-1.8, 0.5, 400), rng_fr.normal(2.8, 0.4, 60)])
+    yf_fit_b6 = np.concatenate([np.zeros(400), np.ones(60)])
+    zff_fit_b6 = np.concatenate([rng_fr.normal(-0.4, 0.6, 400), rng_fr.normal(3.6, 0.5, 60)])
+    cl_fit_b6 = np.full(460, 340, dtype=np.int64)
+    z_q3_b6 = rng_fr.normal(-1.5, 0.4, 120)
+    zf_q3_b6 = rng_fr.normal(0.2, 0.3, 120)
+    cl_q3_b6 = np.full(120, 340, dtype=np.int64)
+    fr_b6 = tr_mod._tr_fit_long_focal_router_v500(
+        zf_fit_b6, yf_fit_b6, zff_fit_b6, cl_fit_b6, 1.15,
+        neg_slices=[("q3", z_q3_b6, zf_q3_b6, cl_q3_b6)],
+    )
+    assert fr_b6.get("enabled") is True and fr_b6.get("mode") == "neg_tail_envelope_1dof" and float(fr_b6.get("blend_w", 0.0)) == 0.55, (
+        f"Plan-B.6 #848 1-DOF focal router failed to enable: {fr_b6}"
+    )
+    assert float(fr_b6["focal_gate"]) > float(np.max(zff_fit_b6[:400])) and float(fr_b6["focal_gate"]) > float(np.max(zf_q3_b6))
     # Plan-B.4 anti-collapse: _pf_ln_v500 + measure_collapse_diag + wd_overrides (engram wd=0.05, word_emb_a/word_proj wd=0.0)
     assert "eg_masked = eg.masked_fill(eg_leak, 0)" in tr_txt and "ts20_masked = ts20.masked_fill" in tr_txt, (
         "Plan-B.4: WWM-MLM eg/ts20 target leakage guard missing!"
     )
-    assert "STAGE0_STEPS:-1200" in sh_txt and "STAGE0_LR:-3.0e-4" in sh_txt and "M1_STEPS:-${STEPS:-6000}" in sh_txt and "M1_LR:-${LR:-1.4e-4}" in sh_txt, (
-        "Plan-B.4: FRESH_TEXT_BASIN=1 .sh defaults missing!"
+    assert "STAGE0_STEPS:-3200" in sh_txt and "STAGE0_LR:-3.0e-4" in sh_txt and "M1_STEPS:-${STEPS:-7200}" in sh_txt and "M1_LR:-${LR:-1.4e-4}" in sh_txt, (
+        "Plan-B.6: FRESH_TEXT_BASIN=1 .sh defaults missing!"
     )
     m_b4 = model_mod.MeguvizOmniV500Model(spec.V500OmniConfig.smoke_d64()).eval()
     t_b4 = torch.randint(1, 200, (2, 16), dtype=torch.int32)
@@ -1819,7 +1866,7 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
         wp_p.write_text(json.dumps({"vocab": mm_vocab_syn}), encoding="utf-8")
         (td_mmp / "tokenizer.json").write_text(json.dumps({"model": {"vocab": mm_vocab_syn}, "added_tokens": []}), encoding="utf-8")
         mm_ret = m_12s.init_from_mmbert_small(td_mmp, vocab_path=wp_p, reinit_text_adapters=True)
-        assert mm_ret["svd_embed"]["applied"] is True, f"Plan-B.4 SVD transfer not applied: {mm_ret}"
+        assert mm_ret["svd_embed"]["applied"] is True and "cjk_var_explained" in mm_ret["svd_embed"], f"Plan-B.6 SVD transfer failed: {mm_ret}"
         wa_s = float(m_12s.b1_text.word_emb_a.weight[1:].std().item())
         wp_s = float(m_12s.b1_text.word_proj.weight.std().item())
         assert abs(wa_s - wp_s) / max(wa_s, wp_s, 1e-6) < 0.35, f"Plan-B.4 wa/wp std imbalance: wa={wa_s}, wp={wp_s}"

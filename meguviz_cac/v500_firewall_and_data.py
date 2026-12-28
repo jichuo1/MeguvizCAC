@@ -4144,7 +4144,7 @@ def _encode_head_tail_side20_v500(
     ids[:n] = torch.tensor(seq_ids[:n], dtype=torch.int32)
     mask[:n] = 1.0
 
-    # 4-state QuoteScope: ch8=body, ch9=quoted/code, ch10=unclosed, ch11=quote/code delimiter boundary
+    # 4-state QuoteScope + Plan-B.6 (#849) 33-feat CharLM ridge g9[8]/4 (ch8) & 4g-1g collocation gain (ch4), P1 === 0.0!
     qscope = compute_quote_scope_v500(clean_text)
     loc8_np: Optional[np.ndarray] = None
     if charlm is not None and sub_offs:
@@ -4162,19 +4162,35 @@ def _encode_head_tail_side20_v500(
         elif int(loc8_np.shape[0]) >= n_sub:
             side[1 : 1 + n_sub, 0:8] = torch.from_numpy(loc8_np[:n_sub, :8])
 
+    g9_vec: Optional[np.ndarray] = None
+    if charlm is not None and n_sub > 0 and hasattr(charlm, "extract_9d"):
+        try:
+            _g9_arr = np.asarray(charlm.extract_9d([clean_text]), dtype=np.float32)
+            if _g9_arr.ndim == 2 and _g9_arr.shape[0] >= 1 and _g9_arr.shape[1] >= 9:
+                g9_vec = _g9_arr[0]
+        except Exception:
+            g9_vec = None
+    if g9_vec is not None and bool(np.isfinite(g9_vec[3])) and bool(np.isfinite(g9_vec[0])):
+        # Replace near-constant unigram vocab hit (ch4) with 4-gram minus 1-gram LLR collocation gain (v3.2.0 M6 out[5])
+        side[1 : 1 + n_sub, 4] = float(np.clip(float(g9_vec[3]) - float(g9_vec[0]), -3.0, 3.0))
+
     if n_sub > 0:
         side_np = np.zeros((n_sub, 12), dtype=np.float32)  # ch8..ch19 strictly over valid sub-tokens!
         for k in range(n_sub):
             a, b = sub_offs[k]
             qs = int(qscope[a:b].max()) if (b > a and qscope.size > 0) else 0
-            side_np[k, max(0, min(2, qs))] = 1.0
+            if qs in (1, 2):
+                side_np[k, qs] = 1.0
             if b > a:
                 span_s = clean_text[a:b]
                 if any(ch in _QUOTE_DELIM_CHARS_V500 for ch in span_s):
                     side_np[k, 3] = 1.0
+        # Guard #2 (#851): Write ch8 (g9[8]/4.0, 33-feat 4-gram CharLM ridge score) STRICTLY AFTER QuoteScope loop!
+        if g9_vec is not None and bool(np.isfinite(g9_vec[8])):
+            side_np[:, 0] = float(np.clip(float(g9_vec[8]) / 4.0, -2.0, 2.0))
 
-        # ch12..ch16: Exact contiguous-segment CharLM LLR kinematics & dispersion (0 3-zone splice artifacts, P1 === 0.0!)
-        ppl = side[1 : 1 + n_sub, 0].numpy().astype(np.float32, copy=False)
+        # ch12..ch16: Exact contiguous-segment 4-gram CharLM (ch3, NOT unigram ch0!) LLR kinematics & dispersion (P1 === 0.0!)
+        ppl = side[1 : 1 + n_sub, 3].numpy().astype(np.float32, copy=False)
         seg_bounds: List[Tuple[int, int]] = []
         s_start = 0
         for ki in range(1, n_sub):
@@ -5449,6 +5465,8 @@ def build_text_sample_weights_v500(
             w = max(w, 2.40)
         if ok_ai and y_ai_f >= 0.5 and is_soft == 0 and t_len >= 260:
             w = max(w, 2.20)
+        if is_soft == 0 and 15 <= t_len <= 45:
+            w = max(w, 1.30)
         if _safe_float(r.get("is_targeted_v215"), 0.0)[0] > 0.5:
             w = min(float(max_weight_cap), w * 1.20)
         raw_w[i] = min(float(max_weight_cap), max(0.25, w))
