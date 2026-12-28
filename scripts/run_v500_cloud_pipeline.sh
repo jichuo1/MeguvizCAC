@@ -363,9 +363,20 @@ case "${GPU_SM}" in
     fi
     ;;
   sm_80)
-    export TENSORLEAP_PREFER_CUDA12=1
+    # Only prefer CUDA 12 if libcublasLt.so.12 actually exists; Colab A100 uses CUDA 13.0 (sm_80 is unaffected by Blackwell #7165099).
+    if [[ -z "${TENSORLEAP_PREFER_CUDA12:-}" ]]; then
+      if [[ -f /usr/local/cuda/lib64/libcublasLt.so.12 || -f /usr/lib/x86_64-linux-gnu/libcublasLt.so.12 ]]; then
+        export TENSORLEAP_PREFER_CUDA12=1
+      else
+        export TENSORLEAP_PREFER_CUDA12=0
+        export TENSORLEAP_PREFER_CUDA13=1
+        if [[ -z "${TENSORLEAP_CUBLAS_DIR:-}" && -d /usr/local/cuda/lib64 ]]; then
+          export TENSORLEAP_CUBLAS_DIR=/usr/local/cuda/lib64
+        fi
+      fi
+    fi
     unset TENSORLEAP_ENABLE_FP8 || true
-    log "A100 ${GPU_SM} detected: BF16-only mode (FP8 disabled)."
+    log "A100 ${GPU_SM} detected: BF16-only mode (FP8 disabled, prefer_cu12=${TENSORLEAP_PREFER_CUDA12}, cublas_dir=${TENSORLEAP_CUBLAS_DIR:-auto})."
     ;;
   *)
     log "WARN: Non-primary SM '${GPU_SM}' detected (primary=sm_120, secondary=sm_80). Proceeding with auto profile."
