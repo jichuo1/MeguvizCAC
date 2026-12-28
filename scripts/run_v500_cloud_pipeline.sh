@@ -165,14 +165,21 @@ sync_to_drive() {
   log "Syncing artifacts atomically to Drive (${tag}): ${DRIVE_RUN_DIR}"
   local f
   for f in "${SENTINEL_DIR}"/*.done; do
-    [[ -f "${f}" ]] && atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/sentinels/$(basename "${f}")"
+    if [[ -f "${f}" ]]; then
+      atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/sentinels/$(basename "${f}")"
+    fi
   done
   for f in "${WORK_DIR}"/handoff_*.pt "${WORK_DIR}"/*_fp16_master.pt "${WORK_DIR}"/e_old_zca_basis.pt "${WORK_DIR}"/zca_align_receipt.json "${WORK_DIR}"/charlm_v500_rebuilt.bin "${WORK_DIR}"/calib_oof_v500.npz "${WORK_DIR}"/r0_routing.json "${WORK_DIR}"/sys2_gate.json "${WORK_DIR}"/oof_mgvz_sha256.txt "${WORK_DIR}"/handoff_meta.json "${WORK_DIR}"/RUN_COMPLETE.json; do
-    [[ -f "${f}" ]] && atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/$(basename "${f}")"
+    if [[ -f "${f}" ]]; then
+      atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/$(basename "${f}")"
+    fi
   done
   for f in "${OUT_BUNDLE_DIR}"/meguviz_cac_v500_bootable.zip "${OUT_BUNDLE_DIR}"/eval_v500_comprehensive.json "${OUT_BUNDLE_DIR}"/manifest_v500.json; do
-    [[ -f "${f}" ]] && atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/release_v500/$(basename "${f}")"
+    if [[ -f "${f}" ]]; then
+      atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/release_v500/$(basename "${f}")"
+    fi
   done
+  return 0
 }
 
 restore_from_drive() {
