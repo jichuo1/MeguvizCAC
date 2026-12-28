@@ -105,6 +105,12 @@ _SPACE_COLLAPSE_CPS: frozenset[int] = frozenset({
     0x2008, 0x2009, 0x200A, 0x205F, 0x3000,
 })
 _REPLY_HDR_RE = re.compile(r"^\s*(?:回复|覆)\s*[@＠][^:：,，。!！?？;\n]{1,48}\s*[:：]\s*")
+_REPLY_WRAP_V500_RE = re.compile(
+    r"^(?:\s*(?:<REPLY_HDR>|(?:回复|覆)\s*[:：]?\s*(?:[@＠][^\n:：,，。!！?？;]{1,48}|<MENTION>|<@USER>|\[@USER\])\s*[:：]?)\s*)+"
+)
+_LEADING_MENTION_WRAP_V500_RE = re.compile(
+    r"^\s*(?:(?:[@＠][^\s@＠:：,，。!！?？;；\)\]]{1,48}|<MENTION>|<@USER>|\[@USER\])(?:\s*[:：,，]\s*|\s+))+"
+)
 _MENTION_RE = re.compile(r"[@＠][^\s@＠:：,，。!！?？;；\)\]]{1,48}")
 _URL_RE = re.compile(r"https?://[^\s<>\"']+|b23\.tv/[A-Za-z0-9]+", re.IGNORECASE)
 _BVID_TOKEN_RE = re.compile(r"\b(BV[0-9A-Za-z]{10}|av\d{1,12})\b")
@@ -420,14 +426,24 @@ def canonicalize_text_v500(
     if len(s) > int(c.max_chars):
         s = s[: int(c.max_chars)]
 
-    # Pass 2: Reply header & `@mention` zero-PII scrub (after U+FF20/U+FF1A fold!).
+    # Pass 2: Reply header & `@mention` zero-PII scrub (v3.2.0 parity: strip leading reply/mention wrappers when body >= 4 chars!)
     has_reply_hdr = 0.0
-    if _REPLY_HDR_RE.search(s):
+    lead_mention_cnt = 0.0
+    m_rw = _REPLY_WRAP_V500_RE.match(s)
+    rest_rw = s[m_rw.end() :] if m_rw is not None else s
+    if m_rw is not None:
         has_reply_hdr = 1.0
-        s = _REPLY_HDR_RE.sub("<REPLY_HDR> ", s, count=1)
+    m_lm = _LEADING_MENTION_WRAP_V500_RE.match(rest_rw)
+    rest_lm = rest_rw[m_lm.end() :] if m_lm is not None else rest_rw
+    if (m_rw is not None or m_lm is not None) and len(rest_lm.strip()) >= 4:
+        if m_lm is not None:
+            lead_mention_cnt = 1.0
+        s = rest_lm.lstrip()
+    elif m_rw is not None:
+        s = "<REPLY_HDR> " + rest_rw.lstrip()
 
     mentions = _MENTION_RE.findall(s)
-    mention_cnt = float(len(mentions))
+    mention_cnt = lead_mention_cnt + float(len(mentions))
     if mentions:
         s = _MENTION_RE.sub("@U", s)
 

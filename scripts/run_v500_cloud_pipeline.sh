@@ -243,6 +243,7 @@ while [[ $# -gt 0 ]]; do
     --cacbench-id-holdout) CACBENCH_ID_HOLDOUT="$2"; shift 2 ;;
     --warm-start) WARM_START=1; shift ;;
     --fresh-text-basin) FRESH_TEXT_BASIN=1; shift ;;
+    --engram-drop) ENGRAM_DROP="$2"; shift 2 ;;
     --reset-tok-side-8-19) RESET_TOK_SIDE_8_19=1; shift ;;
     --reset-omni-lora) RESET_OMNI_LORA=1; shift ;;
     --no-reset-omni-lora) RESET_OMNI_LORA=0; shift ;;
@@ -704,6 +705,9 @@ run_train_stage() {
   fi
   if [[ "${FRESH_TEXT_BASIN}" == "1" && ( "${stg}" == "stage0-pretrain" || "${stg}" == "m1-text" ) ]]; then
     extra_train_args+=(--fresh-text-basin)
+  fi
+  if [[ -n "${ENGRAM_DROP:-}" && "${stg}" == "m1-text" ]]; then
+    extra_train_args+=(--engram-drop "${ENGRAM_DROP}")
   fi
   if [[ "${stg}" == "m1-text" ]]; then
     extra_train_args+=(--specialist-steps "${SPECIALIST_STEPS}")

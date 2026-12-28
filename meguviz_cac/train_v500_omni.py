@@ -2133,7 +2133,7 @@ def _build_text_csr_feature_cache_v500(
     cache_txt: Optional[Path] = None
     if cache_dir is not None and n > 0:
         h_rec = hashlib.sha256()
-        h_rec.update(f"n={n}|L={max_len}|v5_z3_s20_seg_fullspan_v2".encode("utf-8"))
+        h_rec.update(f"n={n}|L={max_len}|v5_z3_s20_seg_fullspan_v3_nowrap".encode("utf-8"))
         for rr_p in records:
             sh_p = str(rr_p.get("sha16") or _text_sha16_v500(str(rr_p.get("text") if rr_p.get("text") is not None else (rr_p.get("raw_text") or ""))))
             sp_p = rr_p.get("ai_char_spans")
@@ -3783,20 +3783,23 @@ def _tr_fit_long_focal_router_v500(
         if s_z.size > 0:
             base_slice_fps[s_name] = int(np.sum(s_z >= z_thr_base))
     long_pos_m = pos_m & (clen_fit >= int(min_chars))
-    def _long_r1(z_arr: np.ndarray) -> float:
+    def _long_tail(z_arr: np.ndarray) -> float:
         zn_v = z_arr[neg_m]
         zp_v = z_arr[long_pos_m]
         if zn_v.size < 10 or zp_v.size < 5:
             return 0.0
         thr_1 = float(np.quantile(zn_v, 0.99))
-        return float(np.mean(zp_v >= thr_1))
+        thr_05 = float(np.quantile(zn_v, 0.995))
+        return 0.5 * float(np.mean(zp_v >= thr_1)) + 0.5 * float(np.mean(zp_v >= thr_05))
 
     best_tp = base_ai_tp
-    best_r1 = _long_r1(z_fit)
+    base_tail = _long_tail(z_fit)
+    best_tail = base_tail
     best_cfg: Optional[Dict[str, Any]] = None
-    # Strictly descending margin (safest -> tightest) x ascending blend_w; step down on strict TP or long R@1% gain under 0 new FPs!
-    for margin in (1.10, 0.85, 0.65, 0.45, 0.25, 0.10):
-        for bw in (0.35, 0.50, 0.65):
+    # Strictly descending high-purity margin (v3.2.0-parity z_f_raw >= +4..5 -> tighter) x blend_w;
+    # enforce strict 0 new FPs on cal_fit negs + q3/prellm/clean_sec, <=0.04% OOD cap & <=+0.35 EVT z_thr jump guard!
+    for margin in (3.00, 2.50, 2.10, 1.75, 1.40, 1.10, 0.85, 0.65, 0.45):
+        for bw in (0.45, 0.55, 0.65):
             cand = {
                 "enabled": True,
                 "min_chars": int(min_chars),
@@ -3815,21 +3818,28 @@ def _tr_fit_long_focal_router_v500(
                 if s_z.size == 0 or s_zf is None or s_cl is None:
                     continue
                 s_zr = _tr_route_array_focal_v500(s_z, s_zf, s_cl, z_thr_base, cand)
-                if int(np.sum(s_zr >= z_thr_base)) > base_slice_fps.get(s_name, 0):
+                if s_name == "ood":
+                    ood_cap = max(base_slice_fps.get("ood", 0), int(np.floor(float(s_z.size) * 0.0004)))
+                    ood_q9996 = float(np.quantile(s_zr, 1.0 - 0.0004)) if s_zr.size >= 50 else float(z_thr_base)
+                    if int(np.sum(s_zr >= z_thr_base)) > ood_cap or (ood_q9996 - float(z_thr_base)) > 0.35:
+                        zero_new_fp = False
+                        break
+                elif int(np.sum(s_zr >= z_thr_base)) > base_slice_fps.get(s_name, 0):
                     zero_new_fp = False
                     break
             if not zero_new_fp:
                 continue
             new_tp = int(np.sum(z_fit_r[pos_m] >= z_thr_base))
-            new_r1 = _long_r1(z_fit_r)
-            if (new_tp > best_tp) or (new_tp == best_tp and new_r1 > best_r1 + 1e-4):
+            new_tail = _long_tail(z_fit_r)
+            if (new_tp > best_tp) or (new_tp == best_tp and new_tail > best_tail + 1e-4):
                 best_tp = new_tp
-                best_r1 = new_r1
+                best_tail = new_tail
                 best_cfg = dict(cand)
                 best_cfg["cal_fit_base_tp"] = base_ai_tp
                 best_cfg["cal_fit_new_tp"] = new_tp
                 best_cfg["cal_fit_tp_gain"] = new_tp - base_ai_tp
-                best_cfg["cal_fit_long_r1"] = round(new_r1, 5)
+                best_cfg["cal_fit_long_r1"] = round(new_tail, 5)
+                best_cfg["cal_fit_long_r1_gain"] = round(new_tail - base_tail, 5)
                 best_cfg["cal_fit_long_pos"] = long_pos_n
     if best_cfg is not None:
         return best_cfg
@@ -4300,7 +4310,7 @@ def fit_promo_calibrator_v500(
     y_promo: Optional[np.ndarray],
     *,
     group_ids: Optional[Sequence[int]] = None,
-    max_hn_fpr: float = 0.0015,
+    max_hn_fpr: float = 0.0030,
 ) -> Dict[str, Any]:
     """[ARB-7] Zero-coupling Promo true asymmetric 2-zone monotonic 128-knot LUT in raw `z_pr` space (`[-1.50, 3.50]`, 0 AI touch!)."""
     if z_promo is None or y_promo is None:
@@ -4317,9 +4327,9 @@ def fit_promo_calibrator_v500(
     neg_z = zp[yp < 0.5]
     q_floor = float(np.quantile(neg_z, 1.0 - max_hn_fpr)) if neg_z.size >= 50 else 0.0
 
-    # [ARB-7 / v3.2.0 parity] Anchor z_thr_pr strictly >= q_floor(1 - max_hn_fpr) when neg_z >= 50 (no negative dz!), clamped to [-1.50, 3.50]!
+    # [ARB-7 / v3.2.0 parity] Anchor z_thr_pr tightly around q_floor(1 - 0.0030), clamped to [-1.50, 3.50]!
     if neg_z.size >= 50:
-        raw_cands: List[float] = [q_floor + dz for dz in (0.0, 0.08, 0.16, 0.28, 0.42, 0.56)]
+        raw_cands: List[float] = [q_floor + dz for dz in (-0.04, 0.0, 0.04, 0.08, 0.14, 0.20, 0.28)]
     else:
         raw_cands = [0.0, -_LN2]
     z_hi_cap = max(3.50, float(q_floor) + 0.60)
@@ -4337,7 +4347,7 @@ def fit_promo_calibrator_v500(
     best_fb_obj = float("inf")
     best_fb_diag = (1.0, 1.0, 1.0, 0.0, 1.0)
     for z_t in z_thr_cands:
-        for s_l in (0.50, 0.65, 0.85, 1.05):
+        for s_l in (0.50, 0.55, 0.65, 0.85, 1.05):
             # L9-style far-negative guard at z_raw = -7.0
             p_neg7 = 1.0 / (1.0 + math.exp(min(30.0, max(-30.0, s_l * (7.0 + z_t)))))
             if p_neg7 >= 0.045:
@@ -4375,7 +4385,7 @@ def fit_promo_calibrator_v500(
                 r50_v = float(np.mean(fr50s)) if fr50s else 0.0
                 fpr_v = float(np.mean(fprs)) if fprs else 0.0
                 p99_v = float(np.mean(fp99s)) if fp99s else 0.0
-                base_obj = 1.60 * (0.5 * ece_v + 0.5 * rece_v) + 0.50 * br_v + 0.15 * nll_v - 0.55 * r50_v + 0.30 * max(0.0, p99_v - 0.15)
+                base_obj = 1.60 * ece_v + 0.50 * br_v + 0.10 * nll_v - 1.00 * r50_v
                 if fpr_v <= max_hn_fpr + 1e-9:
                     if base_obj < best_feas_obj:
                         best_feas_obj = base_obj
@@ -8387,18 +8397,22 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             l28_canaries: Dict[str, Any] = {}
             t_m1 = time.perf_counter()
             log_every = max(1, min(50, n_steps // 10))
-            m1a_ov = {"pauc_bank_w": 0.20 if is_fresh_basin else 0.14, "con_w": 0.02 if is_fresh_basin else 0.04}
+            # Plan-B.5: configurable training-only Engram dropout (0.25 fresh basin; 0.08 warm polish to lock exact bot n-grams!)
+            if hasattr(model, "b1_text"):
+                model.b1_text.engram_drop_p = float(getattr(args, "engram_drop", 0.25))
+            m1a_ov = {"pauc_bank_w": 0.20 if is_fresh_basin else 0.16, "con_w": 0.02 if is_fresh_basin else 0.04}
             m1a_geom_ov = {"pauc_bank_w": 0.0, "con_w": 0.02, "gram_resim_w": 0.10, "sub8_ce_w": 0.15, "sub8_rld_w": 0.05}
             m1a_cool_ov = {
-                "pauc_bank_w": 0.16 if is_fresh_basin else 0.12,
-                "kd_4t_w": 0.18,
+                "pauc_bank_w": 0.20,
+                "kd_4t_w": 0.45,
                 "con_w": 0.0,
                 "gram_resim_w": 0.0,
                 "sub8_ce_w": 0.0,
                 "sub8_rld_w": 0.0,
                 "t1_w": 0.0,
-                "rank_kd_w": 0.12,
-                "ext_tail_w": 0.08,
+                "rank_kd_w": 0.18,
+                "ext_tail_w": 0.16,
+                "hu_cap_w": 0.14,
             }
             ds_m1a_ref = data_b.get("ds_t_tr")
             m1_loop_steps = 0 if resumed_m1_master else n_steps
@@ -8420,8 +8434,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     ov_m1a_step = m1a_geom_ov
                 else:
                     ov_m1a_step = m1a_ov
-                # Turn E1 aug OFF in clean Stage-2c cooldown on fresh basin (pure clean logits!)
-                eff_k_e1_m1a = (0 if is_fresh_basin else k_e1_cool) if in_m1a_cool else k_e1_m1a
+                # Plan-B.5: keep k_e1_cool active during cooldown (v3.2.0 --e1-in-cool parity; prevents E1 & tail drift!)
+                eff_k_e1_m1a = k_e1_cool if in_m1a_cool else k_e1_m1a
                 # Smooth linear trunk ramp 0.15x -> 1.0x over head_warm_steps (zero warmup exit shock!)
                 if head_warm_steps > 0 and s <= head_warm_steps:
                     t_ramp = 0.15 + 0.85 * (float(s) / float(head_warm_steps))
@@ -8468,10 +8482,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         if is_m1_log and ga_i == 0:
                             last_m_t = m_t_cur
                         loss_sc = loss_m / float(m1_grad_accum)
-                        if t_cf_cyc is not None and (not in_m1a_cool) and ga_i == 0:
+                        if t_cf_cyc is not None and ga_i == 0:
+                            cf_w_m1a = 0.11 if in_m1a_cool else 0.22
                             cb = t_cf_cyc.next_batch()
                             loss_cf = _compute_cf_pair_loss_v500(model, cb, device, margin_ai=2.2, margin_pr=1.5)
-                            loss_sc = loss_sc + 0.22 * loss_cf
+                            loss_sc = loss_sc + cf_w_m1a * loss_cf
                             if is_m1_log:
                                 last_m_t["l_cf"] = float(loss_cf.detach().item())
                         if m1_l2sp and ga_i == 0:
@@ -8644,15 +8659,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 spec_defs: List[Tuple[str, Dict[str, float], float, str]] = [
                     (
                         "S1_TailShield",
-                        {"pauc_batch_w": 0.36, "pauc_bank_w": 0.18, "ext_tail_w": 0.22, "q3_w": 0.70, "hu_tail_w": 0.22, "hu_cap_w": 0.12, "mined_barrier_w": 0.25},
+                        {"pauc_batch_w": 0.38, "pauc_bank_w": 0.22, "ext_tail_w": 0.24, "q3_w": 0.70, "hu_tail_w": 0.24, "hu_cap_w": 0.15, "mined_barrier_w": 0.25},
                         0.22,
                         "composite",
                     ),
                 ]
                 if not args.smoke_test:
                     spec_defs.extend([
-                        ("S2_LongSpanA3", {"pauc_bank_w": 0.18, "span_w": 0.30, "jepa_w": 0.18, "rank_kd_w": 0.32}, 0.22, "s2_long_sel"),
-                        ("S3_PromoE1", {"pauc_bank_w": 0.18, "pr_w": 1.65, "pr_pauc_w": 0.42, "pr_rkd_w": 0.32, "pr_hn_cap_w": 0.22, "e1_w": 0.30, "mined_barrier_w": 0.20}, 0.30, "sel_promo"),
+                        ("S2_LongSpanA3", {"pauc_bank_w": 0.18, "span_w": 0.35, "jepa_w": 0.20, "rank_kd_w": 0.32}, 0.22, "s2_long_sel"),
+                        ("S3_PromoE1", {"pauc_bank_w": 0.0, "pr_w": 1.80, "pr_pauc_w": 0.48, "pr_rkd_w": 0.36, "pr_hn_cap_w": 0.24, "kd_4t_w": 0.55, "e1_w": 0.20, "mined_barrier_w": 0.22}, 0.30, "sel_promo"),
                     ])
                 ds_tr_ref = data_b.get("ds_t_tr")
                 tr_recs_ref = data_b.get("text_train_recs") or []
@@ -8664,18 +8679,62 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     sub8_head.load_state_dict({k: v.to(device) for k, v in m1a_aux_sds["sub8"].items()}, strict=True)
                     aux_emb_proj.load_state_dict({k: v.to(device) for k, v in m1a_aux_sds["emb"].items()}, strict=True)
                     aux_t1_head.load_state_dict({k: v.to(device) for k, v in m1a_aux_sds["t1"].items()}, strict=True)
+                    is_promo_g4_only = (sp_name == "S3_PromoE1") and (not args.smoke_test)
+                    saved_rg_sp: Dict[str, bool] = {n_p: p_p.requires_grad for n_p, p_p in model.named_parameters()}
+                    if is_promo_g4_only:
+                        # Plan-B.5: Freeze trunk + AI heads cleanly -> 100% G4_Promo (`b1_text.pr_*`, F6_u32_xor === 0!)
+                        for n_p, p_p in model.named_parameters():
+                            p_p.requires_grad_(n_p.startswith("b1_text.pr_"))
                     sp_cyc = t_train_cyc
                     owns_sp_cyc = False
                     if (not args.smoke_test) and ds_tr_ref is not None and base_w_ref is not None and len(tr_recs_ref) == base_w_ref.size:
                         if sp_name == "S1_TailShield" and mined_w_map is not None:
                             w_sp = mined_w_map["ai"].copy()
+                            # Plan-B.5: 3.5x Script-Plugin-Bot / Automated-Script-Bot + 1.5x short (15..50c) clean humans
+                            t_br_s1 = data_b.get("t_bridge") or {}
+                            t_ai_s1 = t_br_s1.get("t_ai_4t") if isinstance(t_br_s1, Mapping) else None
+                            for ri_s, rr_s in enumerate(tr_recs_ref):
+                                orig_s = str(rr_s.get("eff_origin_6way") or rr_s.get("origin_6way") or rr_s.get("origin") or "")
+                                if orig_s in ("Script-Plugin-Bot", "Automated-Script-Bot"):
+                                    w_sp[ri_s] *= 3.5
+                                elif int(rr_s.get("y_ai", -1)) == 0:
+                                    l_rs = len(str(rr_s.get("text") or rr_s.get("raw_text") or ""))
+                                    if 15 <= l_rs <= 50:
+                                        if t_ai_s1 is None or (ri_s < len(t_ai_s1) and float(t_ai_s1[ri_s]) < 0.35):
+                                            w_sp[ri_s] *= 1.5
+                            w_sp = _renorm_class_mass_56_36_8_v500(w_sp, tr_recs_ref)
                         elif sp_name == "S3_PromoE1" and mined_w_map is not None:
                             w_sp = mined_w_map["pr"].copy()
+                            # Plan-B.5 (#846): Zero out unlabeled has_pr==0/y_pr<0 rows (41.6% of train!) & boost ALL y_pr>=0.5 (incl. class-2 explicit ads!) to 35% mass
+                            pr_pos_idx: List[int] = []
+                            pr_unlab_idx: List[int] = []
+                            for ri_s, rr_s in enumerate(tr_recs_ref):
+                                hp_s = float(rr_s.get("has_pr", 1.0) if rr_s.get("has_pr") is not None else 1.0)
+                                yp_v = rr_s.get("y_pr") if rr_s.get("y_pr") is not None else rr_s.get("y_promo")
+                                yp_f = float(yp_v) if yp_v is not None else -1.0
+                                if hp_s <= 0.5 or yp_f < 0.0:
+                                    pr_unlab_idx.append(ri_s)
+                                elif yp_f >= 0.5:
+                                    pr_pos_idx.append(ri_s)
+                            if pr_unlab_idx and len(pr_unlab_idx) < len(tr_recs_ref):
+                                w_sp[pr_unlab_idx] = 0.0
+                            if pr_pos_idx:
+                                pos_sum = float(w_sp[pr_pos_idx].sum())
+                                neg_sum = max(1e-9, float(w_sp.sum()) - pos_sum)
+                                if pos_sum > 1e-9:
+                                    w_sp[pr_pos_idx] *= (0.35 / 0.65) * (neg_sum / pos_sum)
                         elif sp_name == "S2_LongSpanA3":
                             w_sp = base_w_ref.copy()
+                            # Plan-B.5: AI-only >=260c 2.6x vs HU >=260c 1.35x (fixes 3.48:1 HU:AI long-comment skew!)
                             for ri_s, rr_s in enumerate(tr_recs_ref):
-                                if len(str(rr_s.get("text") or rr_s.get("raw_text") or "")) >= 200:
-                                    w_sp[ri_s] *= 1.35
+                                l_rs = len(str(rr_s.get("text") or rr_s.get("raw_text") or ""))
+                                if l_rs >= 260:
+                                    if int(rr_s.get("y_ai", 0) or 0) >= 1:
+                                        w_sp[ri_s] *= 2.60
+                                    else:
+                                        w_sp[ri_s] *= 1.35
+                                elif l_rs >= 200:
+                                    w_sp[ri_s] *= 1.25
                             w_sp = _renorm_class_mass_56_36_8_v500(w_sp, tr_recs_ref)
                         else:
                             w_sp = base_w_ref.copy()
@@ -8688,18 +8747,24 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                             persistent_workers=False,
                         ))
                         owns_sp_cyc = True
-                    # Plan-B m1b+m1c schedule: pure cosine 2.0e-5 -> 1.5e-6, L2-SP=4e-5, steps 601..1000 clean cooldown!
-                    sp_lr = min(2.0e-5, float(args.lr) * 0.30)
-                    sp_min_lr = max(1.5e-6, sp_lr * 0.075)
+                    # Plan-B.5 m1b+m1c schedule: G4_Promo-only trains at 6e-5 -> 5e-6 (frozen trunk!); trunk specialists 2e-5 -> 1.5e-6
+                    sp_lr = 6.0e-5 if is_promo_g4_only else min(2.0e-5, max(1.2e-5, float(args.lr) * 0.60))
+                    sp_min_lr = 5.0e-6 if is_promo_g4_only else max(1.5e-6, sp_lr * 0.075)
                     sp_opt, _ = build_decay_aware_optimizer_v500(
-                        model, peak_lr=sp_lr, weight_decay=0.01, betas=(0.9, 0.98), lr_multipliers=m1_lr_mults,
+                        model, peak_lr=sp_lr, weight_decay=0.01, betas=(0.9, 0.98),
+                        lr_multipliers=([] if is_promo_g4_only else m1_lr_mults),
                         wd_overrides=m1_wd_ov,
                     )
-                    sp_opt.add_param_group({
-                        "params": list(sub8_head.parameters()) + list(aux_emb_proj.parameters()) + list(aux_t1_head.parameters()),
-                        "lr": sp_lr * 1.6, "base_lr": sp_lr * 1.6, "weight_decay": 0.0, "group_tag": "head",
-                    })
-                    sp_l2 = _build_l2sp_anchors(model, [("b1_text.", 4e-5), ("b0_r0.engram", 1.5e-5)], exclude_substrings=(".lora_",))
+                    if not is_promo_g4_only:
+                        sp_opt.add_param_group({
+                            "params": list(sub8_head.parameters()) + list(aux_emb_proj.parameters()) + list(aux_t1_head.parameters()),
+                            "lr": sp_lr * 1.6, "base_lr": sp_lr * 1.6, "weight_decay": 0.0, "group_tag": "head",
+                        })
+                    sp_l2 = (
+                        _build_l2sp_anchors(model, [("b1_text.pr_", 1e-5)], exclude_substrings=(".lora_",))
+                        if is_promo_g4_only
+                        else _build_l2sp_anchors(model, [("b1_text.", 4e-5), ("b0_r0.engram", 1.5e-5)], exclude_substrings=(".lora_",))
+                    )
                     w_sp_st = min(50, max(1, spec_steps_cfg // 20))
                     dc_sp_st = max(1, spec_steps_cfg - w_sp_st)
                     wsd_sp = WsdLrScheduleV500(sp_lr, sp_min_lr, w_sp_st, 0, dc_sp_st, decay_kind="cosine")
@@ -8722,76 +8787,89 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     sub8_head.train()
                     aux_emb_proj.train()
                     aux_t1_head.train()
-                    for st_i in range(1, spec_steps_cfg + 1):
-                        in_cooldown = (not args.smoke_test) and (st_i > cool_start_st)
-                        if ds_tr_ref is not None and hasattr(ds_tr_ref, "_hah_splice_p_buf") and (not args.smoke_test):
-                            ds_tr_ref._hah_splice_p_buf.fill_(0.0 if in_cooldown else 0.10)
-                        ov_cur = dict(sp_ov)
-                        eff_cf_w = 0.0 if in_cooldown else sp_cf_w
-                        eff_k_e1 = k_e1_cool if in_cooldown else k_e1_m1a
-                        if in_cooldown:
-                            # True v3.2.0 Stage-2c clean cooldown (`kd_4t_w=0.18`, zero noisy aux heads!)
-                            ov_cur["kd_4t_w"] = 0.18
-                            ov_cur["pauc_bank_w"] = 0.12
-                            ov_cur["con_w"] = 0.0
-                            ov_cur["gram_resim_w"] = 0.0
-                            ov_cur["sub8_ce_w"] = 0.0
-                            ov_cur["sub8_rld_w"] = 0.0
-                            ov_cur["t1_w"] = 0.0
-                            ov_cur["span_w"] = 0.12 if sp_name == "S2_LongSpanA3" else 0.0
-                            ov_cur["jepa_w"] = 0.08 if sp_name == "S2_LongSpanA3" else 0.0
-                            ov_cur["rank_kd_w"] = float(ov_cur.get("rank_kd_w", 0.24)) * 0.5
-                            ov_cur["ext_tail_w"] = float(ov_cur.get("ext_tail_w", 0.16)) * 0.5
-                        _set_optimizer_lr_ratio(sp_opt, wsd_sp.lr_at(st_i) / max(sp_lr, 1e-12))
-                        sp_opt.zero_grad(set_to_none=True)
-                        for ga_i in range(m1_grad_accum):
-                            tb = sp_cyc.next_batch()
-                            t_ids_c, t_msk_c, eg_c, ts20_c, sp_c = _trim_text_batch_leff_v500(
-                                tb["token_ids"], tb["attn_mask"], tb["eg_ids"], tb["tok_side20"], tb.get("span_mask")
-                            )
-                            t_ids = t_ids_c.to(device, dtype=torch.int32, non_blocking=True)
-                            t_msk = t_msk_c.to(device, dtype=torch.float32, non_blocking=True)
-                            eg = eg_c.to(device, dtype=torch.int32, non_blocking=True)
-                            ts20 = ts20_c.to(device, dtype=torch.float32, non_blocking=True)
-                            tb_l = dict(tb)
-                            tb_l["attn_mask"] = t_msk_c
-                            if sp_c is not None:
-                                tb_l["span_mask"] = sp_c
-                            e1_idx = _select_stratified_e1_indices_v500(tb, eff_k_e1) if eff_k_e1 > 0 else None
-                            e_ids, e_msk, e_eg, e_ts20 = _apply_real_e1_batch_v500(
-                                tb, tok=tok_obj, charlm=clm_obj, max_len=text_max_len,
-                                engram_prime_mod=cfg.engram_prime_mod, rng=e1_rng, device=device, sub_idx=e1_idx,
-                            )
-                            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                                out = model.forward_text(t_ids, t_msk, eg, ts20, return_features=True)
-                                out_e1 = model.forward_text(e_ids, e_msk, e_eg, e_ts20)
-                                s8_lg = sub8_head(out["h_last_pool"].float()) if "h_last_pool" in out else None
-                                a_emb = aux_emb_proj(out["h_last_pool"].float()) if "h_last_pool" in out else None
-                                a_t1 = aux_t1_head(out["h_t1_pool"].float()) if "h_t1_pool" in out else None
-                                loss_s, _ = _compute_text_loss_v500(
-                                    out, tb_l, pauc_bank=sp_bank_obj, pauc_w=0.30, e1_out=out_e1, e1_w=0.20, e1_sub_idx=e1_idx,
-                                    st_temp=st_temp, sub8_logits=s8_lg, aux_emb128=a_emb, aux_t1_logits=a_t1,
-                                    promo_neg_queue=sp_pr_q, loss_overrides=ov_cur,
+                    try:
+                        for st_i in range(1, spec_steps_cfg + 1):
+                            in_cooldown = (not args.smoke_test) and (st_i > cool_start_st)
+                            if ds_tr_ref is not None and hasattr(ds_tr_ref, "_hah_splice_p_buf") and (not args.smoke_test):
+                                if sp_name == "S2_LongSpanA3":
+                                    ds_tr_ref._hah_splice_p_buf.fill_(0.0 if st_i > int(spec_steps_cfg * 0.78) else 0.12)
+                                else:
+                                    ds_tr_ref._hah_splice_p_buf.fill_(0.0 if in_cooldown else 0.10)
+                            ov_cur = dict(sp_ov)
+                            eff_cf_w = (sp_cf_w if is_promo_g4_only else (0.5 * sp_cf_w)) if in_cooldown else sp_cf_w
+                            eff_k_e1 = k_e1_cool if in_cooldown else k_e1_m1a
+                            if in_cooldown and (not is_promo_g4_only):
+                                # Plan-B.5: keep kd_4t_w=0.45 + hu_cap_w=0.14 + pauc_bank_w=0.18 + 0.5x CF to prevent tail creep!
+                                ov_cur["kd_4t_w"] = 0.45
+                                ov_cur["pauc_bank_w"] = 0.18
+                                ov_cur["hu_cap_w"] = max(0.14, float(ov_cur.get("hu_cap_w", 0.12)))
+                                ov_cur["con_w"] = 0.0
+                                ov_cur["gram_resim_w"] = 0.0
+                                ov_cur["sub8_ce_w"] = 0.0
+                                ov_cur["sub8_rld_w"] = 0.0
+                                ov_cur["t1_w"] = 0.0
+                                ov_cur["span_w"] = 0.16 if sp_name == "S2_LongSpanA3" else 0.0
+                                ov_cur["jepa_w"] = 0.10 if sp_name == "S2_LongSpanA3" else 0.0
+                                ov_cur["rank_kd_w"] = float(ov_cur.get("rank_kd_w", 0.24)) * 0.75
+                                ov_cur["ext_tail_w"] = max(0.16, float(ov_cur.get("ext_tail_w", 0.16)))
+                            _set_optimizer_lr_ratio(sp_opt, wsd_sp.lr_at(st_i) / max(sp_lr, 1e-12))
+                            sp_opt.zero_grad(set_to_none=True)
+                            for ga_i in range(m1_grad_accum):
+                                tb = sp_cyc.next_batch()
+                                t_ids_c, t_msk_c, eg_c, ts20_c, sp_c = _trim_text_batch_leff_v500(
+                                    tb["token_ids"], tb["attn_mask"], tb["eg_ids"], tb["tok_side20"], tb.get("span_mask")
                                 )
-                                loss_s_sc = loss_s / float(m1_grad_accum)
-                                if t_cf_cyc is not None and eff_cf_w > 0.0 and ga_i == 0:
-                                    loss_s_sc = loss_s_sc + eff_cf_w * _compute_cf_pair_loss_v500(model, t_cf_cyc.next_batch(), device, margin_ai=2.2, margin_pr=1.5)
-                                if sp_l2 and ga_i == 0:
-                                    loss_s_sc = loss_s_sc + _compute_l2sp_loss(sp_l2, device)
-                            (scaler.scale(loss_s_sc) if scaler else loss_s_sc).backward()
-                        _optimizer_step_with_guards(model, sp_opt, scaler=scaler, qat_spans=qat_spans)
-                        if st_i in sp_eval_steps:
-                            m_ev_s = _eval_text_fit_metrics(model, t_cal_eval, device)
-                            sc_ev_s = float(m_ev_s[sp_sel_key])
-                            if sc_ev_s > best_sp_score:
-                                best_sp_score = sc_ev_s
-                                best_sp_step = st_i
-                                best_sp_m = m_ev_s
-                                best_sp_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                            model.train()
-                            sub8_head.train()
-                            aux_emb_proj.train()
-                            aux_t1_head.train()
+                                t_ids = t_ids_c.to(device, dtype=torch.int32, non_blocking=True)
+                                t_msk = t_msk_c.to(device, dtype=torch.float32, non_blocking=True)
+                                eg = eg_c.to(device, dtype=torch.int32, non_blocking=True)
+                                ts20 = ts20_c.to(device, dtype=torch.float32, non_blocking=True)
+                                tb_l = dict(tb)
+                                tb_l["attn_mask"] = t_msk_c
+                                if sp_c is not None:
+                                    tb_l["span_mask"] = sp_c
+                                if eff_k_e1 > 0:
+                                    e1_idx = _select_stratified_e1_indices_v500(tb, eff_k_e1)
+                                    e_ids, e_msk, e_eg, e_ts20 = _apply_real_e1_batch_v500(
+                                        tb, tok=tok_obj, charlm=clm_obj, max_len=text_max_len,
+                                        engram_prime_mod=cfg.engram_prime_mod, rng=e1_rng, device=device, sub_idx=e1_idx,
+                                    )
+                                else:
+                                    e1_idx = None
+                                    e_ids = e_msk = e_eg = e_ts20 = None
+                                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                                    out = model.forward_text(t_ids, t_msk, eg, ts20, return_features=True)
+                                    out_e1 = model.forward_text(e_ids, e_msk, e_eg, e_ts20) if (eff_k_e1 > 0) else None
+                                    s8_lg = sub8_head(out["h_last_pool"].float()) if (not is_promo_g4_only and "h_last_pool" in out) else None
+                                    a_emb = aux_emb_proj(out["h_last_pool"].float()) if (not is_promo_g4_only and "h_last_pool" in out) else None
+                                    a_t1 = aux_t1_head(out["h_t1_pool"].float()) if (not is_promo_g4_only and "h_t1_pool" in out) else None
+                                    loss_s, _ = _compute_text_loss_v500(
+                                        out, tb_l, pauc_bank=sp_bank_obj, pauc_w=0.30, e1_out=out_e1, e1_w=(0.20 if out_e1 is not None else 0.0), e1_sub_idx=e1_idx,
+                                        st_temp=st_temp, sub8_logits=s8_lg, aux_emb128=a_emb, aux_t1_logits=a_t1,
+                                        promo_neg_queue=sp_pr_q, loss_overrides=ov_cur,
+                                    )
+                                    loss_s_sc = loss_s / float(m1_grad_accum)
+                                    if t_cf_cyc is not None and eff_cf_w > 0.0 and ga_i == 0:
+                                        loss_s_sc = loss_s_sc + eff_cf_w * _compute_cf_pair_loss_v500(model, t_cf_cyc.next_batch(), device, margin_ai=2.2, margin_pr=1.5)
+                                    if sp_l2 and ga_i == 0:
+                                        loss_s_sc = loss_s_sc + _compute_l2sp_loss(sp_l2, device)
+                                (scaler.scale(loss_s_sc) if scaler else loss_s_sc).backward()
+                            _optimizer_step_with_guards(model, sp_opt, scaler=scaler, qat_spans=qat_spans)
+                            if st_i in sp_eval_steps:
+                                m_ev_s = _eval_text_fit_metrics(model, t_cal_eval, device)
+                                sc_ev_s = float(m_ev_s[sp_sel_key])
+                                if sc_ev_s > best_sp_score:
+                                    best_sp_score = sc_ev_s
+                                    best_sp_step = st_i
+                                    best_sp_m = m_ev_s
+                                    best_sp_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                                model.train()
+                                sub8_head.train()
+                                aux_emb_proj.train()
+                                aux_t1_head.train()
+                    finally:
+                        if is_promo_g4_only:
+                            for n_p, p_p in model.named_parameters():
+                                p_p.requires_grad_(saved_rg_sp.get(n_p, p_p.requires_grad))
                     del sp_l2
                     if owns_sp_cyc:
                         del sp_cyc
@@ -11096,7 +11174,7 @@ def _text_single_step(
     loss_acc = 0.0
     ov_qat = {
         "pauc_bank_w": float(pauc_bank_w),
-        "kd_4t_w": 0.18,
+        "kd_4t_w": 0.45,
         "con_w": 0.0,
         "gram_resim_w": 0.0,
         "sub8_ce_w": 0.0,
@@ -11268,6 +11346,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--init-ckpt", type=Path, default=None)
     ap.add_argument("--warm-start", action="store_true", help="Explicitly enable warm-start polish (e.g. m2a 50-st aut_proj warmup + L2-SP)")
     ap.add_argument("--fresh-text-basin", action="store_true", help="Plan-B.4 fresh text basin (mmBERT-SVD + SubLN=0.35 + L2-SP=0.0, decoupled from Track-B rollback)")
+    ap.add_argument("--engram-drop", type=float, default=0.25, help="Training-only per-token Engram dropout probability (0.25 fresh basin; 0.08 warm polish)")
     ap.add_argument("--min-save-step", type=int, default=200)
     ap.add_argument("--steps", type=int, default=1600)
     ap.add_argument("--qat-steps", type=int, default=400)

@@ -1765,6 +1765,18 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
     assert "sp_bank_obj.load_state_dict(pauc_bank_obj.state_dict())" in tr_txt, "Plan-B.4: m1b warm pAUC bank missing!"
     assert "(t_ai_4t > 1.25)" in tr_txt and "(t_ai_4t < 0.65)" in tr_txt and "neg_hu_cap_m = hu_nonq3_m" in tr_txt, "Plan-B.4: decoupled 3-tier tail shield missing!"
     assert "and _ood_clean_flag" in tr_txt, "Plan-B.4: m3b is_ood_clean_hu AND filter missing!"
+    # Plan-B.5 regression locks: v3.2.0-parity wrap_reply_mention strip, v3_nowrap CSR, kd_4t_w=0.45, widened focal router & Promo 0.0030
+    c_base_b5, _ = data_mod.canonicalize_text_v500("这段对比分析非常客观清晰。")
+    c_wrap1_b5, m_wrap1_b5 = data_mod.canonicalize_text_v500("<REPLY_HDR> <MENTION> 这段对比分析非常客观清晰。")
+    c_wrap2_b5, m_wrap2_b5 = data_mod.canonicalize_text_v500("回复 @测试用户_2026 : 这段对比分析非常客观清晰。")
+    c_bot_b5, _ = data_mod.canonicalize_text_v500("回复 :本鱼看了今天的内容。")
+    assert c_wrap1_b5 == c_base_b5 and m_wrap1_b5.has_reply_hdr == 1.0, f"Plan-B.5 <REPLY_HDR> <MENTION> strip failed: {c_wrap1_b5!r}"
+    assert c_wrap2_b5 == c_base_b5 and m_wrap2_b5.has_reply_hdr == 1.0, f"Plan-B.5 回复 @user strip failed: {c_wrap2_b5!r}"
+    assert c_bot_b5.startswith("回复"), f"Plan-B.5 bare bot trap wrongly stripped: {c_bot_b5!r}"
+    assert "v5_z3_s20_seg_fullspan_v3_nowrap" in tr_txt, "Plan-B.5 CSR v3_nowrap cache tag missing!"
+    assert '"kd_4t_w": 0.45' in tr_txt and "(3.00, 2.50, 2.10, 1.75" in tr_txt and "max_hn_fpr: float = 0.0030" in tr_txt, (
+        "Plan-B.5 cooldown kd_4t_w=0.45 / high-purity focal gate / Promo 0.0030 missing!"
+    )
     # Plan-B.4 anti-collapse: _pf_ln_v500 + measure_collapse_diag + wd_overrides (engram wd=0.05, word_emb_a/word_proj wd=0.0)
     assert "eg_masked = eg.masked_fill(eg_leak, 0)" in tr_txt and "ts20_masked = ts20.masked_fill" in tr_txt, (
         "Plan-B.4: WWM-MLM eg/ts20 target leakage guard missing!"
