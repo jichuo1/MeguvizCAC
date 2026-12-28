@@ -38,7 +38,7 @@ TEXT_TRAIN_VIDS="${TEXT_TRAIN_VIDS:-}"
 REF_BY_UP_JSON="${REF_BY_UP_JSON:-}"
 MAX_EVAL_ITEMS="${MAX_EVAL_ITEMS:-0}"
 EVAL_BACKEND="${EVAL_BACKEND:-both}"
-EVAL_EVERY="${EVAL_EVERY:-400}"
+EVAL_EVERY="${EVAL_EVERY:-250}"
 NUM_WORKERS="${NUM_WORKERS:-8}"
 BATCH_SIZE="${BATCH_SIZE:-128}"
 M1_BATCH_SIZE="${M1_BATCH_SIZE:-}"
@@ -954,7 +954,7 @@ else
   log "Skipping stage0-pretrain (SKIP_STAGE0=1; warm-starting directly into m1-text)"
 fi
 if [[ "${SKIP_M1}" != "1" ]]; then
-  run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-5200}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-7.5e-5}}" "${M1_INIT_CKPT:-}"
+  run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-3600}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-4.0e-5}}" "${M1_INIT_CKPT:-}"
 else
   log "Skipping m1-text (SKIP_M1=1)"
 fi

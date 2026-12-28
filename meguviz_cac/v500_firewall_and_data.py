@@ -4765,6 +4765,7 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         self.seed = int(seed)
         self.enable_hah_splice = bool(self.training) if enable_hah_splice is None else bool(enable_hah_splice)
         self.hah_splice_p = float(np.clip(hah_splice_p, 0.0, 1.0))
+        self._hah_splice_p_buf = torch.tensor(self.hah_splice_p, dtype=torch.float32).share_memory_()
         self.teacher_bridge = dict(teacher_bridge) if teacher_bridge is not None else None
         self.feature_cache = feature_cache
         self._draw_seq: int = 0
@@ -4907,9 +4908,10 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
 
         # Uniform 5-regime (`A / B-Mid / B-Long / B-XLong(380-465c) / H-H`) `L4` online splicing.
         # Strictly guards gold `D2a` (`not is_hybrid and not ai_char_spans`) and preserves exact AI char spans!
+        cur_splice_p = float(self._hah_splice_p_buf.item())
         if (
             self.enable_hah_splice
-            and self.hah_splice_p > 0.0
+            and cur_splice_p > 0.0
             and rng is not None
             and r.get("token_ids") is None
             and raw_text_in
@@ -4918,7 +4920,7 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
             and (not is_gold_hybrid)
             and self._hu_pool
             and self._ai_pool
-            and float(rng.random()) < self.hah_splice_p
+            and float(rng.random()) < cur_splice_p
         ):
             def _donor_text(rec_d: Mapping[str, Any]) -> str:
                 return str(rec_d.get("text") if rec_d.get("text") is not None else (rec_d.get("raw_text") or ""))

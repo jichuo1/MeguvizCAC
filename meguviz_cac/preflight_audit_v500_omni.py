@@ -1755,10 +1755,19 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
     # [P0-TRAIN-A] Verify mined masks propagate onto `ds_t_tr.teacher_bridge`
     assert 'getattr(ds_tr_for_mine, "teacher_bridge", None)' in tr_txt
 
-    # 7b. [P0-3/P0-4] Plan-B .sh defaults & m2b OCR adapter 5112-row ZCA guard
-    assert 'M1_STEPS:-${STEPS:-5200}' in sh_txt and 'M1_QAT_STEPS:-800' in sh_txt and 'M1_LR:-${LR:-7.5e-5}' in sh_txt
-    assert 'R0_STEPS:-800' in sh_txt and 'SPECIALIST_STEPS:-1000' in sh_txt and 'EVAL_EVERY:-400' in sh_txt
+    # 7b. [P0-3/P0-4 + Plan-B.2] .sh defaults, m2b OCR adapter 5112-row ZCA guard & Plan-B.2 anti-tail-collapse guards
+    assert 'M1_STEPS:-${STEPS:-3600}' in sh_txt and 'M1_QAT_STEPS:-800' in sh_txt and 'M1_LR:-${LR:-4.0e-5}' in sh_txt
+    assert 'R0_STEPS:-800' in sh_txt and 'SPECIALIST_STEPS:-1000' in sh_txt and 'EVAL_EVERY:-250' in sh_txt
     assert 'int(cfg.cjk_vocab_end) - 8' in tr_txt and 'ref_vis_ad.zca_active.zero_()' in tr_txt
+    assert all(float(s["min_t"]) >= 1.0 - 1e-9 for s in specs_8t), "Plan-B.2: teacher min_t < 1.00 detected!"
+    assert "v500_8t_v3" in tr_txt and "_V300_FLIPPED_ACTIONS_V500" in tr_txt, "Plan-B.2: 8T cache bump or v300 flip mask missing!"
+    assert 'm1a_ov = {"pauc_bank_w": 0.24}' in tr_txt and "sp_bank_obj.load_state_dict(pauc_bank_obj.state_dict())" in tr_txt, "Plan-B.2: m1a/m1b pAUC bank fix missing!"
+    assert "(t_ai_4t > 3.5)" in tr_txt and "hu_bank_m = hu_nonq3_m" in tr_txt and "neg_hu_cap_m = hu_nonq3_m" in tr_txt, "Plan-B.2: RC-1 mislabeled_hu_m/bank/cap fix missing!"
+    # Plan-B.2 L37 2-outlier cluster trim check (2 clustered outliers [5.2, 4.7] above normal Q3 bulk)
+    z_out2 = np.concatenate([[5.2, 4.7], rng_pr.normal(-1.5, 0.45, 198)])
+    t_out2 = [f"q3_b2_tpl_{i}" for i in range(200)]
+    evt_out2 = tr_mod.fit_q3_dedup_evt_threshold(z_out2, t_out2, max_q3_fpr=0.015, bonferroni_m=1)
+    assert int(evt_out2["l37_trimmed"]) == 2 and float(evt_out2["z_thr_q3_l37"]) < 3.0, f"Plan-B.2 L37 2-outlier trim failed: {evt_out2}"
 
     # 8. Zero-touch tensorleap/ + tensorleap_backbone.py check
     import subprocess as _sp
