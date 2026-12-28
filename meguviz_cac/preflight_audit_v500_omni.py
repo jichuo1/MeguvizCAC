@@ -1625,8 +1625,164 @@ def _check_g75_true_peak_zero_regression_locks(spec: Any, model_mod: Any, data_m
     }
 
 
+def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any, data_mod: Any) -> Dict[str, Any]:
+    """G76 Plan-B Beat-v3.2.0 & [ARB-1..ARB-7] Live Verification Gate."""
+    tr_mod = importlib.import_module("meguviz_cac.train_v500_omni")
+    ev_mod = importlib.import_module("meguviz_cac.eval_v500_comprehensive")
+    tr_txt = (PKG_DIR / "train_v500_omni.py").read_bytes().decode("utf-8")
+    sh_txt = SH_DELIVERABLE.read_bytes().decode("utf-8")
+
+    # 1. [ARB-1] META_AI_R2_MASKED_COLS_V500 exact SSOT lock + cs_fpr_cap & l2_grid_diagnostics
+    assert tuple(getattr(tr_mod, "META_AI_R2_MASKED_COLS_V500", ())) == (35, 38, 42, 45, 46), "[ARB-1] R2 mask drifted!"
+    assert "cs_fpr_cap = min(0.00045" in tr_txt and '"l2_grid_diagnostics"' in tr_txt, "Meta cs_fpr_cap / diagnostics missing!"
+
+    # 2. [ARB-2] DilatedRepConv17V500 fuse -> unfuse_for_distill_inplace() -> live 5-branch grads -> re-fuse parity
+    cfg_sm = spec.V500OmniConfig.smoke_d64()
+    m_sm = model_mod.MeguvizOmniV500Model(cfg_sm).eval()
+    r0_m = m_sm.b0_r0["r0"]
+    tok_t = torch.randint(3, 60, (2, 24), dtype=torch.int32)
+    msk_t = torch.ones((2, 24), dtype=torch.float32)
+    eg_t = data_mod.compute_engram_ids_v500(tok_t, vocab_mod=cfg_sm.engram_prime_mod, n_heads=4).to(torch.int32)
+    r0_m.fuse_repconv_inplace()
+    assert bool(r0_m.rep1.fused and r0_m.rep2.fused)
+    with torch.no_grad():
+        o_fused = r0_m(tok_t, msk_t, eg_t, return_full=True)
+    n_unf = int(r0_m.unfuse_repconv_for_distill_inplace())
+    assert n_unf == 2 and (not r0_m.rep1.fused) and (not r0_m.rep2.fused), f"[ARB-2] unfuse failed: {n_unf}"
+    with torch.no_grad():
+        o_unfused = r0_m(tok_t, msk_t, eg_t, return_full=True)
+    unf_diff = max(float((a.float() - b.float()).abs().max().item()) for a, b in zip(o_fused, o_unfused))
+    assert unf_diff < 1e-5, f"[ARB-2] unfuse parity jump too high: {unf_diff}"
+    r0_m.train()
+    r0_m.zero_grad(set_to_none=True)
+    loss_u = r0_m(tok_t, msk_t, eg_t, return_full=True)[0].sum()
+    loss_u.backward()
+    for br_nm in ("dw_main", "dw_k3", "dw_k5_d1", "dw_k5_d2", "dw_k5_d4"):
+        g_w = getattr(r0_m.rep1, br_nm).weight.grad
+        assert g_w is not None and float(g_w.abs().max().item()) > 0.0, f"[ARB-2] dead grad on {br_nm}"
+    assert r0_m.rep1.id_scale.grad is not None and float(r0_m.rep1.id_scale.grad.abs().max().item()) > 0.0
+    r0_m.eval()
+    r0_m.fuse_repconv_inplace()
+
+    # 3. [ARB-3] Legacy-Peak-only tok_side[:, 8:20] guard + RESET_OMNI_LORA default on warm-start
+    assert 'any(k.startswith("b1_text.ai_holo.") for k in unexpected_l)' in tr_txt, "[ARB-3] legacy Peak detector missing!"
+    assert 'RESET_TOK_SIDE_8_19="1"' not in sh_txt, "[ARB-3] .sh still auto-forces RESET_TOK_SIDE_8_19=1!"
+    assert 'RESET_OMNI_LORA="1"' in sh_txt, "[ARB-3] .sh missing WARM_START RESET_OMNI_LORA=1 default!"
+
+    # 4. [ARB-4] Unified L<=1024 focal helper parity (train === eval) & _apply_focal_blend parity
+    assert float(tr_mod._tr_apply_focal_blend_v500(1.0, 4.5, 320, 2.5, {"enabled": True, "blend_w": 0.45, "z_gate_margin": 0.65}) or 0.0) == float(
+        ev_mod._apply_focal_blend_v500(1.0, 4.5, 320, 2.5, {"enabled": True, "blend_w": 0.45, "z_gate_margin": 0.65}) or 0.0
+    ), "[ARB-4] focal blend train vs eval mismatch!"
+    assert tr_mod._tr_select_focal_window_v500("A" * 120 + "B" * 160 + "C" * 120, win_c=160, r0_peak_rel=0.5) == ev_mod._select_focal_window_v500(
+        "A" * 120 + "B" * 160 + "C" * 120, win_c=160, r0_peak_rel=0.5
+    ), "[ARB-4] focal window train vs eval mismatch!"
+
+    # 5. [ARB-5] Real grad_accum + eval_mode_qat + aux heads kept alive + 5 restored losses finite
+    assert "eval_mode_qat=True" in tr_txt and "for ga_i in range(m1_grad_accum):" in tr_txt, "[ARB-5] missing eval-QAT or grad_accum!"
+    z_emb = torch.randn((10, 128), dtype=torch.float32, requires_grad=True)
+    e_tgt = torch.randn((10, 128), dtype=torch.float32)
+    lg_g, lg_r = tr_mod._gram_and_resim_loss_v500(z_emb, e_tgt, torch.ones(10))
+    lg_rld = tr_mod._rld_multiclass_kd_v500(torch.randn((10, 8), requires_grad=True), torch.randn((10, 8)), torch.arange(10) % 7, torch.ones(10))
+    lg_con = tr_mod._detective_multilevel_contrastive_v500(z_emb, torch.arange(10) % 6, (torch.arange(10) % 2))
+    lg_hsic = tr_mod._unbiased_hsic_linear_v500(torch.randn((10, 64), requires_grad=True), torch.randn((10, 64), requires_grad=True))
+    assert all(bool(torch.isfinite(x).item()) for x in (lg_g, lg_r, lg_rld, lg_con, lg_hsic)), "Restored v3.2.0 aux losses non-finite!"
+    pq = tr_mod.PromoHardNegQueueV500(cap=16)
+    pq.push(torch.tensor([-2.0, -1.0, 0.5]), torch.tensor([1.0, 1.0, 0.0]))
+    assert pq.get_bank(torch.device("cpu")) is not None and int(pq.get_bank(torch.device("cpu")).numel()) == 2
+
+    # 6. [ARB-6] Hardened r0_routing tokens + [ARB-7] Promo asymmetric 2-Zone [-1.50, 3.50] + anchor sync
+    assert "deep_pos_recall_cal_fit" in tr_txt and "max(0.65, 1.0 * iqr_b10)" in tr_txt, "[ARB-6] r0_routing hardening missing!"
+    rng_pr = np.random.default_rng(20260760)
+    z_pr_s = np.concatenate([rng_pr.normal(-2.5, 0.9, 200), rng_pr.normal(1.2, 0.8, 40)])
+    y_pr_s = np.concatenate([np.zeros(200), np.ones(40)])
+    cal_pr = tr_mod.fit_promo_calibrator_v500(z_pr_s, y_pr_s)
+    assert cal_pr.get("submode") == "v230_asym_2zone_monotonic" and len(cal_pr["lut_z"]) == 128
+    z_thr_pr = float(cal_pr["params"]["z_thr"])
+    assert -1.50 <= z_thr_pr <= 3.50, f"[ARB-7] Promo z_thr out of bounds: {z_thr_pr}"
+    assert "set_threshold_anchor(z_thr_pr_anchor, z_is_centered_3c=False)" in tr_txt, "[ARB-7] Promo Meta anchor sync missing!"
+
+    # 7. 8T bridge contract (`cb6` vetoed, `w_pr_zen == 0.0`, `train_soft_mult == 1.25`, `w_i[zenith] <= 0.28`, `0` NaN on synthetic 4T+8T mix!)
+    specs_8t = getattr(tr_mod, "_EIGHT_TEACHER_SPECS_V500", ())
+    assert len(specs_8t) == 8, f"Expected 8 teachers, got {len(specs_8t)}"
+    zen_sp = [s for s in specs_8t if s["name"] == "zenith"][0]
+    assert float(zen_sp["w_pr"]) == 0.0 and float(zen_sp["train_soft_mult"]) == 1.25
+    assert not any("cb6" in str(s["name"]).lower() or "crossbasin" in str(s["filename"]).lower() for s in specs_8t)
+    with tempfile.TemporaryDirectory(prefix="v500_g76_8t_") as td_8t:
+        td_p = Path(td_8t)
+        tr_recs = [{"text": f"测试评论样本编号_{i:03d}_这是纯AI或者人类文本", "y_ai": float(i % 2), "y_pr": float((i % 5) == 0), "has_ai": 1.0, "has_pr": 1.0} for i in range(40)]
+        ca_recs = [{"text": f"校准评论样本编号_{i:03d}_独立验证样本", "y_ai": float(i % 2), "y_pr": float((i % 4) == 0), "has_ai": 1.0, "has_pr": 1.0} for i in range(24)]
+        tr_shas = np.asarray([tr_mod._text_sha16_v500(r["text"]) for r in tr_recs])
+        ca_shas = np.asarray([tr_mod._text_sha16_v500(r["text"]) for r in ca_recs])
+        rng_8 = np.random.default_rng(76)
+        for sp_i in specs_8t:
+            is_v300 = str(sp_i["filename"]).startswith("v300_")
+            n_t = 24 if is_v300 else 40  # rows 24..39 are 4T-only (tests w_zenith <= 0.28 cap & gamma_4to8!)
+            sig_tr = np.where(np.arange(n_t) % 2 == 1, 2.0, -2.0) + rng_8.normal(0.0, 0.3, n_t)
+            sig_ca = np.where(np.arange(24) % 2 == 1, 2.0, -2.0) + rng_8.normal(0.0, 0.3, 24)
+            np.savez(
+                td_p / str(sp_i["filename"]),
+                sha16=tr_shas[:n_t],
+                logit_ai=sig_tr.astype(np.float32),
+                logit_pr=rng_8.normal(-1.0, 1.0, n_t).astype(np.float32),
+                logit_sub8=rng_8.normal(0.0, 1.0, (n_t, 8)).astype(np.float16),
+                emb128=rng_8.normal(0.0, 1.0, (n_t, 128)).astype(np.float16),
+                cal_sha16=ca_shas,
+                cal_logit_ai=sig_ca.astype(np.float32),
+                cal_logit_pr=rng_8.normal(-1.0, 1.0, 24).astype(np.float32),
+                cal_emb128=rng_8.normal(0.0, 1.0, (24, 128)).astype(np.float16),
+            )
+        br_8, aud_8 = tr_mod.load_eight_teacher_bridge_v500(td_p, tr_recs, ca_recs, cache_dir=td_p)
+        assert br_8 is not None and int(aud_8["n_teachers_loaded"]) == 8
+        assert float(aud_8["max_zenith_row_share"]) <= 0.280001, f"Zenith cap breached: {aud_8}"
+        for k_chk in ("t_ai_4t", "t_pr_4t", "t_sub8_logits", "t_emb128"):
+            assert bool(np.isfinite(br_8[k_chk]).all()), f"Non-finite in 8T bridge {k_chk}"
+        # [P0-1] Verify mixed dir + .zip teacher bridge loading works without silent 4T fallback!
+        d_v320 = td_p / "dir_v320"
+        d_v320.mkdir(exist_ok=True)
+        z_v300 = td_p / "v300_4t.zip"
+        with zipfile.ZipFile(str(z_v300), "w") as zf_8:
+            for sp_i in specs_8t:
+                fn_i = str(sp_i["filename"])
+                if fn_i.startswith("v300_"):
+                    zf_8.write(td_p / fn_i, arcname=fn_i)
+                else:
+                    shutil.copy2(td_p / fn_i, d_v320 / fn_i)
+        br_zip, aud_zip = tr_mod.load_eight_teacher_bridge_v500(f"{d_v320},{z_v300}", tr_recs, ca_recs, cache_dir=td_p / "zcache")
+        assert br_zip is not None and int(aud_zip["n_teachers_loaded"]) == 8, f"[P0-1] zip bridge drop: {aud_zip}"
+        # [P0-TRAIN-B] Verify 4T-only dir_v320 succeeds without crashing on pre-cap ext_w_ai < 0.70!
+        br_4t, aud_4t = tr_mod.load_eight_teacher_bridge_v500(d_v320, tr_recs, ca_recs, cache_dir=td_p / "c4t")
+        assert br_4t is not None and int(aud_4t["n_teachers_loaded"]) == 4 and float(aud_4t["max_zenith_row_share"]) <= 0.280001
+    # [P0-TRAIN-A] Verify mined masks propagate onto `ds_t_tr.teacher_bridge`
+    assert 'getattr(ds_tr_for_mine, "teacher_bridge", None)' in tr_txt
+
+    # 7b. [P0-3/P0-4] Plan-B .sh defaults & m2b OCR adapter 5112-row ZCA guard
+    assert 'M1_STEPS:-${STEPS:-5200}' in sh_txt and 'M1_QAT_STEPS:-800' in sh_txt and 'M1_LR:-${LR:-7.5e-5}' in sh_txt
+    assert 'R0_STEPS:-800' in sh_txt and 'SPECIALIST_STEPS:-1000' in sh_txt and 'EVAL_EVERY:-400' in sh_txt
+    assert 'int(cfg.cjk_vocab_end) - 8' in tr_txt and 'ref_vis_ad.zca_active.zero_()' in tr_txt
+
+    # 8. Zero-touch tensorleap/ + tensorleap_backbone.py check
+    import subprocess as _sp
+    gd_res = _sp.run(
+        ["git", "diff", "--name-only", "--", "tensorleap/", "meguviz_cac/tensorleap_backbone.py"],
+        cwd=str(PKG_DIR.parent), capture_output=True, text=True, check=False,
+    )
+    assert gd_res.stdout.strip() == "", f"Forbidden edit detected in tensorleap/: {gd_res.stdout.strip()}"
+
+    return {
+        "arb1_r2_ok": True,
+        "arb2_unfuse_diff": round(unf_diff, 8),
+        "arb3_guards_ok": True,
+        "arb4_focal_parity_ok": True,
+        "arb5_aux_losses_finite": True,
+        "arb6_r0_hardened": True,
+        "arb7_promo_z_thr": round(z_thr_pr, 5),
+        "bridge_8t_max_zen_w": float(aud_8["max_zenith_row_share"]),
+        "tensorleap_diff_zero": True,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="MeguvizCAC v5.0.0 Unified Preflight Audit Gate (G00-G75)")
+    ap = argparse.ArgumentParser(description="MeguvizCAC v5.0.0 Unified Preflight Audit Gate (G00-G76)")
     ap.add_argument("--with-l32", action="store_true", help="Run G56-L32-Full export, budget & rehydration audit")
     ap.add_argument("--allow-partial", action="store_true", help="Do not fail solely because Wave M0-3 files are absent")
     ap.add_argument("--max-fast-sec", type=float, default=5.0, help="Advisory/target fast-suite budget (seconds)")
@@ -1661,6 +1817,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     runner.run("G73_EVAL_AND_CACBENCH_LOCKS", _check_g73_eval_and_cacbench_locks)
     runner.run("G74_ZERO_DRIFT_OOF_AND_SH_PARITY", lambda: _check_g74_zero_drift_oof_and_sh_parity(data_mod))
     runner.run("G75_TRUE_PEAK_ZERO_REGRESSION_LOCKS", lambda: _check_g75_true_peak_zero_regression_locks(spec, model_mod, data_mod))
+    runner.run("G76_PLAN_B_BEAT_V320_AND_ARBITRATION_LOCKS", lambda: _check_g76_plan_b_beat_v320_and_arbitration_locks(spec, model_mod, data_mod))
 
     if args.with_l32:
         runner.run("G56_L32_FULL_EXPORT_REHYDRATE", lambda: _check_g56_full_export_and_rehydrate(spec, model_mod))

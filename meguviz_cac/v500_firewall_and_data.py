@@ -3576,7 +3576,7 @@ class _NativeCompactCharLMV500:
         *,
         max_chars: int = 256,
         nk_limits: Tuple[int, int, int] = (24000, 15000, 10000),
-        min_counts: Tuple[int, int, int] = (3, 3, 4),
+        min_counts: Tuple[int, int, int] = (6, 10, 16),
         batch_size: int = 16384,
         max_lr_rows: int = 50000,
         seed: int = 42,
@@ -3703,7 +3703,7 @@ class _NativeCompactCharLMV500:
             if len(uk) > nk_lim > 0:
                 p0 = (cnt[:, 0].astype(np.float64) + 0.5) / (tot_neg_f + 1.0)
                 p1 = (cnt[:, 1].astype(np.float64) + 0.5) / (tot_pos_f + 1.0)
-                score = tot.astype(np.float64) * (np.abs(np.log(p1 / p0)) + 0.15)
+                score = tot.astype(np.float64) * (1.0 + 0.15 * np.minimum(1.5, np.abs(np.log(p1 / p0))))
                 top_i = np.argpartition(score, -nk_lim)[-nk_lim:]
                 uk = uk[top_i]
                 cnt = cnt[top_i]
@@ -3781,7 +3781,7 @@ def rebuild_charlm_v500(
     cacbench_id_holdout: Optional[Sequence[Path | str] | str] = None,
     max_chars: int = 256,
     nk_limits: Tuple[int, int, int] = (24000, 15000, 10000),
-    min_counts: Tuple[int, int, int] = (3, 3, 4),
+    min_counts: Tuple[int, int, int] = (6, 10, 16),
     max_bytes: int = 1024 * 1024,
 ) -> Dict[str, Any]:
     """Rebuild high-capacity `charlm_v500.bin` strictly from 0/0/0 quarantined train-only texts."""
@@ -4648,14 +4648,31 @@ def splice_hah_text_v500(
     max_len: int = 512,
     tok: Any = None,
     min_ai_tokens: int = 16,
-) -> Tuple[str, int]:
-    """Build `L4`-safe `H-A-H` / `H-A` splice guaranteeing zero truncation of AI donor (`ai_tok >= min_ai_tokens`)."""
+    return_ai_span: bool = False,
+) -> Any:
+    """Build `L4`-safe `H-A-H` / `H-A` splice guaranteeing zero truncation of AI donor (`ai_tok >= min_ai_tokens`).
+
+    When `return_ai_span=False` (default, legacy-compatible), returns `(spliced_text, n_ai)`.
+    When `return_ai_span=True`, returns `(spliced_text, n_ai, ai_char_start, ai_char_end)` with exact
+    character offsets such that `spliced_text[ai_char_start:ai_char_end]` is the entire spliced AI span.
+    """
     budget = max(8, int(max_len) - 2)
     h1 = str(h1_text or "").strip()
     ai = str(ai_text or "").strip()
     h2 = str(h2_text or "").strip()
+
+    def _assemble(p_h1: str, p_ai: str, p_h2: str) -> Tuple[str, int, int]:
+        if p_h1:
+            s0 = len(p_h1) + 1
+            out_txt = f"{p_h1}\n{p_ai}\n{p_h2}" if p_h2 else f"{p_h1}\n{p_ai}"
+        else:
+            s0 = 0
+            out_txt = f"{p_ai}\n{p_h2}" if p_h2 else p_ai
+        return out_txt, s0, s0 + len(p_ai)
+
     if not ai:
-        return (f"{h1}\n{h2}".strip() if h2 else h1), 0
+        out_empty = f"{h1}\n{h2}".strip() if h2 else h1
+        return (out_empty, 0, 0, 0) if return_ai_span else (out_empty, 0)
 
     if tok is None:
         # Conservative char budget when tokenizer is unavailable
@@ -4665,9 +4682,11 @@ def splice_hah_text_v500(
         if h2:
             h1_c = h1[: min(len(h1), max(16, rem_c // 2))]
             h2_c = h2[: min(len(h2), max(16, rem_c - len(h1_c)))]
-            return f"{h1_c}\n{ai_c}\n{h2_c}", len(ai_c)
-        h1_c = h1[: min(len(h1), rem_c)]
-        return f"{h1_c}\n{ai_c}", len(ai_c)
+        else:
+            h1_c = h1[: min(len(h1), rem_c)]
+            h2_c = ""
+        spliced, ai_s0, ai_e0 = _assemble(h1_c, ai_c, h2_c)
+        return (spliced, len(ai_c), ai_s0, ai_e0) if return_ai_span else (spliced, len(ai_c))
 
     # Cap AI donor only if huge so it leaves room for prefix/suffix while keeping `>= min_ai_tokens`
     ai_tok_cap = max(int(min_ai_tokens), min(budget - 8, budget // 2))
@@ -4705,8 +4724,7 @@ def splice_hah_text_v500(
 
     h1_c = _fit_tok(h1, h1_lim)
     h2_c = _fit_tok(h2, h2_lim) if h2 else ""
-    parts = [p for p in (h1_c, ai_c, h2_c) if p]
-    spliced = "\n".join(parts)
+    spliced, ai_s0, ai_e0 = _assemble(h1_c, ai_c, h2_c)
 
     # Final exact total token check against `budget` (zero head+tail truncation -> 100% AI overlap!)
     while _count_tok_len_v500(spliced, tok) > budget and (len(h1_c) > 0 or len(h2_c) > 0):
@@ -4714,9 +4732,8 @@ def splice_hah_text_v500(
             h1_c = h1_c[: max(0, int(len(h1_c) * 0.75) - 2)].rstrip()
         elif len(h2_c) > 0:
             h2_c = h2_c[: max(0, int(len(h2_c) * 0.75) - 2)].rstrip()
-        parts = [p for p in (h1_c, ai_c, h2_c) if p]
-        spliced = "\n".join(parts)
-    return spliced, n_ai
+        spliced, ai_s0, ai_e0 = _assemble(h1_c, ai_c, h2_c)
+    return (spliced, n_ai, ai_s0, ai_e0) if return_ai_span else (spliced, n_ai)
 
 
 class TextCommentDatasetV500(torch.utils.data.Dataset):
@@ -4734,7 +4751,7 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         training: bool = False,
         seed: int = 500,
         enable_hah_splice: Optional[bool] = None,
-        hah_splice_p: float = 0.08,
+        hah_splice_p: float = 0.13,
         teacher_bridge: Optional[Mapping[str, np.ndarray]] = None,
         feature_cache: Optional[Mapping[str, Any]] = None,
     ) -> None:
@@ -4883,9 +4900,13 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
 
         did_splice = False
         spliced_ai = False
-        splice_ai_substr = ""
+        splice_ai_span: Optional[Tuple[int, int]] = None
+        raw_gold_spans = r.get("ai_char_spans")
+        has_gold_spans = bool(isinstance(raw_gold_spans, list) and len(raw_gold_spans) > 0)
+        is_gold_hybrid = bool(r.get("is_hybrid")) or has_gold_spans
 
-        # Optional `L4` online `H-A-H` / `H-H` splicing (100% `ai_token_overlap >= 16` inside 3-zone `max_len`!)
+        # Uniform 5-regime (`A / B-Mid / B-Long / B-XLong(380-465c) / H-H`) `L4` online splicing.
+        # Strictly guards gold `D2a` (`not is_hybrid and not ai_char_spans`) and preserves exact AI char spans!
         if (
             self.enable_hah_splice
             and self.hah_splice_p > 0.0
@@ -4894,67 +4915,92 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
             and raw_text_in
             and is_soft_t2 <= 0.5
             and has_pr <= 0.5
+            and (not is_gold_hybrid)
             and self._hu_pool
             and self._ai_pool
+            and float(rng.random()) < self.hah_splice_p
         ):
-            orig_len = len(raw_text_in)
             def _donor_text(rec_d: Mapping[str, Any]) -> str:
                 return str(rec_d.get("text") if rec_d.get("text") is not None else (rec_d.get("raw_text") or ""))
-            # Lowered >=150c splice prob 25.6% -> ~10.8% (min(0.16, p*1.35)) to stop starving clean long humans!
-            if orig_len >= 150 and float(rng.random()) < min(0.16, self.hah_splice_p * 1.35):
-                did_splice = True
-                if float(rng.random()) < 0.65:
-                    spliced_ai = True
-                    h1_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:280]
-                    h2_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:260]
-                    ai_s = ""
-                    min_ai_t = min(16, max(1, (L - 4) // 2))
-                    for _ in range(4):
-                        cand_ai = _donor_text(self.records[self._ai_pool[int(rng.integers(len(self._ai_pool)))]])
-                        ai_s = cand_ai
-                        if tok_obj is None or _count_tok_len_v500(cand_ai, tok_obj) >= min_ai_t:
-                            break
-                    raw_text_in, _n_ai_t = splice_hah_text_v500(h1_s, ai_s, h2_s, max_len=L, tok=tok_obj, min_ai_tokens=min_ai_t)
-                    splice_ai_substr = ai_s[: min(len(ai_s), 160)].strip()
-                else:
-                    h1_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:240]
-                    h2_s = _donor_text(self.records[self._hu_pool[int(rng.integers(len(self._hu_pool)))]])[:240]
-                    raw_text_in = f"{h1_s}\n{h2_s}"
-            elif 65 <= orig_len < 150 and float(rng.random()) < min(0.14, self.hah_splice_p * 1.25):
-                did_splice = True
-                if float(rng.random()) < 0.72:
-                    spliced_ai = True
-                    h1_s = _donor_text(self.records[self._hu_short_pool[int(rng.integers(len(self._hu_short_pool)))]])[:65]
-                    ai_s = ""
-                    min_ai_t = min(16, max(1, (L - 4) // 2))
-                    for _ in range(4):
-                        cand_ai = _donor_text(self.records[self._ai_pool[int(rng.integers(len(self._ai_pool)))]])
-                        ai_s = cand_ai
-                        if tok_obj is None or _count_tok_len_v500(cand_ai, tok_obj) >= min_ai_t:
-                            break
-                    raw_text_in, _n_ai_t = splice_hah_text_v500(h1_s, ai_s, "", max_len=L, tok=tok_obj, min_ai_tokens=min_ai_t)
-                    splice_ai_substr = ai_s[: min(len(ai_s), 160)].strip()
-                else:
-                    h1_s = _donor_text(self.records[self._hu_short_pool[int(rng.integers(len(self._hu_short_pool)))]])[:95]
-                    h2_s = _donor_text(self.records[self._hu_short_pool[int(rng.integers(len(self._hu_short_pool)))]])[:95]
-                    raw_text_in = f"{h1_s}\n{h2_s}"
-            if did_splice:
-                has_ai = 1.0
-                has_st = 0.0
-                is_q3 = 0.0
-                sample_w = 1.0
-                if spliced_ai:
-                    y_ai_i = 1
-                    y_ai_soft = 1.0
-                    y_ai_is_int = True
-                    y_sub8_i = 5
-                    is_hu_clean = 0.0
-                else:
-                    y_ai_i = 0
-                    y_ai_soft = 0.0
-                    y_ai_is_int = True
-                    y_sub8_i = 1
-                    is_hu_clean = 1.0
+
+            min_ai_t = min(16, max(1, (L - 4) // 2))
+
+            def _pick_ai_donor(max_chars: int) -> str:
+                ai_pick = ""
+                for _ in range(4):
+                    cand_ai = _donor_text(self.records[self._ai_pool[int(rng.integers(len(self._ai_pool)))]])[:max_chars]
+                    ai_pick = cand_ai
+                    if tok_obj is None or _count_tok_len_v500(cand_ai, tok_obj) >= min_ai_t:
+                        break
+                return ai_pick
+
+            did_splice = True
+            smode = float(rng.random())
+            if smode < 0.35:
+                # Regime A (35%): Short human opener + AI structured body (<=216c)
+                spliced_ai = True
+                h1_s = _donor_text(self.records[self._hu_short_pool[int(rng.integers(len(self._hu_short_pool)))]])[:65]
+                ai_s = _pick_ai_donor(150)
+                raw_text_in, _n_ai_t, ai_s0, ai_e0 = splice_hah_text_v500(
+                    h1_s, ai_s, "", max_len=L, tok=tok_obj, min_ai_tokens=min_ai_t, return_ai_span=True
+                )
+                if ai_e0 > ai_s0:
+                    splice_ai_span = (ai_s0, ai_e0)
+            elif smode < 0.55:
+                # Regime B-Mid (20%): Mid H-A-H seam (<=252c)
+                spliced_ai = True
+                h1_s = _donor_text(self.records[self._hu_pool[int(rng.integers(len(self._hu_pool)))]])[:70]
+                ai_s = _pick_ai_donor(110)
+                h2_s = _donor_text(self.records[self._hu_pool[int(rng.integers(len(self._hu_pool)))]])[:70]
+                raw_text_in, _n_ai_t, ai_s0, ai_e0 = splice_hah_text_v500(
+                    h1_s, ai_s, h2_s, max_len=L, tok=tok_obj, min_ai_tokens=min_ai_t, return_ai_span=True
+                )
+                if ai_e0 > ai_s0:
+                    splice_ai_span = (ai_s0, ai_e0)
+            elif smode < 0.70:
+                # Regime B-Long (15%): Balanced Long H-A-H (<=372c, 100% lossless in max_len=512)
+                spliced_ai = True
+                h1_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:120]
+                ai_s = _pick_ai_donor(130)
+                h2_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:120]
+                raw_text_in, _n_ai_t, ai_s0, ai_e0 = splice_hah_text_v500(
+                    h1_s, ai_s, h2_s, max_len=L, tok=tok_obj, min_ai_tokens=min_ai_t, return_ai_span=True
+                )
+                if ai_e0 > ai_s0:
+                    splice_ai_span = (ai_s0, ai_e0)
+            elif smode < 0.80:
+                # Regime B-XLong (10%): Extra-Long H-A-H (380-465c, 100% lossless in max_len=512)
+                spliced_ai = True
+                h1_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:145]
+                ai_s = _pick_ai_donor(175)
+                h2_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:145]
+                raw_text_in, _n_ai_t, ai_s0, ai_e0 = splice_hah_text_v500(
+                    h1_s, ai_s, h2_s, max_len=L, tok=tok_obj, min_ai_tokens=min_ai_t, return_ai_span=True
+                )
+                if ai_e0 > ai_s0:
+                    splice_ai_span = (ai_s0, ai_e0)
+            else:
+                # Regime H-H (20%): Long hard-human multi-segment placebo (<=380c, anti-changepoint FP!)
+                h1_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:190]
+                h2_s = _donor_text(self.records[self._hu_long_pool[int(rng.integers(len(self._hu_long_pool)))]])[:190]
+                raw_text_in = f"{h1_s}\n{h2_s}"
+
+            has_ai = 1.0
+            has_st = 0.0
+            is_q3 = 0.0
+            sample_w = 1.0
+            if spliced_ai:
+                y_ai_i = 1
+                y_ai_soft = 1.0
+                y_ai_is_int = True
+                y_sub8_i = 5
+                is_hu_clean = 0.0
+            else:
+                y_ai_i = 0
+                y_ai_soft = 0.0
+                y_ai_is_int = True
+                y_sub8_i = 1
+                is_hu_clean = 1.0
 
         sub_offs_enc: List[Tuple[int, int]] = []
         used_cache = False
@@ -4979,9 +5025,17 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                     if float(sp_v.sum()) > 0.5:
                         span_mask[:n_c] = torch.from_numpy(sp_v)
                         has_span_f = 1.0
-                if has_span_f <= 0.5 and has_ai > 0.5 and is_soft_t2 <= 0.5 and y_ai_i == 0:
-                    # Clean human rows provide negative span supervision in CSR cached path too (mirrors uncached!)
-                    has_span_f = 1.0
+                if has_span_f <= 0.5 and has_ai > 0.5 and is_soft_t2 <= 0.5:
+                    if y_ai_i == 0:
+                        # Clean human rows provide negative span supervision in CSR cached path too (mirrors uncached!)
+                        has_span_f = 1.0
+                    elif y_ai_i >= 1 and (not is_gold_hybrid) and n_c > 0:
+                        # Clean pure AI rows without `ai_char_spans`: mark content tokens (excl. CLS/SEP when n_c > 2) as 1.0!
+                        if n_c > 2:
+                            span_mask[1 : n_c - 1] = 1.0
+                        else:
+                            span_mask[:n_c] = 1.0
+                        has_span_f = 1.0
                 fc_ct = self.feature_cache.get("clean_texts")
                 clean_text = str(fc_ct[idx]) if (fc_ct is not None and idx < len(fc_ct)) else raw_text_in
                 used_cache = True
@@ -5013,19 +5067,40 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                 side = torch.zeros((L, 20), dtype=torch.float32)
                 clean_text = raw_text_in
 
-            # Project gold `ai_char_spans` (12,124 D2a rows) OR online HAH spliced AI span -> token `span_mask`!
+            # Project gold `ai_char_spans` (12,124 D2a rows) OR online HAH exact `(ai_char_start, ai_char_end)` -> `span_mask`!
             if sub_offs_enc:
                 char_spans: List[Tuple[int, int]] = []
-                if did_splice and spliced_ai and splice_ai_substr:
-                    c_ai, _ = canonicalize_text_v500(splice_ai_substr)
-                    if c_ai:
-                        probe = c_ai[: min(len(c_ai), 24)]
-                        p_hit = clean_text.find(probe)
-                        if p_hit >= 0:
-                            char_spans.append((p_hit, min(len(clean_text), p_hit + len(c_ai))))
-                elif (not did_splice) and isinstance(r.get("ai_char_spans"), list) and r.get("ai_char_spans"):
+                if did_splice and spliced_ai and splice_ai_span is not None:
+                    a_sp, b_sp = splice_ai_span
+                    if clean_text == raw_text_in:
+                        char_spans.append((a_sp, b_sp))
+                    else:
+                        c_pre, _ = canonicalize_text_v500(raw_text_in[:a_sp]) if a_sp > 0 else ("", None)
+                        c_ai, _ = canonicalize_text_v500(raw_text_in[a_sp:b_sp])
+                        if c_ai:
+                            hint_lo = max(0, len(c_pre) - 4)
+                            p_hit = clean_text.find(c_ai, hint_lo)
+                            if p_hit >= 0:
+                                char_spans.append((p_hit, min(len(clean_text), p_hit + len(c_ai))))
+                            else:
+                                probe = c_ai[: min(len(c_ai), 32)]
+                                p_hit = clean_text.find(probe, max(0, len(c_pre) - 8))
+                                if p_hit < 0:
+                                    p_hit = clean_text.find(probe)
+                                if p_hit >= 0:
+                                    end_est = min(len(clean_text), p_hit + len(c_ai))
+                                    if len(c_ai) > 24:
+                                        tail_p = c_ai[-24:]
+                                        t_hit = clean_text.find(tail_p, p_hit)
+                                        if t_hit >= p_hit:
+                                            end_est = min(len(clean_text), t_hit + len(tail_p))
+                                    char_spans.append((p_hit, end_est))
+                                else:
+                                    est_s = min(len(clean_text), len(c_pre) + (1 if c_pre else 0))
+                                    char_spans.append((est_s, min(len(clean_text), est_s + len(c_ai))))
+                elif (not did_splice) and has_gold_spans:
                     raw_len = len(raw_text_in)
-                    for sp in r["ai_char_spans"]:
+                    for sp in raw_gold_spans:
                         if isinstance(sp, (list, tuple)) and len(sp) >= 2:
                             try:
                                 a_sp, b_sp = int(sp[0]), int(sp[1])
@@ -5048,11 +5123,21 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                             n_pos_sp += 1
                     if n_pos_sp > 0:
                         has_span_f = 1.0
-                elif has_ai > 0.5 and is_soft_t2 <= 0.5 and y_ai_i == 0:
-                    # Clean human rows provide negative span supervision (all valid tokens = 0.0)
+
+            if has_span_f <= 0.5 and (not (did_splice and spliced_ai)) and has_ai > 0.5 and is_soft_t2 <= 0.5:
+                n_v = int(round(float(mask.sum().item())))
+                if y_ai_i == 0:
+                    # Clean human rows (incl. H-H placebos) provide negative span supervision (all valid tokens = 0.0)
+                    has_span_f = 1.0
+                elif y_ai_i >= 1 and (not is_gold_hybrid) and n_v > 0:
+                    # Clean pure AI rows without `ai_char_spans`: mark content tokens (excl. CLS/SEP when n_v > 2) as 1.0!
+                    if n_v > 2:
+                        span_mask[1 : n_v - 1] = 1.0
+                    else:
+                        span_mask[:n_v] = 1.0
                     has_span_f = 1.0
 
-        # Post-quarantine 4-Teacher bridge targets (zeroed automatically on online HAH-spliced rows!)
+        # Post-quarantine 4T/8T teacher bridge targets & mined flags (zeroed automatically on online HAH-spliced rows!)
         tb_ai = 0.0
         tb_pr = 0.0
         tb_var_ai = 0.0
@@ -5061,6 +5146,12 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
         tb_has_pr = 0.0
         tb_has_sub8 = 0.0
         tb_sub8 = torch.zeros((8,), dtype=torch.float32)
+        tb_sub8_logits = torch.zeros((8,), dtype=torch.float32)
+        tb_emb128 = torch.zeros((128,), dtype=torch.float32)
+        tb_has_emb128 = 0.0
+        tb_mined_ai_fp = 0.0
+        tb_mined_ai_fn = 0.0
+        tb_mined_pr_fp = 0.0
         if (not did_splice) and (self.teacher_bridge is not None):
             hb_arr = self.teacher_bridge.get("has_bridge_ai", self.teacher_bridge.get("has_bridge"))
             hb_pr_arr = self.teacher_bridge.get("has_bridge_pr", hb_arr)
@@ -5074,12 +5165,32 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                 tb_pr = float(self.teacher_bridge["t_pr_4t"][idx])
                 if "t_ev_var_pr" in self.teacher_bridge:
                     tb_var_pr = float(self.teacher_bridge["t_ev_var_pr"][idx])
+            hs8_arr = self.teacher_bridge.get("has_sub8_bridge")
             if tb_has > 0.5 or tb_has_pr > 0.5:
-                hs8_arr = self.teacher_bridge.get("has_sub8_bridge")
                 s8_arr = self.teacher_bridge.get("t_sub8_3oof")
                 if hs8_arr is not None and s8_arr is not None and idx < len(hs8_arr) and float(hs8_arr[idx]) > 0.5:
                     tb_has_sub8 = 1.0
                     tb_sub8 = torch.from_numpy(np.asarray(s8_arr[idx], dtype=np.float32).copy())
+            s8l_arr = self.teacher_bridge.get("t_sub8_logits")
+            if s8l_arr is not None and idx < len(s8l_arr):
+                if hs8_arr is None or (idx < len(hs8_arr) and float(hs8_arr[idx]) > 0.5):
+                    tb_sub8_logits = torch.from_numpy(np.asarray(s8l_arr[idx], dtype=np.float32).copy())
+                    if hs8_arr is not None and idx < len(hs8_arr) and float(hs8_arr[idx]) > 0.5:
+                        tb_has_sub8 = 1.0
+            e128_arr = self.teacher_bridge.get("t_emb128")
+            he128_arr = self.teacher_bridge.get("has_emb128")
+            if e128_arr is not None and he128_arr is not None and idx < len(e128_arr) and idx < len(he128_arr) and float(he128_arr[idx]) > 0.5:
+                tb_emb128 = torch.from_numpy(np.asarray(e128_arr[idx], dtype=np.float32).copy())
+                tb_has_emb128 = 1.0
+            mfp_ai = self.teacher_bridge.get("mined_ai_fp")
+            if mfp_ai is not None and idx < len(mfp_ai) and float(mfp_ai[idx]) > 0.5:
+                tb_mined_ai_fp = 1.0
+            mfn_ai = self.teacher_bridge.get("mined_ai_fn")
+            if mfn_ai is not None and idx < len(mfn_ai) and float(mfn_ai[idx]) > 0.5:
+                tb_mined_ai_fn = 1.0
+            mfp_pr = self.teacher_bridge.get("mined_pr_fp")
+            if mfp_pr is not None and idx < len(mfp_pr) and float(mfp_pr[idx]) > 0.5:
+                tb_mined_pr_fp = 1.0
 
         item: Dict[str, Any] = {
             "token_ids": ids,
@@ -5109,9 +5220,19 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
             "has_bridge": torch.tensor(tb_has, dtype=torch.float32),
             "has_bridge_pr": torch.tensor(tb_has_pr, dtype=torch.float32),
             "t_sub8_3oof": tb_sub8,
+            "t_sub8_logits": tb_sub8_logits,
             "has_sub8_bridge": torch.tensor(tb_has_sub8, dtype=torch.float32),
+            "t_emb128": tb_emb128,
+            "has_emb128": torch.tensor(tb_has_emb128, dtype=torch.float32),
+            "is_mined_ai_fp": torch.tensor(tb_mined_ai_fp, dtype=torch.float32),
+            "is_mined_ai_fn": torch.tensor(tb_mined_ai_fn, dtype=torch.float32),
+            "is_mined_pr_fp": torch.tensor(tb_mined_pr_fp, dtype=torch.float32),
+            "row_idx": torch.tensor(int(idx), dtype=torch.int64),
+            "did_splice": torch.tensor(1.0 if did_splice else 0.0, dtype=torch.float32),
             "is_soft_t2": torch.tensor(is_soft_t2, dtype=torch.float32),
+            "is_q2": torch.tensor(1.0 if (has_ai > 0.5 and y_ai_i > 0 and has_pr > 0.5 and y_pr_i > 0 and not did_splice) else 0.0, dtype=torch.float32),
             "is_q3": torch.tensor(is_q3, dtype=torch.float32),
+            "has_quoted_ai": torch.tensor(1.0 if (bool(r.get("has_quoted_ai")) and not did_splice) else 0.0, dtype=torch.float32),
             "is_hu_clean": torch.tensor(is_hu_clean, dtype=torch.float32),
             "y_sub8": torch.tensor(y_sub8_i, dtype=torch.int32),
             "cleanlab_w": torch.tensor(cleanlab_w, dtype=torch.float32),
@@ -6553,9 +6674,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--nk-order2", type=int, default=24000, help="Top-K retained 2-gram entries")
     ap.add_argument("--nk-order3", type=int, default=15000, help="Top-K retained 3-gram entries")
     ap.add_argument("--nk-order4", type=int, default=10000, help="Top-K retained 4-gram entries")
-    ap.add_argument("--min-count2", type=int, default=3, help="Minimum count for 2-gram retention")
-    ap.add_argument("--min-count3", type=int, default=3, help="Minimum count for 3-gram retention")
-    ap.add_argument("--min-count4", type=int, default=4, help="Minimum count for 4-gram retention")
+    ap.add_argument("--min-count2", type=int, default=6, help="Minimum count for 2-gram retention")
+    ap.add_argument("--min-count3", type=int, default=10, help="Minimum count for 3-gram retention")
+    ap.add_argument("--min-count4", type=int, default=16, help="Minimum count for 4-gram retention")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     if args.smoke_test:

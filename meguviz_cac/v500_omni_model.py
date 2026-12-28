@@ -815,6 +815,31 @@ class DilatedRepConv17V500(nn.Module):
         self.fused = True
         return 1
 
+    @torch.no_grad()
+    def unfuse_for_distill_inplace(self) -> int:
+        """Exact algebraic inverse of `fuse_inplace()` for warm-start R0 distillation ([ARB-2]).
+
+        Re-initializes all 4 dilated side convs (`1e-2 * Kaiming`) and `id_scale = 0.05`,
+        and subtracts their exact zero-padded `k=17` sum from `dw_main.weight` so step-0
+        forward output is preserved (`max_abs_diff < 1e-5`) while all 5 branches get live grads.
+        """
+        if not self.fused:
+            return 0
+        for br in (self.dw_k3, self.dw_k5_d1, self.dw_k5_d2, self.dw_k5_d4):
+            nn.init.kaiming_normal_(br.weight, nonlinearity="relu")
+            br.weight.mul_(1e-2)
+        self.id_scale.fill_(0.05)
+
+        w_main = self.dw_main.weight.detach().float().clone()
+        w_main[:, :, 7:10] = w_main[:, :, 7:10] - self.dw_k3.weight.detach().float()
+        w_main[:, :, 6:11] = w_main[:, :, 6:11] - self.dw_k5_d1.weight.detach().float()
+        w_main[:, :, 4:13:2] = w_main[:, :, 4:13:2] - self.dw_k5_d2.weight.detach().float()
+        w_main[:, :, 0:17:4] = w_main[:, :, 0:17:4] - self.dw_k5_d4.weight.detach().float()
+        w_main[:, :, 8] = w_main[:, :, 8] - self.id_scale.detach().float().view(self.channels, 1)
+        self.dw_main.weight.copy_(w_main.to(self.dw_main.weight.dtype))
+        self.fused = False
+        return 1
+
     def _load_from_state_dict(
         self,
         state_dict: Dict[str, Any],
@@ -925,6 +950,9 @@ class R0StarRepASPV500(nn.Module):
 
     def fuse_repconv_inplace(self) -> int:
         return int(self.rep1.fuse_inplace()) + int(self.rep2.fuse_inplace())
+
+    def unfuse_repconv_for_distill_inplace(self) -> int:
+        return int(self.rep1.unfuse_for_distill_inplace()) + int(self.rep2.unfuse_for_distill_inplace())
 
     def _star(
         self,
@@ -2060,6 +2088,9 @@ class PreLnMmBertBackboneV500(nn.Module):
             out["jepa_e2"] = jepa_e2
             out["z_pr_span"] = _canon_zero(z_span_pr)
             out["h_last_pool"] = h_last_pool
+            out["u_ai"] = u_ai
+            out["u_pr"] = u_pr
+            out["h_t1_pool"] = (all_toks[min(self.tier1_layers - 1, len(all_toks) - 1)] * m).sum(dim=1) / denom
         return out
 
 

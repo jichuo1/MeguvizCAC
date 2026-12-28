@@ -22,6 +22,9 @@ TEXT_CF_JSONL="${TEXT_CF_JSONL:-${TEXT_V320_DIR}/v320_cf_pairs_21k_clean.jsonl.g
 TEXT_META_JSONL="${TEXT_META_JSONL:-${TEXT_V320_DIR}/v320_meta_v25_train_unseen_clean.jsonl.gz}"
 TEACHER_CACHE_DIR="${TEACHER_CACHE_DIR:-${WORK_DIR}/teacher_cache_v500}"
 TEACHER_NPZ_DIR="${TEACHER_NPZ_DIR:-}"
+ZCA_REF_CKPT="${ZCA_REF_CKPT:-}"
+M3A_REF_CKPT="${M3A_REF_CKPT:-}"
+ZCA_ALIGN_RECEIPT="${ZCA_ALIGN_RECEIPT:-}"
 LARDO_PLAN="${LARDO_PLAN:-opt2_v500_z5}"
 OUT_BUNDLE_DIR="${OUT_BUNDLE_DIR:-${WORK_DIR}/release_v500}"
 DRIVE_RUN_DIR="${DRIVE_RUN_DIR:-/content/drive/MyDrive/MeguvizOmni_Data/v500_run}"
@@ -34,22 +37,30 @@ CACBENCH_ID_HOLDOUT="${CACBENCH_ID_HOLDOUT:-}"
 TEXT_TRAIN_VIDS="${TEXT_TRAIN_VIDS:-}"
 REF_BY_UP_JSON="${REF_BY_UP_JSON:-}"
 MAX_EVAL_ITEMS="${MAX_EVAL_ITEMS:-0}"
-EVAL_EVERY="${EVAL_EVERY:-500}"
+EVAL_BACKEND="${EVAL_BACKEND:-both}"
+EVAL_EVERY="${EVAL_EVERY:-400}"
 NUM_WORKERS="${NUM_WORKERS:-8}"
 BATCH_SIZE="${BATCH_SIZE:-128}"
 M1_BATCH_SIZE="${M1_BATCH_SIZE:-}"
 STEPS="${STEPS:-}"
-SPECIALIST_STEPS="${SPECIALIST_STEPS:-1200}"
+SPECIALIST_STEPS="${SPECIALIST_STEPS:-1000}"
 QAT_STEPS="${QAT_STEPS:-}"
 LR="${LR:-}"
 INIT_CKPT="${INIT_CKPT:-}"
 WARM_START="${WARM_START:-0}"
 RESET_TOK_SIDE_8_19="${RESET_TOK_SIDE_8_19:-0}"
-RESET_OMNI_LORA="${RESET_OMNI_LORA:-0}"
+RESET_OMNI_LORA="${RESET_OMNI_LORA:-}"
 M3A_FLOOR_SEL="${M3A_FLOOR_SEL:-0.0}"
 M3A_MAX_STEPS="${M3A_MAX_STEPS:-2200}"
+TEXT_ONLY_OOF="${TEXT_ONLY_OOF:-0}"
+OCR_ADAPTER_ONLY="${OCR_ADAPTER_ONLY:-0}"
+M2B_OCR_COS_THR="${M2B_OCR_COS_THR:-0.98}"
+M2B_OCR_STEPS="${M2B_OCR_STEPS:-150}"
 SKIP_STAGE0="${SKIP_STAGE0:-0}"
+SKIP_M1="${SKIP_M1:-0}"
+SKIP_R0="${SKIP_R0:-0}"
 SKIP_M2B="${SKIP_M2B:-0}"
+EXPLICIT_SKIP_M2B="${SKIP_M2B}"
 REBUILD_CHARLM="${REBUILD_CHARLM:-0}"
 RESUME="${RESUME:-0}"
 SENTINEL_DIR="${WORK_DIR}/sentinels"
@@ -156,7 +167,7 @@ sync_to_drive() {
   for f in "${SENTINEL_DIR}"/*.done; do
     [[ -f "${f}" ]] && atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/sentinels/$(basename "${f}")"
   done
-  for f in "${WORK_DIR}"/handoff_*.pt "${WORK_DIR}"/*_fp16_master.pt "${WORK_DIR}"/e_old_zca_basis.pt "${WORK_DIR}"/charlm_v500_rebuilt.bin "${WORK_DIR}"/calib_oof_v500.npz "${WORK_DIR}"/r0_routing.json "${WORK_DIR}"/sys2_gate.json "${WORK_DIR}"/oof_mgvz_sha256.txt "${WORK_DIR}"/handoff_meta.json "${WORK_DIR}"/RUN_COMPLETE.json; do
+  for f in "${WORK_DIR}"/handoff_*.pt "${WORK_DIR}"/*_fp16_master.pt "${WORK_DIR}"/e_old_zca_basis.pt "${WORK_DIR}"/zca_align_receipt.json "${WORK_DIR}"/charlm_v500_rebuilt.bin "${WORK_DIR}"/calib_oof_v500.npz "${WORK_DIR}"/r0_routing.json "${WORK_DIR}"/sys2_gate.json "${WORK_DIR}"/oof_mgvz_sha256.txt "${WORK_DIR}"/handoff_meta.json "${WORK_DIR}"/RUN_COMPLETE.json; do
     [[ -f "${f}" ]] && atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/$(basename "${f}")"
   done
   for f in "${OUT_BUNDLE_DIR}"/meguviz_cac_v500_bootable.zip "${OUT_BUNDLE_DIR}"/eval_v500_comprehensive.json "${OUT_BUNDLE_DIR}"/manifest_v500.json; do
@@ -174,7 +185,7 @@ restore_from_drive() {
     dst="${SENTINEL_DIR}/$(basename "${f}")"
     [[ -f "${dst}" ]] || atomic_copy_file "${f}" "${dst}"
   done
-  for f in "${DRIVE_RUN_DIR}"/handoff_*.pt "${DRIVE_RUN_DIR}"/*_fp16_master.pt "${DRIVE_RUN_DIR}"/e_old_zca_basis.pt "${DRIVE_RUN_DIR}"/charlm_v500_rebuilt.bin "${DRIVE_RUN_DIR}"/calib_oof_v500.npz "${DRIVE_RUN_DIR}"/r0_routing.json "${DRIVE_RUN_DIR}"/sys2_gate.json "${DRIVE_RUN_DIR}"/oof_mgvz_sha256.txt "${DRIVE_RUN_DIR}"/handoff_meta.json; do
+  for f in "${DRIVE_RUN_DIR}"/handoff_*.pt "${DRIVE_RUN_DIR}"/*_fp16_master.pt "${DRIVE_RUN_DIR}"/e_old_zca_basis.pt "${DRIVE_RUN_DIR}"/zca_align_receipt.json "${DRIVE_RUN_DIR}"/charlm_v500_rebuilt.bin "${DRIVE_RUN_DIR}"/calib_oof_v500.npz "${DRIVE_RUN_DIR}"/r0_routing.json "${DRIVE_RUN_DIR}"/sys2_gate.json "${DRIVE_RUN_DIR}"/oof_mgvz_sha256.txt "${DRIVE_RUN_DIR}"/handoff_meta.json; do
     [[ -f "${f}" ]] || continue
     dst="${WORK_DIR}/$(basename "${f}")"
     [[ -f "${dst}" ]] || atomic_copy_file "${f}" "${dst}"
@@ -216,16 +227,25 @@ while [[ $# -gt 0 ]]; do
     --qat-steps) QAT_STEPS="$2"; shift 2 ;;
     --lr) LR="$2"; shift 2 ;;
     --init-ckpt) INIT_CKPT="$2"; shift 2 ;;
+    --zca-ref-ckpt) ZCA_REF_CKPT="$2"; shift 2 ;;
+    --m3a-ref-ckpt) M3A_REF_CKPT="$2"; shift 2 ;;
+    --zca-align-receipt) ZCA_ALIGN_RECEIPT="$2"; shift 2 ;;
     --lardo-plan) LARDO_PLAN="$2"; shift 2 ;;
     --teacher-npz-dir) TEACHER_NPZ_DIR="$2"; shift 2 ;;
     --cacbench-id-holdout) CACBENCH_ID_HOLDOUT="$2"; shift 2 ;;
     --warm-start) WARM_START=1; shift ;;
     --reset-tok-side-8-19) RESET_TOK_SIDE_8_19=1; shift ;;
     --reset-omni-lora) RESET_OMNI_LORA=1; shift ;;
+    --no-reset-omni-lora) RESET_OMNI_LORA=0; shift ;;
     --m3a-floor-sel) M3A_FLOOR_SEL="$2"; shift 2 ;;
     --m3a-max-steps) M3A_MAX_STEPS="$2"; shift 2 ;;
+    --text-only-oof) TEXT_ONLY_OOF=1; shift ;;
+    --ocr-adapter-only) OCR_ADAPTER_ONLY=1; shift ;;
+    --m2b-ocr-cos-thr) M2B_OCR_COS_THR="$2"; shift 2 ;;
     --skip-stage0) SKIP_STAGE0=1; shift ;;
-    --skip-m2b) SKIP_M2B=1; shift ;;
+    --skip-m1) SKIP_M1=1; shift ;;
+    --skip-r0) SKIP_R0=1; shift ;;
+    --skip-m2b) SKIP_M2B=1; EXPLICIT_SKIP_M2B=1; shift ;;
     --rebuild-charlm) REBUILD_CHARLM=1; shift ;;
     --resume) RESUME=1; shift ;;
     --drive-run-dir) DRIVE_RUN_DIR="$2"; shift 2 ;;
@@ -270,16 +290,25 @@ Usage: scripts/run_v500_cloud_pipeline.sh [options]
   --qat-steps N             QAT step count override
   --lr RATE                 Learning rate override
   --init-ckpt FILE          Warm-start checkpoint (.zip/.mgvz/.pt) consumed strictly once
+  --zca-ref-ckpt FILE       Immutable ZCA reference checkpoint (e.g. tpv3 bootable ZIP)
+  --m3a-ref-ckpt FILE       Baseline checkpoint (e.g. tpv3 ZIP) for m3a cal_fit_v5 floor
+  --zca-align-receipt FILE  Optional path to zca_align_receipt.json for conditional m2b OCR
   --lardo-plan NAME         SSOT LARDO codec plan (default: opt2_v500_z5)
-  --teacher-npz-dir DIR     Directory of approved 4-Teacher NPZ bridges (cb6 vetoed)
+  --teacher-npz-dir CSV     Single dir or comma-separated dirs/zips of approved Teacher NPZ bridges (cb6 vetoed)
   --cacbench-id-holdout CSV Comma-separated ID-only CACBench v1/v2 pack_cert JSONs (0 text reads)
-  --warm-start              Enable Peak warm-start defaults (skip stage0/m2b, m2a/m3a polish)
-  --reset-tok-side-8-19     Zero tok_side_fc1[:, 8:20] on warm-start while keeping [:, :8]
-  --reset-omni-lora         Re-initialize Omni-LoRA adapters cleanly at m3a-omni start
+  --warm-start              Enable Peak warm-start defaults (skip stage0/m2b, default RESET_OMNI_LORA=1)
+  --reset-tok-side-8-19     Explicitly zero tok_side_fc1[:, 8:20] on warm-start (default: 0)
+  --reset-omni-lora         Re-initialize Omni-LoRA adapters cleanly at m3a-omni start (auto 1 on WARM_START=1)
+  --no-reset-omni-lora      Keep existing Omni-LoRA weights even when WARM_START=1
   --m3a-floor-sel FLOAT     cal_fit_v5 composite floor triggering m3a auto-extend
   --m3a-max-steps N         Max m3a-omni steps if auto-extend triggers (default: 2200)
+  --text-only-oof           Phase-A pure-text mode (skip shards/m2a..m4a; m3b --text-only-oof -> m4b -> text/ONNX/CACBench eval)
+  --ocr-adapter-only        Run m2b-vision strictly on OCR adapters (freeze QARepVgg stem/s1..s4)
+  --m2b-ocr-cos-thr FLOAT   Auto-trigger m2b --ocr-adapter-only if zca cos_after < thr (default: 0.98)
   --skip-stage0             Skip stage0-pretrain (auto-enabled on Peak --init-ckpt warm-start)
-  --skip-m2b                Skip m2b-vision (auto-enabled on Peak --init-ckpt warm-start)
+  --skip-m1                 Skip m1-text (e.g. Phase-B branching from Phase-A/handoff_r0-distill.pt)
+  --skip-r0                 Skip r0-distill (e.g. Phase-B branching from Phase-A/handoff_r0-distill.pt)
+  --skip-m2b                Explicitly skip m2b-vision (disables conditional OCR auto-trigger unless --ocr-adapter-only)
   --rebuild-charlm          Rebuild high-capacity charlm_v500.bin (~450 KB) from quarantined train
   --resume                  Resume stage from latest checkpoint
   --drive-run-dir DIR       Atomic Google Drive resume/sync directory
@@ -343,8 +372,12 @@ case "${GPU_SM}" in
     ;;
 esac
 
-if [[ "${DRY_RUN}" != "1" && "${SMOKE_ONLY}" != "1" && "${DISK_AVAIL_GIB}" -lt 150 ]]; then
-  die "Insufficient free disk (${DISK_AVAIL_GIB} GiB < 150 GiB required for sequential teacher rmtree)."
+MIN_DISK_GIB=150
+if [[ "${TEXT_ONLY_OOF}" == "1" ]]; then
+  MIN_DISK_GIB=40
+fi
+if [[ "${DRY_RUN}" != "1" && "${SMOKE_ONLY}" != "1" && "${DISK_AVAIL_GIB}" -lt "${MIN_DISK_GIB}" ]]; then
+  die "Insufficient free disk (${DISK_AVAIL_GIB} GiB < ${MIN_DISK_GIB} GiB required)."
 fi
 
 # Verify L18 offline guard: forbidden `kernels` package must not be present.
@@ -454,15 +487,20 @@ PY
 
   # Fail-fast offline asset & runtime dependency checks before full cloud run (#638 §4)
   if [[ "${DRY_RUN}" != "1" && "${SMOKE_ONLY}" != "1" ]]; then
-    for req_f in "${VOCAB_JSON}" "${SPLITS_JSON}" "${VIDEO_META_BACKFILL}" "${TEXT_TRAIN_JSONL}" "${TEXT_CAL_JSONL}"; do
+    for req_f in "${VOCAB_JSON}" "${SPLITS_JSON}" "${TEXT_TRAIN_JSONL}" "${TEXT_CAL_JSONL}"; do
       [[ -f "${req_f}" ]] || die "Missing required offline asset: ${req_f}"
     done
+    if [[ "${TEXT_ONLY_OOF}" != "1" ]]; then
+      [[ -f "${VIDEO_META_BACKFILL}" ]] || die "Missing required offline asset: ${VIDEO_META_BACKFILL}"
+    fi
     if [[ "${REBUILD_CHARLM}" != "1" ]]; then
       [[ -f "${CHARLM_BIN}" ]] || die "Missing required offline asset: ${CHARLM_BIN}"
     fi
-    command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg binary not found in PATH (needed for audio fallback)"
-    "${PYTHON_BIN}" -c "import PIL, av" >/dev/null 2>&1 || die "Missing required Python packages: Pillow (PIL) / PyAV (av)"
-    if [[ "${SKIP_TEACHERS}" != "1" ]]; then
+    if [[ "${TEXT_ONLY_OOF}" != "1" ]]; then
+      command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg binary not found in PATH (needed for audio fallback)"
+      "${PYTHON_BIN}" -c "import PIL, av" >/dev/null 2>&1 || die "Missing required Python packages: Pillow (PIL) / PyAV (av)"
+    fi
+    if [[ "${SKIP_TEACHERS}" != "1" && "${TEXT_ONLY_OOF}" != "1" ]]; then
       "${PYTHON_BIN}" -c "import rapidocr, vllm" >/dev/null 2>&1 || die "Missing teacher packages (rapidocr / vllm); set SKIP_TEACHERS=1 if pre-cached"
       if [[ -z "${FIRERED_ENCODER_MODULE}" ]]; then
         log "WARN: FIRERED_ENCODER_MODULE unset; relying on built-in fireredasr2 loader inside v500_teacher_factory"
@@ -477,8 +515,8 @@ PY
 # Pull & Verify 4-VPS v4.0.5 Tar Shards (95 tars expected)
 # ---------------------------------------------------------------------------
 pull_and_verify_v405_shards() {
-  if [[ "${SKIP_SHARD_PULL}" == "1" ]] || stage_done "v405_shards"; then
-    log "Skipping v4.0.5 shard pull (SKIP_SHARD_PULL=${SKIP_SHARD_PULL})"
+  if [[ "${SKIP_SHARD_PULL}" == "1" || "${TEXT_ONLY_OOF}" == "1" ]] || stage_done "v405_shards"; then
+    log "Skipping v4.0.5 shard pull (SKIP_SHARD_PULL=${SKIP_SHARD_PULL}, TEXT_ONLY_OOF=${TEXT_ONLY_OOF})"
     return 0
   fi
 
@@ -508,8 +546,8 @@ pull_and_verify_v405_shards() {
 # M2a 2-Venv Isolated Audio Teacher Extraction + M0/M3 Sequential Teachers
 # ---------------------------------------------------------------------------
 run_teachers() {
-  if [[ "${SKIP_TEACHERS}" == "1" ]]; then
-    log "Skipping teacher factory (SKIP_TEACHERS=1)"
+  if [[ "${SKIP_TEACHERS}" == "1" || "${TEXT_ONLY_OOF}" == "1" ]]; then
+    log "Skipping teacher factory (SKIP_TEACHERS=${SKIP_TEACHERS}, TEXT_ONLY_OOF=${TEXT_ONLY_OOF})"
     return 0
   fi
 
@@ -594,13 +632,17 @@ run_train_stage() {
   local stg_qat_steps="${4:-}"
   local stg_lr="${5:-}"
   local explicit_init="${6:-}"
-  if stage_done "train_${stg}"; then
+  local done_tag="train_${stg}"
+  if [[ "${TEXT_ONLY_OOF}" == "1" && ( "${stg}" == "m3b-sys2" || "${stg}" == "m4b-calib-meta" ) ]]; then
+    done_tag="train_${stg}_text_only"
+  fi
+  if stage_done "${done_tag}"; then
     # Consume global INIT_CKPT even when skipping a completed stage so resume NEVER wipes upstream handoff_*.pt!
     if [[ -z "${explicit_init}" && -n "${INIT_CKPT}" ]]; then
-      log "Clearing global INIT_CKPT on already-completed train_${stg}; downstream stages chain via handoff_*.pt"
+      log "Clearing global INIT_CKPT on already-completed ${done_tag}; downstream stages chain via handoff_*.pt"
       INIT_CKPT=""
     fi
-    log "Skipping already-completed train_${stg}"
+    log "Skipping already-completed ${done_tag}"
     return 0
   fi
   # Consume global INIT_CKPT STRICTLY ONCE on the first executed stage so downstream
@@ -615,6 +657,8 @@ run_train_stage() {
   if [[ "${stg}" == "m1-text" ]]; then
     if [[ -n "${M1_BATCH_SIZE}" ]]; then
       stg_bs="${M1_BATCH_SIZE}"
+    elif [[ "${GPU_MEM_MIB}" -ge 75000 ]]; then
+      stg_bs="256"
     elif [[ "${GPU_MEM_MIB}" -ge 38000 && "${BATCH_SIZE}" -lt 128 ]]; then
       # Keep micro_bs=128 default (with grad_accum=2 -> eff_bs=256) to stay OOM-safe across 4 concurrent L=512 graphs
       stg_bs="128"
@@ -626,11 +670,28 @@ run_train_stage() {
   if [[ -n "${CACBENCH_ID_HOLDOUT}" ]]; then
     extra_train_args+=(--cacbench-id-holdout "${CACBENCH_ID_HOLDOUT}")
   fi
+  if [[ -n "${ZCA_REF_CKPT}" && ( "${stg}" == "m1-text" || "${stg}" == "m2a-audio" || "${stg}" == "m2b-vision" ) ]]; then
+    if [[ "${DRY_RUN}" != "1" && ! -f "${ZCA_REF_CKPT}" ]]; then
+      die "ZCA_REF_CKPT not found: ${ZCA_REF_CKPT}"
+    fi
+    extra_train_args+=(--zca-ref-ckpt "${ZCA_REF_CKPT}")
+  fi
   if [[ "${stg}" == "m1-text" ]]; then
     extra_train_args+=(--specialist-steps "${SPECIALIST_STEPS}")
     if [[ -n "${TEACHER_NPZ_DIR}" ]]; then
-      if [[ "${DRY_RUN}" != "1" && ! -d "${TEACHER_NPZ_DIR}" ]]; then
-        die "TEACHER_NPZ_DIR not found: ${TEACHER_NPZ_DIR} (refusing silent 4-Teacher bridge drop!)"
+      if [[ "${DRY_RUN}" != "1" ]]; then
+        local -a _tdirs=()
+        local _td _td_trim _tdir_cnt=0
+        IFS=',' read -r -a _tdirs <<< "${TEACHER_NPZ_DIR}"
+        for _td in "${_tdirs[@]}"; do
+          _td_trim="$(printf '%s' "${_td}" | awk '{gsub(/^ +| +$/, "", $0); print}')"
+          [[ -n "${_td_trim}" ]] || continue
+          if [[ ! -d "${_td_trim}" && ! -f "${_td_trim}" ]]; then
+            die "TEACHER_NPZ_DIR entry not found: ${_td_trim} (from '${TEACHER_NPZ_DIR}'; refusing silent teacher bridge drop!)"
+          fi
+          _tdir_cnt=$((_tdir_cnt + 1))
+        done
+        [[ "${_tdir_cnt}" -gt 0 ]] || die "TEACHER_NPZ_DIR is empty after comma split: '${TEACHER_NPZ_DIR}'"
       fi
       extra_train_args+=(--teacher-npz-dir "${TEACHER_NPZ_DIR}")
     fi
@@ -638,13 +699,25 @@ run_train_stage() {
       extra_train_args+=(--reset-tok-side-8-19)
     fi
   fi
+  if [[ "${stg}" == "m2b-vision" && "${OCR_ADAPTER_ONLY}" == "1" ]]; then
+    extra_train_args+=(--ocr-adapter-only)
+  fi
   if [[ "${stg}" == "m3a-omni" ]]; then
     if [[ "${RESET_OMNI_LORA}" == "1" ]]; then
       extra_train_args+=(--reset-omni-lora)
     fi
-    if [[ "${M3A_FLOOR_SEL}" != "0" && "${M3A_FLOOR_SEL}" != "0.0" ]]; then
+    if [[ -n "${M3A_REF_CKPT}" ]]; then
+      if [[ "${DRY_RUN}" != "1" && ! -f "${M3A_REF_CKPT}" ]]; then
+        die "M3A_REF_CKPT not found: ${M3A_REF_CKPT}"
+      fi
+      extra_train_args+=(--m3a-ref-ckpt "${M3A_REF_CKPT}")
+    fi
+    if [[ -n "${M3A_REF_CKPT}" || ( "${M3A_FLOOR_SEL}" != "0" && "${M3A_FLOOR_SEL}" != "0.0" ) ]]; then
       extra_train_args+=(--m3a-floor-sel "${M3A_FLOOR_SEL}" --m3a-max-steps "${M3A_MAX_STEPS}")
     fi
+  fi
+  if [[ "${stg}" == "m3b-sys2" && "${TEXT_ONLY_OOF}" == "1" ]]; then
+    extra_train_args+=(--text-only-oof)
   fi
   if [[ "${WARM_START}" == "1" ]]; then
     extra_train_args+=(--warm-start)
@@ -699,21 +772,30 @@ run_train_stage() {
     log "Global INIT_CKPT consumed by ${stg}; downstream stages will chain via handoff_*.pt"
     INIT_CKPT=""
   fi
-  clean_shm_stage "train_${stg}"
-  mark_done "train_${stg}"
+  clean_shm_stage "${done_tag}"
+  mark_done "${done_tag}"
 }
 
 # ---------------------------------------------------------------------------
 # Final Comprehensive Release Evaluation (FP32, Atomic /tmp/cacbench_ro)
 # ---------------------------------------------------------------------------
 run_final_eval() {
-  if stage_done "eval_final"; then
-    log "Skipping already-completed eval_final"
+  local eval_tag="eval_final"
+  if [[ "${TEXT_ONLY_OOF}" == "1" ]]; then
+    eval_tag="eval_final_text_only"
+  fi
+  if stage_done "${eval_tag}"; then
+    log "Skipping already-completed ${eval_tag}"
     return 0
   fi
   local zip_path="${OUT_BUNDLE_DIR}/meguviz_cac_v500_bootable.zip"
   local out_json="${OUT_BUNDLE_DIR}/eval_v500_comprehensive.json"
   local -a extra_args=()
+  if [[ "${TEXT_ONLY_OOF}" != "1" ]]; then
+    extra_args+=(--video-shards-dir "${SHARDS_DIR}" --video-splits-json "${SPLITS_JSON}")
+  else
+    log "Phase-A pure-text eval (TEXT_ONLY_OOF=1): omitting --video-shards-dir (certifying 18-file ZIP, 6/6 ONNX, cal_cert, dual CACBench v1+v2)"
+  fi
   [[ -n "${CAL_CERT_JSON}" ]] && extra_args+=(--cal-cert "${CAL_CERT_JSON}")
   [[ -n "${TEXT_CAL_JSONL}" && -f "${TEXT_CAL_JSONL}" ]] && extra_args+=(--text-cal-jsonl "${TEXT_CAL_JSONL}")
   [[ -f "${VIDEO_META_BACKFILL}" ]] && extra_args+=(--video-meta-backfill "${VIDEO_META_BACKFILL}")
@@ -735,13 +817,11 @@ run_final_eval() {
   # bili_zero_unk_wp_v500_12k.json & charlm_v500.bin actually packed inside the bootable ZIP!
   run_cmd env NVIDIA_TF32_OVERRIDE=0 "${PYTHON_BIN}" -m meguviz_cac.eval_v500_comprehensive \
     --zip-path "${zip_path}" \
-    --video-shards-dir "${SHARDS_DIR}" \
-    --video-splits-json "${SPLITS_JSON}" \
     --max-eval-items "${MAX_EVAL_ITEMS}" \
-    --backend both \
+    --backend "${EVAL_BACKEND}" \
     --out-json "${out_json}" \
     ${extra_args[@]+"${extra_args[@]}"}
-  mark_done "eval_final"
+  mark_done "${eval_tag}"
 }
 
 write_completion_receipt() {
@@ -802,16 +882,17 @@ fi
 pull_and_verify_v405_shards
 run_teachers
 
-# Auto-enable True-Peak warm-start guards when --init-ckpt or --warm-start is active
+# Auto-enable Plan-B warm-start guards when --init-ckpt or --warm-start is active ([ARB-3] & #790):
+# - Never auto-force RESET_TOK_SIDE_8_19 on INIT_CKPT (tpv3 tok_side_fc1[:, 8:20] is already trained; stays default 0)
+# - Default RESET_OMNI_LORA=1 on WARM_START=1 so m3a-omni starts from clean lora_b=0 (unless explicitly overridden)
 if [[ -n "${INIT_CKPT}" || "${WARM_START}" == "1" ]]; then
   WARM_START="1"
   [[ "${SKIP_STAGE0}" == "0" ]] && SKIP_STAGE0="1"
   [[ "${SKIP_M2B}" == "0" ]] && SKIP_M2B="1"
-  if [[ -n "${INIT_CKPT}" ]]; then
-    RESET_TOK_SIDE_8_19="1"
-  fi
-  log "Peak warm-start active (init='${INIT_CKPT}'): WARM_START=1 SKIP_STAGE0=${SKIP_STAGE0} SKIP_M2B=${SKIP_M2B} RESET_TOK_SIDE_8_19=${RESET_TOK_SIDE_8_19} LARDO_PLAN=${LARDO_PLAN}"
+  [[ -z "${RESET_OMNI_LORA}" ]] && RESET_OMNI_LORA="1"
+  log "Plan-B warm-start active (init='${INIT_CKPT}'): WARM_START=1 SKIP_STAGE0=${SKIP_STAGE0} SKIP_M2B=${SKIP_M2B} RESET_TOK_SIDE_8_19=${RESET_TOK_SIDE_8_19} RESET_OMNI_LORA=${RESET_OMNI_LORA} TEXT_ONLY_OOF=${TEXT_ONLY_OOF} LARDO_PLAN=${LARDO_PLAN}"
 fi
+[[ -z "${RESET_OMNI_LORA}" ]] && RESET_OMNI_LORA="0"
 
 # Optional remote rebuild of high-capacity charlm_v500.bin (~490 KB < 1024 KiB) strictly from quarantined train corpus
 if [[ "${REBUILD_CHARLM}" == "1" ]]; then
@@ -854,16 +935,61 @@ if [[ "${SKIP_STAGE0}" != "1" ]]; then
 else
   log "Skipping stage0-pretrain (SKIP_STAGE0=1; warm-starting directly into m1-text)"
 fi
-run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-3200}}" "${M1_QAT_STEPS:-600}" "${M1_LR:-${LR}}" "${M1_INIT_CKPT:-}"
-run_train_stage "r0-distill" "1" "${R0_STEPS:-600}" "" "${R0_LR:-}" "${R0_INIT_CKPT:-}"
-run_train_stage "m2a-audio" "1" "${M2A_STEPS:-${m2a_def_steps}}" "" "${M2A_LR:-}" "${M2A_INIT_CKPT:-}"
-if [[ "${SKIP_M2B}" != "1" ]]; then
-  run_train_stage "m2b-vision" "1" "${M2B_STEPS:-}" "" "${M2B_LR:-}" "${M2B_INIT_CKPT:-}"
+if [[ "${SKIP_M1}" != "1" ]]; then
+  run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-5200}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-7.5e-5}}" "${M1_INIT_CKPT:-}"
 else
-  log "Skipping m2b-vision (SKIP_M2B=1; preserving Peak IEEE-FP32 folded QARepVgg, avoiding iREPA dead-grad)"
+  log "Skipping m1-text (SKIP_M1=1)"
 fi
-run_train_stage "m3a-omni" "1" "${M3A_STEPS:-${m3a_def_steps}}" "" "${M3A_LR:-}" "${M3A_INIT_CKPT:-}"
-run_train_stage "m4a-lardo-qat" "1" "${M4A_STEPS:-}" "${M4A_QAT_STEPS:-${QAT_STEPS:-400}}" "${M4A_LR:-}" "${M4A_INIT_CKPT:-}"
+if [[ "${SKIP_R0}" != "1" ]]; then
+  run_train_stage "r0-distill" "1" "${R0_STEPS:-800}" "" "${R0_LR:-}" "${R0_INIT_CKPT:-}"
+else
+  log "Skipping r0-distill (SKIP_R0=1)"
+fi
+if [[ "${TEXT_ONLY_OOF}" != "1" ]]; then
+  run_train_stage "m2a-audio" "1" "${M2A_STEPS:-${m2a_def_steps}}" "" "${M2A_LR:-}" "${M2A_INIT_CKPT:-}"
+  # Conditional m2b-vision (#790):
+  # - Explicit --ocr-adapter-only always runs m2b-vision --ocr-adapter-only (freezing QARepVgg stem/s1..s4)
+  # - On warm-start (auto SKIP_M2B=1, unless explicit --skip-m2b), inspect zca_align_receipt.json:
+  #   if procrustes_mean_cos_after < M2B_OCR_COS_THR (0.98), auto-trigger m2b --ocr-adapter-only (150st)
+  run_m2b_ocr_auto="0"
+  if [[ "${OCR_ADAPTER_ONLY}" != "1" && "${SKIP_M2B}" == "1" && "${EXPLICIT_SKIP_M2B}" != "1" ]]; then
+    zca_rcpt="${ZCA_ALIGN_RECEIPT:-${WORK_DIR}/zca_align_receipt.json}"
+    if [[ "${DRY_RUN}" != "1" && -f "${zca_rcpt}" ]]; then
+      zca_check_out="$("${PYTHON_BIN}" - "${zca_rcpt}" "${M2B_OCR_COS_THR}" <<'PY'
+import json, sys
+p, thr = sys.argv[1], float(sys.argv[2])
+try:
+    d = json.loads(open(p, encoding="utf-8").read())
+    cos = float(d.get("procrustes_mean_cos_after", d.get("cos_after", 1.0)))
+    print(f"{'1' if cos < thr else '0'} {cos:.6f}")
+except Exception:
+    print("0 1.000000")
+PY
+)"
+      run_m2b_ocr_auto="$(printf '%s' "${zca_check_out}" | awk '{print $1}')"
+      zca_cos_val="$(printf '%s' "${zca_check_out}" | awk '{print $2}')"
+      if [[ "${run_m2b_ocr_auto}" == "1" ]]; then
+        log "ZCA receipt (${zca_rcpt}) procrustes_mean_cos_after=${zca_cos_val} < ${M2B_OCR_COS_THR}; auto-triggering m2b-vision --ocr-adapter-only"
+      else
+        log "ZCA receipt (${zca_rcpt}) procrustes_mean_cos_after=${zca_cos_val} >= ${M2B_OCR_COS_THR}; skipping m2b-vision OCR adapt"
+      fi
+    fi
+  fi
+  if [[ "${OCR_ADAPTER_ONLY}" == "1" || "${run_m2b_ocr_auto}" == "1" ]]; then
+    prev_ocr_flag="${OCR_ADAPTER_ONLY}"
+    OCR_ADAPTER_ONLY="1"
+    run_train_stage "m2b-vision" "1" "${M2B_STEPS:-${M2B_OCR_STEPS}}" "" "${M2B_LR:-}" "${M2B_INIT_CKPT:-}"
+    OCR_ADAPTER_ONLY="${prev_ocr_flag}"
+  elif [[ "${SKIP_M2B}" != "1" ]]; then
+    run_train_stage "m2b-vision" "1" "${M2B_STEPS:-}" "" "${M2B_LR:-}" "${M2B_INIT_CKPT:-}"
+  else
+    log "Skipping m2b-vision (SKIP_M2B=1; preserving Peak IEEE-FP32 folded QARepVgg, avoiding iREPA dead-grad)"
+  fi
+  run_train_stage "m3a-omni" "1" "${M3A_STEPS:-${m3a_def_steps}}" "" "${M3A_LR:-}" "${M3A_INIT_CKPT:-}"
+  run_train_stage "m4a-lardo-qat" "1" "${M4A_STEPS:-}" "${M4A_QAT_STEPS:-${QAT_STEPS:-400}}" "${M4A_LR:-}" "${M4A_INIT_CKPT:-}"
+else
+  log "Phase-A pure-text mode (TEXT_ONLY_OOF=1): skipping m2a-audio, m2b-vision, m3a-omni, m4a-lardo-qat"
+fi
 # Strict FP32 / TF32=0 for m3b-sys2 OOF cache & m4b BN-fold/calib/Meta/export CUDA==ONNX parity!
 run_train_stage "m3b-sys2" "0" "${M3B_STEPS:-}" "" "${M3B_LR:-}" "${M3B_INIT_CKPT:-}"
 run_train_stage "m4b-calib-meta" "0" "" "" "" "${M4B_INIT_CKPT:-}"

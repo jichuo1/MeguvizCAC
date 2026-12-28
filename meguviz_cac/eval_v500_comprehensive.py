@@ -430,6 +430,193 @@ def _apply_ebah_np(
     return np.asarray(z_deep, dtype=np.float64)
 
 
+def _tokenize_with_byte_fallback_offsets_v500(tok_o: Any, clean_text: str) -> Tuple[List[int], List[Tuple[int, int]]]:
+    """Match `_encode_head_tail_side20_v500` token IDs and char offsets (incl. UTF-8 byte fallback)."""
+    raw_ids, raw_offs = tok_o.encode_with_offsets(clean_text)
+    unk_id = getattr(tok_o, "unk_id", -1)
+    byte_off = getattr(tok_o, "byte_offset", None)
+    if byte_off is None or unk_id < 0:
+        return [int(x) for x in raw_ids], [(int(a), int(b)) for a, b in raw_offs]
+    out_ids: List[int] = []
+    out_offs: List[Tuple[int, int]] = []
+    for tid, (a, b) in zip(raw_ids, raw_offs):
+        ti = int(tid)
+        ai, bi = int(a), int(b)
+        if ti == int(unk_id) and 0 <= ai < bi <= len(clean_text):
+            raw_b = clean_text[ai:bi].encode("utf-8", errors="replace")
+            for bv in raw_b:
+                out_ids.append(int(byte_off) + int(bv))
+                out_offs.append((ai, bi))
+        else:
+            out_ids.append(ti)
+            out_offs.append((ai, bi))
+    return out_ids, out_offs
+
+
+def _map_span_ai_to_peak_rel_v500(
+    span_ai: np.ndarray,
+    mask_np: np.ndarray,
+    sub_offs_batch: Sequence[Optional[Tuple[int, List[Tuple[int, int]]]]],
+) -> np.ndarray:
+    """Map R0 `tok_span_ai` argmax indices back to true clean_text relative char position `[0.0, 1.0]`."""
+    bs_p = int(span_ai.shape[0])
+    out_p = np.full((bs_p,), float("nan"), dtype=np.float64)
+    for bi in range(bs_p):
+        vlen = int(np.sum(mask_np[bi] > 0.5))
+        if vlen < 2:
+            continue
+        pk_i = int(np.argmax(span_ai[bi, :vlen]))
+        meta = sub_offs_batch[bi] if bi < len(sub_offs_batch) else None
+        if meta is not None:
+            clen_i, sub_offs_i = meta
+            if clen_i > 0 and sub_offs_i:
+                ti_sub = max(0, min(len(sub_offs_i) - 1, pk_i - 1))
+                a_c, b_c = sub_offs_i[ti_sub]
+                out_p[bi] = min(1.0, max(0.0, float(0.5 * (float(a_c) + float(b_c))) / float(max(1, clen_i))))
+                continue
+        out_p[bi] = min(1.0, max(0.0, float(pk_i) / float(max(1, vlen - 1))))
+    return out_p
+
+
+def _select_3zone_or_head_tail_indices_v500(n_raw: int, budget: int) -> List[int]:
+    """Mirror `_encode_head_tail_side20_v500` foveated 3-zone (or head/tail) index selection."""
+    if n_raw <= budget:
+        return list(range(n_raw))
+    sel3_fn = getattr(_fw_data, "select_foveated_3zone_indices_v500", None)
+    if budget >= 16 and callable(sel3_fn):
+        h_n = max(1, int(round(budget * 224.0 / 510.0)))
+        m_n = max(1, int(round(budget * 160.0 / 510.0)))
+        t_n = max(1, budget - h_n - m_n)
+        return [int(j) for j in sel3_fn(n_raw, max_len=budget, head_len=h_n, mid_len=m_n, tail_len=t_n)]
+    h_n = (budget + 1) // 2
+    t_n = budget - h_n
+    return (list(range(h_n)) + list(range(n_raw - t_n, n_raw))) if t_n > 0 else list(range(h_n))
+
+
+def compute_r0_focal_peak_rel_v500(
+    clean_texts: Sequence[str],
+    *,
+    vocab_path: Optional[Union[str, Path]] = None,
+    max_len: int = 512,
+    r0_max_len: int = 1024,
+    min_chars: int = 260,
+    engram_prime_mod: int = 16381,
+    model_r0: Optional[nn.Module] = None,
+    sess_r0: Any = None,
+    r0_inp_names: Optional[Set[str]] = None,
+    device: Optional[torch.device] = None,
+    packed_peak_rel: Optional[np.ndarray] = None,
+    batch_size: int = 64,
+    return_stats: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, int]]:
+    """Unified [ARB-4] untruncated `L<=1024` R0 focal-peak scanner (CUDA === ONNX === m3b === cal_cert).
+
+    Reuses `packed_peak_rel` for comments fitting within `max_len - 2` tokens, and runs an
+    untruncated `L <= r0_max_len` R0 pass strictly on focal candidates (`len(ct) >= min_chars`
+    AND `n_raw > max_len - 2`, typically `<2%` of traffic) so late-inserted AI spans beyond
+    token 510 are never missed by 3-zone truncation.
+    """
+    n = len(clean_texts)
+    out = (
+        np.asarray(packed_peak_rel, dtype=np.float64).copy()
+        if (packed_peak_rel is not None and len(packed_peak_rel) == n)
+        else np.full((n,), float("nan"), dtype=np.float64)
+    )
+    if n == 0 or (model_r0 is None and sess_r0 is None):
+        return (out, 0) if return_stats else out
+    tok_fn = getattr(_fw_data, "_load_v500_tokenizer", None)
+    engram_fn = getattr(_fw_data, "compute_engram_ids_v500", None)
+    tok_o = tok_fn(vocab_path) if (callable(tok_fn) and vocab_path is not None) else None
+    if tok_o is None or not callable(engram_fn):
+        return (out, 0) if return_stats else out
+
+    # Respect static sequence length if an older non-dynamic ONNX R0 session is ever supplied.
+    eff_r0_max = int(r0_max_len)
+    inp_names = set(r0_inp_names) if r0_inp_names is not None else set()
+    if sess_r0 is not None:
+        inps_info = sess_r0.get_inputs()
+        if not inp_names:
+            inp_names = {i.name for i in inps_info}
+        for ii in inps_info:
+            if ii.name == "token_ids" and len(ii.shape) > 1 and isinstance(ii.shape[1], int) and ii.shape[1] > 0:
+                eff_r0_max = min(eff_r0_max, int(ii.shape[1]))
+    doc_budget = max(0, int(max_len) - 2)
+    r0_budget = max(0, eff_r0_max - 2)
+    if r0_budget <= doc_budget:
+        return (out, 0) if return_stats else out
+
+    pad_id = int(getattr(tok_o, "pad_id", 0))
+    bos_id = int(getattr(tok_o, "bos_id", 1))
+    eos_id = int(getattr(tok_o, "eos_id", 2))
+
+    cands: List[Tuple[int, int, List[int], List[Tuple[int, int]]]] = []
+    for i, raw_ct in enumerate(clean_texts):
+        ct = str(raw_ct or "")
+        clen = len(ct)
+        if clen < int(min_chars):
+            continue
+        t_ids_raw, t_offs_raw = _tokenize_with_byte_fallback_offsets_v500(tok_o, ct)
+        n_raw = len(t_ids_raw)
+        if n_raw <= doc_budget:
+            continue
+        k_idx = _select_3zone_or_head_tail_indices_v500(n_raw, r0_budget)
+        sub_ids = [t_ids_raw[j] for j in k_idx]
+        sub_offs = [t_offs_raw[j] for j in k_idx]
+        cands.append((i, clen, sub_ids, sub_offs))
+
+    if not cands:
+        return (out, 0) if return_stats else out
+
+    bs_step = max(1, int(batch_size))
+    ev_dev = device if device is not None else torch.device("cpu")
+    for st in range(0, len(cands), bs_step):
+        chunk = cands[st : st + bs_step]
+        max_l = max(len(x[2]) + 2 for x in chunk)
+        b_len = min(eff_r0_max, max(64, ((max_l + 63) // 64) * 64))
+        b_sz = len(chunk)
+        t_ids_t = torch.full((b_sz, b_len), pad_id, dtype=torch.int32)
+        t_msk_t = torch.zeros((b_sz, b_len), dtype=torch.float32)
+        sub_meta: List[Optional[Tuple[int, List[Tuple[int, int]]]]] = []
+        for bi, (_orig_i, clen_i, s_ids, s_offs) in enumerate(chunk):
+            seq = [bos_id] + s_ids[: b_len - 2] + [eos_id]
+            sl = len(seq)
+            t_ids_t[bi, :sl] = torch.tensor(seq, dtype=torch.int32)
+            t_msk_t[bi, :sl] = 1.0
+            sub_meta.append((clen_i, s_offs[: max(0, sl - 2)]))
+        eg_ids_t = engram_fn(t_ids_t, vocab_mod=int(engram_prime_mod)).to(dtype=torch.int32)
+
+        if sess_r0 is not None:
+            feeds: Dict[str, np.ndarray] = {
+                "token_ids": np.ascontiguousarray(t_ids_t.numpy(), dtype=np.int32),
+                "attn_mask": np.ascontiguousarray(t_msk_t.numpy(), dtype=np.float32),
+            }
+            if "eg_ids" in inp_names:
+                feeds["eg_ids"] = np.ascontiguousarray(eg_ids_t.numpy(), dtype=np.int32)
+            r0_o = sess_r0.run(None, feeds)
+            if len(r0_o) < 3:
+                break
+            span_np = np.asarray(r0_o[2], dtype=np.float64)
+        else:
+            assert model_r0 is not None
+            with torch.no_grad():
+                r0_o = model_r0(
+                    t_ids_t.to(ev_dev, dtype=torch.int32),
+                    t_msk_t.to(ev_dev, dtype=torch.float32),
+                    eg_ids_t.to(ev_dev, dtype=torch.int32),
+                    return_full=True,
+                )
+            if len(r0_o) < 3:
+                break
+            span_np = r0_o[2].detach().cpu().numpy().astype(np.float64)
+
+        pk_chunk = _map_span_ai_to_peak_rel_v500(span_np, t_msk_t.numpy(), sub_meta)
+        for bi, (orig_i, _cl, _si, _so) in enumerate(chunk):
+            if math.isfinite(float(pk_chunk[bi])):
+                out[orig_i] = float(pk_chunk[bi])
+
+    return (out, len(cands)) if return_stats else out
+
+
 def _select_focal_window_v500(clean_text: str, win_c: int = 160, r0_peak_rel: Optional[float] = None) -> str:
     """Native DAG-pure v500 focal window selector (R0 neural peak with center fallback, CUDA==ONNX)."""
     n = len(clean_text)
@@ -714,49 +901,27 @@ class V500DualBackendPredictor:
         r0_peak_rel = np.full((n,), float("nan"), dtype=np.float64)
 
         def _extract_peak_rel_np(span_ai: np.ndarray, mask_np: np.ndarray, start_idx: int) -> np.ndarray:
-            bs_p, l_p = span_ai.shape
-            out_p = np.full((bs_p,), float("nan"), dtype=np.float64)
+            bs_p = int(span_ai.shape[0])
             tok_fn = getattr(_fw_data, "_load_v500_tokenizer", None)
             tok_o = tok_fn(self.vocab_path) if (callable(tok_fn) and self.vocab_path) else None
             canon_fn = getattr(_fw_data, "canonicalize_text_v500", None)
-            sel3_fn = getattr(_fw_data, "select_foveated_3zone_indices_v500", None)
             budget = max(0, int(self.cfg.max_len) - 2)
+            sub_meta: List[Optional[Tuple[int, List[Tuple[int, int]]]]] = []
             for bi in range(bs_p):
-                vlen = int(np.sum(mask_np[bi] > 0.5))
-                if vlen < 2:
-                    continue
-                pk_i = int(np.argmax(span_ai[bi, :vlen]))
-                # Map packed 3-zone token index back to true clean_text character fraction when tokenizer offsets exist!
-                mapped = False
+                meta_i: Optional[Tuple[int, List[Tuple[int, int]]]] = None
                 if tok_o is not None and (start_idx + bi) < n:
                     try:
                         ct_i = str(canon_fn(texts[start_idx + bi])[0]) if callable(canon_fn) else str(texts[start_idx + bi] or "")
                         clen_i = len(ct_i)
                         if clen_i > 0:
-                            raw_ids_i, raw_offs_i = tok_o.encode_with_offsets(ct_i)
-                            n_raw = len(raw_offs_i)
-                            if n_raw > 0:
-                                if n_raw > budget and budget >= 16 and callable(sel3_fn):
-                                    h_n = max(1, int(round(budget * 224.0 / 510.0)))
-                                    m_n = max(1, int(round(budget * 160.0 / 510.0)))
-                                    t_n = max(1, budget - h_n - m_n)
-                                    k_idx = sel3_fn(n_raw, max_len=budget, head_len=h_n, mid_len=m_n, tail_len=t_n)
-                                    sub_offs_i = [raw_offs_i[j] for j in k_idx]
-                                elif n_raw > budget:
-                                    h_n = (budget + 1) // 2
-                                    t_n = budget - h_n
-                                    sub_offs_i = (raw_offs_i[:h_n] + raw_offs_i[-t_n:]) if t_n > 0 else raw_offs_i[:h_n]
-                                else:
-                                    sub_offs_i = raw_offs_i
-                                ti_sub = max(0, min(len(sub_offs_i) - 1, pk_i - 1))
-                                a_c, b_c = sub_offs_i[ti_sub]
-                                out_p[bi] = float(0.5 * (float(a_c) + float(b_c))) / float(max(1, clen_i))
-                                mapped = True
+                            raw_ids_i, raw_offs_i = _tokenize_with_byte_fallback_offsets_v500(tok_o, ct_i)
+                            if raw_offs_i:
+                                k_idx = _select_3zone_or_head_tail_indices_v500(len(raw_offs_i), budget)
+                                meta_i = (clen_i, [raw_offs_i[j] for j in k_idx])
                     except Exception:
-                        mapped = False
-                if not mapped:
-                    out_p[bi] = float(pk_i) / float(max(1, vlen - 1))
-            return out_p
+                        meta_i = None
+                sub_meta.append(meta_i)
+            return _map_span_ai_to_peak_rel_v500(span_ai, mask_np, sub_meta)
 
         if self.backend == "cuda":
             self.model_cpu.to(self.device).eval()
@@ -883,12 +1048,45 @@ class V500DualBackendPredictor:
         if bool(self.focal_cfg.get("enabled", False)):
             fr_min = int(self.focal_cfg.get("min_chars", 260))
             fr_win = int(self.focal_cfg.get("win_chars", 160))
+            fr_r0_max = int(self.focal_cfg.get("r0_max_len", 1024))
             canon_fn = getattr(_fw_data, "canonicalize_text_v500", None)
+            clean_texts = [str(canon_fn(raw_t)[0]) if callable(canon_fn) else str(raw_t or "") for raw_t in texts]
+            # [ARB-4] Unified untruncated L<=1024 R0 peak scan on comments exceeding max_len - 2 tokens.
+            has_r0_mod = bool(hasattr(self.model_cpu, "b0_r0") and "r0" in self.model_cpu.b0_r0)
+            if self.backend == "cuda" and has_r0_mod:
+                self.model_cpu.to(self.device).eval()
+                try:
+                    r0_peak_rel = compute_r0_focal_peak_rel_v500(
+                        clean_texts,
+                        vocab_path=self.vocab_path,
+                        max_len=self.cfg.max_len,
+                        r0_max_len=fr_r0_max,
+                        min_chars=fr_min,
+                        engram_prime_mod=self.cfg.engram_prime_mod,
+                        model_r0=self.model_cpu.b0_r0["r0"],
+                        device=self.device,
+                        packed_peak_rel=r0_peak_rel,
+                        batch_size=self.batch_size,
+                    )
+                finally:
+                    self.model_cpu.to("cpu")
+            elif self.backend == "onnx" and self.sess_r0 is not None:
+                r0_peak_rel = compute_r0_focal_peak_rel_v500(
+                    clean_texts,
+                    vocab_path=self.vocab_path,
+                    max_len=self.cfg.max_len,
+                    r0_max_len=fr_r0_max,
+                    min_chars=fr_min,
+                    engram_prime_mod=self.cfg.engram_prime_mod,
+                    sess_r0=self.sess_r0,
+                    r0_inp_names=self._r0_inp_names,
+                    packed_peak_rel=r0_peak_rel,
+                    batch_size=min(self.batch_size, 64),
+                )
             cand_idx: List[int] = []
             cand_txts: List[str] = []
             cand_lens: List[int] = []
-            for i, raw_t in enumerate(texts):
-                ct = str(canon_fn(raw_t)[0]) if callable(canon_fn) else str(raw_t or "")
+            for i, ct in enumerate(clean_texts):
                 if len(ct) >= fr_min:
                     pk_r = float(r0_peak_rel[i]) if math.isfinite(float(r0_peak_rel[i])) else None
                     ftxt = _select_focal_window_v500(ct, win_c=fr_win, r0_peak_rel=pk_r)
@@ -2341,10 +2539,11 @@ def _eval_text_cal_cert(
     ivap_lut: Optional[IvapLutF32] = None,
     meta_head: Optional[OmniMetaV500Head] = None,
     r0_routing: Optional[Mapping[str, Any]] = None,
+    long_focal_router: Optional[Mapping[str, Any]] = None,
     strict_cert_only: bool = True,
     max_items: int = 0,
 ) -> Dict[str, Any]:
-    """Run real pure-text evaluation strictly on cal_cert rows (base + Meta + dual-layer cal + L6 r0)."""
+    """Run real pure-text evaluation strictly on cal_cert rows (base + focal + Meta + dual-layer cal + L6 r0)."""
     allowed_roles = ("cert", 2, "2") if strict_cert_only else (None, "cert", 2, "2")
     cert_rows = [r for r in rows if r.get("cal_role") in allowed_roles]
     if max_items > 0:
@@ -2364,6 +2563,7 @@ def _eval_text_cal_cert(
     z_r0_ai_all: List[np.ndarray] = []
     z_r0_pr_all: List[np.ndarray] = []
     z_ai_full_all: List[np.ndarray] = []
+    r0_peak_rel_all: List[np.ndarray] = []
     y_ai_all: List[np.ndarray] = []
     has_ai_all: List[np.ndarray] = []
     y_pr_all: List[np.ndarray] = []
@@ -2371,6 +2571,8 @@ def _eval_text_cal_cert(
     is_q3_all: List[np.ndarray] = []
     raw_texts: List[str] = []
 
+    focal_cfg = long_focal_router if isinstance(long_focal_router, Mapping) else {}
+    focal_enabled = bool(focal_cfg.get("enabled", False))
     r0_active = bool(isinstance(r0_routing, Mapping) and r0_routing.get("active", False))
     r0_thr_ai = float(r0_routing.get("thr_ai", r0_routing.get("r0_thr_ai", -1e4))) if isinstance(r0_routing, Mapping) else -1e4
     r0_thr_pr = float(r0_routing.get("thr_pr", r0_routing.get("r0_thr_pr", -1e4))) if isinstance(r0_routing, Mapping) else -1e4
@@ -2381,6 +2583,9 @@ def _eval_text_cal_cert(
     loader = torch.utils.data.DataLoader(
         ds, batch_size=bs, shuffle=False, num_workers=n_w, collate_fn=collate_text_v500, pin_memory=(ev_dev.type == "cuda"),
     )
+    tok_fn_cert = getattr(_fw_data, "_load_v500_tokenizer", None)
+    tok_o_cert = tok_fn_cert(vocab_path) if (focal_enabled and callable(tok_fn_cert) and vocab_path is not None) else None
+    doc_budget_cert = max(0, int(cfg.max_len) - 2)
     model_cpu.to(ev_dev).eval()
     try:
         with torch.no_grad():
@@ -2393,12 +2598,34 @@ def _eval_text_cal_cert(
                 out = model_cpu.forward_text(t_ids, t_msk, eg_ids, ts20)
                 za_t = out["z_ai"].float()
                 zp_t = out["z_pr"].float()
+                rt = batch.get("raw_text", [])
+                rt_list = [str(x) for x in rt]
                 r0_o = model_cpu.b0_r0["r0"](t_ids, t_msk, eg_ids, return_full=True) if "r0" in model_cpu.b0_r0 else None  # type: ignore[operator]
                 if r0_o is not None:
                     if "eba_ai" in model_cpu.b0_r0:
                         za_t = model_cpu.b0_r0["eba_ai"](r0_o[0].float(), za_t).float()  # type: ignore[operator]
                     if "eba_pr" in model_cpu.b0_r0:
                         zp_t = model_cpu.b0_r0["eba_pr"](r0_o[1].float(), zp_t).float()  # type: ignore[operator]
+                    if focal_enabled and len(r0_o) >= 3:
+                        sub_meta_b: List[Optional[Tuple[int, List[Tuple[int, int]]]]] = []
+                        for ct_i in rt_list:
+                            meta_i: Optional[Tuple[int, List[Tuple[int, int]]]] = None
+                            if tok_o_cert is not None and ct_i:
+                                try:
+                                    _, ro_i = _tokenize_with_byte_fallback_offsets_v500(tok_o_cert, ct_i)
+                                    if ro_i:
+                                        k_idx = _select_3zone_or_head_tail_indices_v500(len(ro_i), doc_budget_cert)
+                                        meta_i = (len(ct_i), [ro_i[j] for j in k_idx])
+                                except Exception:
+                                    meta_i = None
+                            sub_meta_b.append(meta_i)
+                        r0_peak_rel_all.append(
+                            _map_span_ai_to_peak_rel_v500(
+                                r0_o[2].detach().cpu().numpy().astype(np.float64),
+                                tb_msk.numpy().astype(np.float32),
+                                sub_meta_b,
+                            )
+                        )
                     z_ai_full_all.append(za_t.detach().cpu().numpy().astype(np.float64).ravel())
                     if r0_active:
                         ra_t = r0_o[0].float()
@@ -2421,12 +2648,12 @@ def _eval_text_cal_cert(
                 y_pr_all.append(batch["y_pr"].detach().cpu().numpy().astype(np.float64).ravel())
                 has_pr_all.append(batch["has_pr"].detach().cpu().numpy().astype(np.float64).ravel())
                 is_q3_all.append(batch["is_q3"].detach().cpu().numpy().astype(np.float64).ravel())
-                rt = batch.get("raw_text", [])
-                raw_texts.extend(str(x) for x in rt)
+                raw_texts.extend(rt_list)
     finally:
         model_cpu.to("cpu")
 
     z_ai = np.concatenate(z_ai_all)
+    z_ai_unbypassed = np.concatenate(z_ai_full_all) if z_ai_full_all else z_ai.copy()
     z_pr = np.concatenate(z_pr_all)
     y_ai_raw = np.concatenate(y_ai_all)
     has_ai = np.concatenate(has_ai_all) > 0.5
@@ -2434,6 +2661,83 @@ def _eval_text_cal_cert(
     y_pr_bin = (np.concatenate(y_pr_all) >= 0.5).astype(np.int32)
     has_pr = np.concatenate(has_pr_all) > 0.5
     is_q3 = np.concatenate(is_q3_all) > 0.5
+
+    # [ARB-4] Mirror manifest.long_focal_router identically BEFORE Meta / Q3 EVT / cal_3zone / IVAP!
+    focal_eval_rep: Dict[str, Any] = {"enabled": focal_enabled, "n_r0_long_over_maxlen": 0, "n_candidates": 0, "n_blended": 0}
+    if focal_enabled and len(raw_texts) == len(z_ai):
+        fr_min = int(focal_cfg.get("min_chars", 260))
+        fr_win = int(focal_cfg.get("win_chars", 160))
+        fr_r0_max = int(focal_cfg.get("r0_max_len", 1024))
+        pk_arr = np.concatenate(r0_peak_rel_all) if r0_peak_rel_all else np.full((len(z_ai),), float("nan"), dtype=np.float64)
+        model_cpu.to(ev_dev).eval()
+        try:
+            n_r0_long = 0
+            if "r0" in model_cpu.b0_r0:
+                pk_arr, n_r0_long = compute_r0_focal_peak_rel_v500(  # type: ignore[misc]
+                    raw_texts,
+                    vocab_path=vocab_path,
+                    max_len=cfg.max_len,
+                    r0_max_len=fr_r0_max,
+                    min_chars=fr_min,
+                    engram_prime_mod=cfg.engram_prime_mod,
+                    model_r0=model_cpu.b0_r0["r0"],
+                    device=ev_dev,
+                    packed_peak_rel=pk_arr,
+                    batch_size=bs,
+                    return_stats=True,
+                )
+            focal_eval_rep["n_r0_long_over_maxlen"] = int(n_r0_long)
+            cand_idx: List[int] = []
+            cand_rows_f: List[Dict[str, Any]] = []
+            cand_lens: List[int] = []
+            for i, ct in enumerate(raw_texts):
+                if len(ct) >= fr_min:
+                    pk_r = float(pk_arr[i]) if (i < len(pk_arr) and math.isfinite(float(pk_arr[i]))) else None
+                    ftxt = _select_focal_window_v500(ct, win_c=fr_win, r0_peak_rel=pk_r)
+                    if len(ftxt) >= 36:
+                        q_c = sum(1 for ch in ftxt if ch in "「」『』“”\"'《》【】")
+                        if min(1.0, float(q_c) / max(4.0, len(ftxt) * 0.08)) < 0.25:
+                            cand_idx.append(i)
+                            cand_rows_f.append({"text": ftxt, "cal_role": "cert"})
+                            cand_lens.append(len(ct))
+            focal_eval_rep["n_candidates"] = len(cand_rows_f)
+            if cand_rows_f:
+                ds_f = TextCommentDatasetV500(
+                    cand_rows_f,
+                    max_len=cfg.max_len,
+                    engram_prime_mod=cfg.engram_prime_mod,
+                    tokenizer_path=vocab_path,
+                    charlm_path=charlm_path,
+                    emit_e1=False,
+                )
+                ld_f = torch.utils.data.DataLoader(ds_f, batch_size=bs, shuffle=False, num_workers=0, collate_fn=collate_text_v500)
+                zf_parts: List[np.ndarray] = []
+                with torch.no_grad():
+                    for bf in ld_f:
+                        tbf_ids, tbf_msk, tbf_eg, tbf_ts = _slice_text_batch_to_bucket(bf, cfg.max_len)
+                        tf_ids = tbf_ids.to(ev_dev, dtype=torch.int32)
+                        tf_msk = tbf_msk.to(ev_dev, dtype=torch.float32)
+                        tf_eg = tbf_eg.to(ev_dev, dtype=torch.int32)
+                        tf_ts = tbf_ts.to(ev_dev, dtype=torch.float32)
+                        of = model_cpu.forward_text(tf_ids, tf_msk, tf_eg, tf_ts)
+                        zaf_t = of["z_ai"].float()
+                        if "r0" in model_cpu.b0_r0 and "eba_ai" in model_cpu.b0_r0:
+                            r0_of = model_cpu.b0_r0["r0"](tf_ids, tf_msk, tf_eg, return_full=True)  # type: ignore[operator]
+                            zaf_t = model_cpu.b0_r0["eba_ai"](r0_of[0].float(), zaf_t).float()  # type: ignore[operator]
+                        zf_parts.append(zaf_t.detach().cpu().numpy().astype(np.float64).ravel())
+                z_ai_f = np.concatenate(zf_parts)
+                n_blended = 0
+                for idx_c, z_f, c_len in zip(cand_idx, z_ai_f, cand_lens):
+                    zn = _apply_focal_blend_v500(float(z_ai[idx_c]), float(z_f), c_len, float(thr_ai), focal_cfg)
+                    if zn is not None and zn > float(z_ai[idx_c]):
+                        z_ai[idx_c] = zn
+                        n_blended += 1
+                    zn_u = _apply_focal_blend_v500(float(z_ai_unbypassed[idx_c]), float(z_f), c_len, float(thr_ai), focal_cfg)
+                    if zn_u is not None and zn_u > float(z_ai_unbypassed[idx_c]):
+                        z_ai_unbypassed[idx_c] = zn_u
+                focal_eval_rep["n_blended"] = n_blended
+        finally:
+            model_cpu.to("cpu")
 
     # Extract real Meta features when extractor exists; absent groups stay 0-masked (drift0 === 0.0).
     meta_active_ai = bool(meta_head is not None and float(meta_head.meta_t_ai.alpha_active.item()) > 0.5)
@@ -2552,7 +2856,6 @@ def _eval_text_cal_cert(
     if r0_active and z_r0_ai_all:
         z_r0_a = np.concatenate(z_r0_ai_all)
         z_r0_p = np.concatenate(z_r0_pr_all)
-        z_ai_unbypassed = np.concatenate(z_ai_full_all) if z_ai_full_all else z_ai
         bypass = (z_r0_a <= r0_thr_ai) & (z_r0_p <= r0_thr_pr)
         full_ai_pos = has_ai & (z_ai_unbypassed > float(thr_ai))
         true_ai_pos = has_ai & (y_ai_bin == 1)
@@ -2604,6 +2907,7 @@ def _eval_text_cal_cert(
         "ivap_brier": round(ivap_brier, 6) if math.isfinite(ivap_brier) else None,
         "ivap_ece": round(ivap_ece, 6) if math.isfinite(ivap_ece) else None,
         "post_vs_ivap_mean_abs": round(post_vs_ivap_mean_abs, 6) if math.isfinite(post_vs_ivap_mean_abs) else None,
+        "long_focal_router_eval": focal_eval_rep,
         "r0_routing_eval": r0_rep,
     }
 
@@ -3170,6 +3474,7 @@ def evaluate_v500_bundle(
                 ivap_lut=ivap_lut,
                 meta_head=meta_head,
                 r0_routing=r0_routing,
+                long_focal_router=manifest.get("long_focal_router") if isinstance(manifest.get("long_focal_router"), Mapping) else None,
                 strict_cert_only=True, max_items=max_eval_items,
             )
 
