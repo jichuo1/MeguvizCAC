@@ -7442,14 +7442,17 @@ def _run_r0_distill_stage_v500(
         if chk_b is not None:
             with torch.no_grad(), _tf32_disabled_scope():
                 c_ids, c_msk, c_eg, _, _ = _trim_text_batch_leff_v500(chk_b["token_ids"][:2], chk_b["attn_mask"][:2], chk_b["eg_ids"][:2], chk_b["tok_side20"][:2])
-                c_ids_d = c_ids.to(device, dtype=torch.int32)
-                c_msk_d = c_msk.to(device, dtype=torch.float32)
-                c_eg_d = c_eg.to(device, dtype=torch.int32)
-                pre_o = r0_m(c_ids_d, c_msk_d, c_eg_d, return_full=True)  # type: ignore[operator]
+                # Verify exact IEEE-FP32 fold parity on CPU (immune to process-level NVIDIA_TF32_OVERRIDE=1 cuDNN rounding!)
+                r0_cpu = r0_m.cpu().float()
+                c_ids_c = c_ids.cpu().to(dtype=torch.int32)
+                c_msk_c = c_msk.cpu().to(dtype=torch.float32)
+                c_eg_c = c_eg.cpu().to(dtype=torch.int32)
+                pre_o = r0_cpu(c_ids_c, c_msk_c, c_eg_c, return_full=True)  # type: ignore[operator]
                 fuse_fn()
                 _invalidate_model_caches(model)
-                post_o = r0_m(c_ids_d, c_msk_d, c_eg_d, return_full=True)  # type: ignore[operator]
+                post_o = r0_cpu(c_ids_c, c_msk_c, c_eg_c, return_full=True)  # type: ignore[operator]
                 r0_fold_diff = max(float((a.float() - b.float()).abs().max().item()) for a, b in zip(pre_o, post_o))
+                r0_m.to(device)
                 if hasattr(r0_m, "rep1") and hasattr(r0_m, "rep2"):
                     assert bool(r0_m.rep1.fused and r0_m.rep2.fused), "R0StarRepASPV500 RepConv17 failed to fuse!"
                 assert r0_fold_diff < 5e-5, f"R0 RepConv17 fold parity failed: {r0_fold_diff}"
