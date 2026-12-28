@@ -210,6 +210,14 @@ def _dequant_w8_no_grad(w: torch.Tensor, codec: str, gs: int = 64) -> torch.Tens
     return deq_flat.reshape_as(wf)
 
 
+def _pf_ln_v500(x: torch.Tensor, eps: float = FP16_LN_EPS_TRUNK) -> torch.Tensor:
+    """Parameter-free FP16-safe Center-First LayerNorm (0 params, 0 state_dict keys, Opset-17 Forb={})."""
+    xf = x.float()
+    xf = xf - xf.mean(dim=-1, keepdim=True)
+    var = (xf * xf).mean(dim=-1, keepdim=True)
+    return (xf * torch.rsqrt(var + float(eps))).to(x.dtype)
+
+
 class NoBiasLayerNormV500(nn.Module):
     """Native Opset-17 3-input LayerNormalization with frozen zero bias (0 9-op decomp)."""
 
@@ -1797,13 +1805,95 @@ class PreLnMmBertBackboneV500(nn.Module):
         tok_side20: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         m_tok = attn_mask.to(self.word_proj.weight.dtype).unsqueeze(-1)
-        x = self.word_proj(self.word_emb_a(token_ids)) * m_tok
+        x = _pf_ln_v500(self.word_proj(self.word_emb_a(token_ids)), FP16_LN_EPS_TRUNK) * m_tok
         if tok_side20 is not None:
             ts = tok_side20.to(x.dtype)
             x = (x + self.tok_side_fc2(F.silu(self.tok_side_fc1(self.tok_side_norm(ts))))) * m_tok
         if eg_ids is not None:
-            x = (x + self.engram_ref[0](x, eg_ids, attn_mask)) * m_tok
-        return x
+            eg_in = eg_ids
+            eg_drop_p = float(getattr(self, "engram_drop_p", 0.25))
+            if self.training and eg_drop_p > 0.0:
+                # Token-level 4-head Engram dropout -> masks all 4 heads to row 0 (exact +0.0f)
+                drop_m = torch.rand((eg_in.shape[0], 1, eg_in.shape[2]), device=eg_in.device) < eg_drop_p
+                eg_in = eg_in.masked_fill(drop_m, 0)
+            x = (x + self.engram_ref[0](x, eg_in, attn_mask)) * m_tok
+        return _pf_ln_v500(x, FP16_LN_EPS_TRUNK) * m_tok
+
+    @torch.no_grad()
+    def measure_collapse_diag(
+        self,
+        token_ids: torch.Tensor,
+        attn_mask: torch.Tensor,
+        eg_ids: Optional[torch.Tensor] = None,
+        tok_side20: Optional[torch.Tensor] = None,
+    ) -> Dict[str, float]:
+        """Measure Layer-0 attention entropy ratio and L0/L1/L11 inter-token cosine diversity (anti-collapse canary)."""
+        was_tr = self.training
+        self.eval()
+        try:
+            b, l = token_ids.shape
+            dev = token_ids.device
+            x0 = self._embed_tokens(token_ids, attn_mask, eg_ids, tok_side20)
+            m_b = attn_mask > 0.5
+            x0_v = x0[m_b].float()
+            std_x0 = float(x0_v.std().item()) if x0_v.numel() > 1 else 0.0
+            cos_t = self.rope_cos[:, :, :l, :].to(dev, dtype=x0.dtype)
+            sin_t = self.rope_sin[:, :, :l, :].to(dev, dtype=x0.dtype)
+
+            # Layer-0 attention entropy ratio (H / ln(L_valid); 1.0 = uniform bag-of-words collapse!)
+            b0 = self.blocks[0]
+            h0 = b0.ln1(x0) * attn_mask.to(x0.dtype).unsqueeze(-1)
+            q0 = b0.q_proj(h0).reshape(b, l, b0.n_heads, b0.head_dim).transpose(1, 2)
+            k0 = b0.k_proj(h0).reshape(b, l, b0.n_kv_heads, b0.head_dim).transpose(1, 2)
+            q0 = _apply_rope_4d(q0, cos_t, sin_t)
+            k0 = _apply_rope_4d(k0, cos_t, sin_t)
+            if b0.n_kv_heads != b0.n_heads:
+                rep_k = b0.n_heads // b0.n_kv_heads
+                k0 = k0.unsqueeze(2).expand(b, b0.n_kv_heads, rep_k, l, b0.head_dim).reshape(b, b0.n_heads, l, b0.head_dim)
+            scores0 = torch.matmul(q0.float(), k0.float().transpose(-2, -1)) / math.sqrt(float(b0.head_dim))
+            add_m0 = (1.0 - attn_mask.float()).unsqueeze(1).unsqueeze(2) * float(FP16_MASK_NEG)
+            if b0.swa_window_radius > 0:
+                pos_f0 = self.pos_idx_buf[:l].to(dev, dtype=torch.float32)
+                dist_f0 = (pos_f0.unsqueeze(0) - pos_f0.unsqueeze(1)).abs()
+                add_m0 = add_m0 + (dist_f0 > float(b0.swa_window_radius)).float().unsqueeze(0).unsqueeze(0) * float(FP16_MASK_NEG)
+            p0 = F.softmax(scores0 + add_m0, dim=-1).clamp_min(1e-9)
+            ent_ratios: List[float] = []
+            for bi in range(b):
+                vl = int(m_b[bi].sum().item())
+                if vl >= 4:
+                    p_bi = p0[bi, :, :vl, :vl]
+                    h_bi = -(p_bi * p_bi.log()).sum(dim=-1).mean().item()
+                    ent_ratios.append(h_bi / max(1e-6, math.log(float(vl))))
+            l0_ent_ratio = float(sum(ent_ratios) / len(ent_ratios)) if ent_ratios else 0.0
+
+            def _pair_cos(h_t: torch.Tensor) -> float:
+                vals: List[float] = []
+                for bi in range(b):
+                    vl = int(m_b[bi].sum().item())
+                    if vl >= 4:
+                        u = F.normalize(h_t[bi, :vl].float(), dim=-1, eps=1e-6)
+                        cmat = u @ u.T
+                        vals.append(float((cmat.sum().item() - float(vl)) / max(1.0, float(vl * (vl - 1)))))
+                return float(sum(vals) / len(vals)) if vals else 0.0
+
+            _h_last, skips_d, _h_t1 = self.forward_blocks(x0, attn_mask, mode="off")
+            cos_l0 = _pair_cos(skips_d[0]) if len(skips_d) >= 1 else 0.0
+            cos_l1 = _pair_cos(skips_d[1]) if len(skips_d) >= 2 else cos_l0
+            h_end = skips_d[-1] if skips_d else _h_last
+            cos_l11 = _pair_cos(h_end)
+            xl_v = h_end[m_b].float()
+            std_l11 = float(xl_v.std().item()) if xl_v.numel() > 1 else 0.0
+            return {
+                "std_x0": round(std_x0, 4),
+                "l0_ent_ratio": round(l0_ent_ratio, 4),
+                "cos_l0": round(cos_l0, 4),
+                "cos_l1": round(cos_l1, 4),
+                "cos_l11": round(cos_l11, 4),
+                "std_l11": round(std_l11, 4),
+            }
+        finally:
+            if was_tr:
+                self.train()
 
     def _has_attached_lora(self) -> bool:
         for blk in self.blocks:
@@ -3551,8 +3641,14 @@ class MeguvizOmniV500Model(nn.Module):
             "procrustes_mean_cos_after": cos_after,
         }
 
-    def init_from_mmbert_small(self, mmbert_dir: Union[str, Path]) -> Dict[str, Any]:
-        """Copy monotonic 12-layer weights from offline jhu-clsp/mmBERT-small (0 SVD on Wq/Wk)."""
+    def init_from_mmbert_small(
+        self,
+        mmbert_dir: Union[str, Path],
+        *,
+        vocab_path: Optional[Union[str, Path]] = None,
+        reinit_text_adapters: bool = False,
+    ) -> Dict[str, Any]:
+        """Copy monotonic 12-layer weights + exact Rank-128 SVD embeddings & SubLN=0.35 from offline jhu-clsp/mmBERT-small."""
         root = Path(mmbert_dir)
         if not root.exists():
             raise FileNotFoundError(f"Offline mmBERT-small dir not found: {root}")
@@ -3583,7 +3679,162 @@ class MeguvizOmniV500Model(nn.Module):
         ffn_dim = self.b1_text.blocks[0].ffn_dim
         n_copied = 0
         pairs: List[Tuple[int, int]] = []
+        svd_info: Dict[str, Any] = {"applied": False}
+
+        emb_norm_w = _find_key(
+            "embeddings.norm.weight",
+            "model.embeddings.norm.weight",
+            "encoder.embeddings.norm.weight",
+        )
+        tok_emb_w = _find_key(
+            "embeddings.tok_embeddings.weight",
+            "model.embeddings.tok_embeddings.weight",
+            "encoder.embeddings.tok_embeddings.weight",
+        )
+
         with torch.no_grad():
+            # 1. Exact Rank-128 SVD transfer of mmBERT-small tok_embeddings -> 12K WordPiece word_emb_a / word_proj
+            if vocab_path is not None and Path(vocab_path).is_file():
+                if tok_emb_w is None or emb_norm_w is None:
+                    raise KeyError(
+                        f"Missing mmBERT tok_embeddings.weight or embeddings.norm.weight in {root} "
+                        f"(tok={tok_emb_w is not None}, norm={emb_norm_w is not None})"
+                    )
+                if tuple(emb_norm_w.shape) != (dim,) or int(tok_emb_w.shape[1]) != dim:
+                    raise ValueError(
+                        f"mmBERT embedding dim mismatch: tok={tuple(tok_emb_w.shape)}, norm={tuple(emb_norm_w.shape)}, expected dim={dim}"
+                    )
+                tok_json_p = root / "tokenizer.json"
+                if not tok_json_p.is_file():
+                    raise FileNotFoundError(f"Missing mmBERT tokenizer.json in {root}")
+                mm_tk_raw = json.loads(tok_json_p.read_text(encoding="utf-8"))
+                mm_v_obj = mm_tk_raw.get("model", {}).get("vocab", {})
+                if isinstance(mm_v_obj, dict):
+                    mm_vocab: Dict[str, int] = {str(k): int(v) for k, v in mm_v_obj.items()}
+                elif isinstance(mm_v_obj, list):
+                    mm_vocab = {str(item[0]): idx for idx, item in enumerate(mm_v_obj) if isinstance(item, (list, tuple)) and item}
+                else:
+                    mm_vocab = {}
+                for ad in mm_tk_raw.get("added_tokens", []):
+                    if isinstance(ad, Mapping) and "content" in ad and "id" in ad:
+                        mm_vocab[str(ad["content"])] = int(ad["id"])
+                mm_fast_tok = None
+                try:
+                    from tokenizers import Tokenizer as _HfTok
+                    mm_fast_tok = _HfTok.from_file(str(tok_json_p))
+                except Exception:
+                    mm_fast_tok = None
+
+                wp_raw = json.loads(Path(vocab_path).read_text(encoding="utf-8"))
+                wp_v_obj = wp_raw.get("vocab", wp_raw.get("model", {}).get("vocab", wp_raw))
+                v_dst = int(self.b1_text.word_emb_a.weight.shape[0])
+                id_to_wp: List[str] = [""] * v_dst
+                if isinstance(wp_v_obj, dict):
+                    for tk_s, tk_i in wp_v_obj.items():
+                        ii = int(tk_i)
+                        if 0 <= ii < v_dst:
+                            id_to_wp[ii] = str(tk_s)
+                elif isinstance(wp_v_obj, list):
+                    for ii, tk_s in enumerate(wp_v_obj[:v_dst]):
+                        id_to_wp[ii] = str(tk_s)
+
+                te_f = tok_emb_w.float()
+                special_ids = {int(mm_vocab.get(s, -1)) for s in ("<pad>", "<eos>", "<bos>", "<unk>", "<mask>")}
+                med_norm = float(te_f[: min(65536, te_f.shape[0])].norm(dim=-1).median().item())
+                mean_vec = te_f[10 : min(65536, te_f.shape[0])].mean(dim=0)
+                special_map = {
+                    "[CLS]": mm_vocab.get("<bos>", 2),
+                    "[SEP]": mm_vocab.get("<eos>", 1),
+                    "[UNK]": mm_vocab.get("<unk>", 3),
+                    "[MASK]": mm_vocab.get("<mask>", 4),
+                }
+                e_12k = torch.zeros((v_dst, dim), dtype=torch.float32)
+                n_exact = 0
+                n_subword = 0
+                n_fallback = 0
+                for ti in range(1, v_dst):
+                    tk_s = id_to_wp[ti]
+                    if tk_s in special_map and 0 <= int(special_map[tk_s]) < te_f.shape[0]:
+                        e_12k[ti] = te_f[int(special_map[tk_s])]
+                        n_exact += 1
+                        continue
+                    is_cont = tk_s.startswith("##")
+                    s_clean = tk_s[2:] if is_cont else tk_s
+                    cands_k = (s_clean, "\u2581" + s_clean) if is_cont else ("\u2581" + s_clean, s_clean, tk_s)
+                    hit_id = -1
+                    for ck in cands_k:
+                        if ck in mm_vocab and 0 <= mm_vocab[ck] < te_f.shape[0]:
+                            hit_id = mm_vocab[ck]
+                            break
+                    if hit_id >= 0:
+                        e_12k[ti] = te_f[hit_id]
+                        n_exact += 1
+                        continue
+                    sub_ids: List[int] = []
+                    if mm_fast_tok is not None and s_clean:
+                        try:
+                            enc_ids = [
+                                int(x) for x in mm_fast_tok.encode(s_clean, add_special_tokens=False).ids
+                                if 0 <= int(x) < te_f.shape[0] and int(x) not in special_ids
+                            ]
+                            sub_ids = enc_ids
+                        except Exception:
+                            sub_ids = []
+                    if not sub_ids and s_clean:
+                        for ch in s_clean:
+                            cid = mm_vocab.get(ch, mm_vocab.get("\u2581" + ch, -1))
+                            if 0 <= cid < te_f.shape[0]:
+                                sub_ids.append(cid)
+                    if sub_ids:
+                        v_pool = te_f[sub_ids].mean(dim=0)
+                        vn = float(v_pool.norm().item())
+                        if vn > 1e-6:
+                            v_pool = v_pool * (med_norm / vn)
+                        e_12k[ti] = v_pool
+                        n_subword += 1
+                    else:
+                        e_12k[ti] = mean_vec
+                        n_fallback += 1
+
+                # Center-First LN in R^384 (matching _pf_ln_v500 at runtime; do NOT apply emb_norm_w here — folded into L0 QKV!)
+                e_12k_ln = _pf_ln_v500(e_12k, 1e-5)
+                e_12k_ln[0].zero_()
+                u_s, s_vals, vh_s = torch.linalg.svd(e_12k_ln, full_matrices=False)
+                r_emb = int(self.b1_text.word_emb_a.weight.shape[1])
+                s_sqrt = s_vals[:r_emb].clamp_min(1e-6).sqrt()
+                # Balance wa_std ~= wp_std (~(dim/v_dst)^0.25) and cap peak_ab <= 4.0 (100% invariant under _pf_ln_v500!)
+                bal = (float(dim) / float(max(1, v_dst))) ** 0.25
+                wa_new = (u_s[:, :r_emb] * s_sqrt.unsqueeze(0)) / bal
+                wa_new[0].zero_()
+                wp_new = (vh_s[:r_emb, :].T * s_sqrt.unsqueeze(0)) * bal
+                peak_ab = max(float(wa_new.abs().max().item()), float(wp_new.abs().max().item()))
+                if peak_ab > 4.0:
+                    sc_cap = 4.0 / peak_ab
+                    wa_new = wa_new * sc_cap
+                    wp_new = wp_new * sc_cap
+                if (not torch.isfinite(wa_new).all()) or (not torch.isfinite(wp_new).all()):
+                    raise RuntimeError("Non-finite SVD embedding weights in init_from_mmbert_small!")
+                if float(wa_new.abs().max().item()) >= 10.0 or float(wp_new.abs().max().item()) >= 10.0:
+                    raise RuntimeError(
+                        f"SVD embedding absmax >= 10.0: wa={wa_new.abs().max().item():.3f}, wp={wp_new.abs().max().item():.3f}"
+                    )
+                self.b1_text.word_emb_a.weight.copy_(wa_new.to(self.b1_text.word_emb_a.weight.dtype))
+                self.b1_text.word_proj.weight.copy_(wp_new.to(self.b1_text.word_proj.weight.dtype))
+                n_copied += 2
+                var_kept = float((s_vals[:r_emb].square().sum() / s_vals.square().sum().clamp_min(1e-6)).item())
+                svd_info = {
+                    "applied": True,
+                    "rank": r_emb,
+                    "var_explained": round(var_kept, 4),
+                    "n_exact": n_exact,
+                    "n_subword": n_subword,
+                    "n_fallback": n_fallback,
+                    "wa_std": round(float(wa_new[1:].std().item()), 4),
+                    "wp_std": round(float(wp_new.std().item()), 4),
+                }
+
+            # 2. Copy monotonic 12L mmBERT-small weights, fold embeddings.norm.weight into L0 QKV, set SubLN=0.35
+            emb_gamma_col = emb_norm_w.float().unsqueeze(0) if emb_norm_w is not None else None
             for dst_i, src_i in enumerate(MMBERT_12L_SRC_INDICES):
                 p_list = (
                     f"layers.{src_i}.",
@@ -3605,6 +3856,11 @@ class MeguvizOmniV500Model(nn.Module):
                     raise ValueError(f"FFN mismatch at mmBERT layer {src_i}: Wi={tuple(wi.shape)}, Wo={tuple(wdown.shape)}, expected ({2*ffn_dim},{dim})/({dim},{ffn_dim})")
                 blk = self.b1_text.blocks[dst_i]
                 q_w, k_w, v_w = torch.chunk(wqkv.float(), 3, dim=0)
+                if dst_i == 0 and emb_gamma_col is not None:
+                    # Bit-exact fold of ModernBERT embeddings.norm.weight into L0 Q/K/V (0 new tensors!)
+                    q_w = q_w * emb_gamma_col
+                    k_w = k_w * emb_gamma_col
+                    v_w = v_w * emb_gamma_col
                 blk.q_proj.weight.copy_(q_w.to(blk.q_proj.weight.dtype))
                 blk.k_proj.weight.copy_(k_w.to(blk.k_proj.weight.dtype))
                 blk.v_proj.weight.copy_(v_w.to(blk.v_proj.weight.dtype))
@@ -3623,6 +3879,9 @@ class MeguvizOmniV500Model(nn.Module):
                 # HF ModernBertMLP uses 1:1 [h_act, h_lin] order — copy directly!
                 blk.ffn_up.weight.copy_(wi.float().to(blk.ffn_up.weight.dtype))
                 blk.ffn_down.weight.copy_(wdown.float().to(blk.ffn_down.weight.dtype))
+                # Calibrate SubLN gain to 0.35 (matches ModernBERT internal RMS ~0.30, prevents 3.3x branch blast!)
+                blk.attn_sub_ln.weight.fill_(0.35)
+                blk.ffn_sub_ln.weight.fill_(0.35)
                 n_copied += 2
                 pairs.append((dst_i, src_i))
             fn_w = _find_key(
@@ -3634,8 +3893,82 @@ class MeguvizOmniV500Model(nn.Module):
             if fn_w is not None and tuple(fn_w.shape) == (dim,):
                 self.b1_text.final_norm.weight.copy_(fn_w.float().to(self.b1_text.final_norm.weight.dtype))
                 n_copied += 1
+
+            # 3. Cleanly re-init b1_text non-mmBERT adapters/heads + b0_r0.engram on fresh text basin (NEVER touches .lora_ or b2..b5!)
+            if reinit_text_adapters:
+                for blk in self.b1_text.blocks:
+                    blk.headwise_gate.weight.zero_()
+                    if blk.headwise_gate.bias is not None:
+                        blk.headwise_gate.bias.fill_(2.0)
+                    if blk.conv_pre_attn is not None:
+                        blk.conv_pre_attn.zero_()
+                    if blk.conv_pre_ffn is not None:
+                        blk.conv_pre_ffn.zero_()
+                    if blk.vres_logit is not None and blk.vres_anchor is not None:
+                        blk.vres_logit.fill_(-3.0 - 0.05 * float(blk.vres_anchor))
+                self.b1_text.tok_side_norm.weight.fill_(1.0)
+                nn.init.kaiming_uniform_(self.b1_text.tok_side_fc1.weight, a=math.sqrt(5))
+                if self.b1_text.tok_side_fc1.bias is not None:
+                    self.b1_text.tok_side_fc1.bias.zero_()
+                nn.init.normal_(self.b1_text.tok_side_fc2.weight, mean=0.0, std=0.015)
+                if self.b1_text.tok_side_fc2.bias is not None:
+                    self.b1_text.tok_side_fc2.bias.zero_()
+                for h_mod in (
+                    self.b1_text.ai_norm, self.b1_text.ai_fc, self.b1_text.ai_cls3,
+                    self.b1_text.ai_depth_router, self.b1_text.ai_cadence, self.b1_text.ai_span_holo, self.b1_text.ai_raid32,
+                    self.b1_text.pr_norm, self.b1_text.pr_fc, self.b1_text.pr_cls3, self.b1_text.pr_span_holo,
+                ):
+                    for sub in h_mod.modules():
+                        if isinstance(sub, NoBiasLayerNormV500) or isinstance(sub, RMSNormV500):
+                            sub.weight.fill_(1.0)
+                        elif isinstance(sub, (QLoraLinearV500, nn.Linear)):
+                            if getattr(sub, "init_mode", "") == "zero":
+                                sub.weight.zero_()
+                            else:
+                                nn.init.kaiming_uniform_(sub.weight, a=math.sqrt(5))
+                            if sub.bias is not None:
+                                sub.bias.zero_()
+                        elif isinstance(sub, (QConv1dV500, nn.Conv1d)):
+                            nn.init.kaiming_uniform_(sub.weight, a=math.sqrt(5))
+                            if sub.bias is not None:
+                                sub.bias.zero_()
+                # Restore symmetry-breaking depth-router biases & span-holo raw nn.Parameters
+                dr = self.b1_text.ai_depth_router
+                if dr.fc2.bias is not None:
+                    dr.fc2.bias.zero_()
+                    nl_dr = int(dr.n_layers)
+                    if nl_dr >= 12:
+                        dr.fc2.bias[1] = 2.4
+                        dr.fc2.bias[nl_dr + 5] = 2.4
+                        dr.fc2.bias[2 * nl_dr + 8] = 2.4
+                    elif nl_dr >= 2:
+                        dr.fc2.bias[0] = 2.4
+                        dr.fc2.bias[nl_dr] = 2.4
+                        dr.fc2.bias[3 * nl_dr - 1] = 2.4
+                self.b1_text.ai_span_holo.skip_w.zero_()
+                self.b1_text.pr_span_holo.skip_w.zero_()
+                if int(self.b1_text.pr_span_holo.n_skips) > 0:
+                    self.b1_text.pr_span_holo.skip_w[-1] = 2.4
+                eg_mod = self.b0_r0["engram"]
+                for tbl in (eg_mod.emb_bi0, eg_mod.emb_bi1, eg_mod.emb_tri0, eg_mod.emb_tri1):
+                    nn.init.normal_(tbl.weight, mean=0.0, std=0.02)
+                    tbl.weight[0].zero_()
+                eg_mod.norm.weight.fill_(1.0)
+                nn.init.normal_(eg_mod.proj.weight, mean=0.0, std=0.01)
+                eg_mod.gate.weight.zero_()
+                if eg_mod.gate.bias is not None:
+                    eg_mod.gate.bias.fill_(-1.5)
+                eg_mod.zero_engram_row0_and_grads()
         self.invalidate_eval_caches()
-        return {"mmbert_dir": str(root), "layers_mapped": pairs, "n_copied": n_copied}
+        return {
+            "mmbert_dir": str(root),
+            "layers_mapped": pairs,
+            "n_copied": n_copied,
+            "svd_embed": svd_info,
+            "sub_ln_init": 0.35,
+            "l0_emb_norm_folded": bool(emb_gamma_col is not None),
+            "reinit_text_adapters": bool(reinit_text_adapters),
+        }
 
     def fold_lora_weff_inplace(self, *, include_b1_text: bool = False) -> int:
         """Fold non-b1_text LoRA deltas; keep b1_text Omni-LoRA unfolded in Block 3 by default."""

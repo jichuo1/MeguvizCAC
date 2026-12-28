@@ -1755,15 +1755,84 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
     # [P0-TRAIN-A] Verify mined masks propagate onto `ds_t_tr.teacher_bridge`
     assert 'getattr(ds_tr_for_mine, "teacher_bridge", None)' in tr_txt
 
-    # 7b. [P0-3/P0-4 + Plan-B.3] .sh defaults, m2b OCR adapter 5112-row ZCA guard & Plan-B.3 anti-tail-collapse guards
+    # 7b. [P0-3/P0-4 + Plan-B.4] .sh defaults, m2b OCR adapter 5112-row ZCA guard & Plan-B.4 anti-collapse / calibration locks
     assert 'M1_STEPS:-${STEPS:-4000}' in sh_txt and 'M1_QAT_STEPS:-800' in sh_txt and 'M1_LR:-${LR:-5.5e-5}' in sh_txt
     assert 'R0_STEPS:-800' in sh_txt and 'SPECIALIST_STEPS:-1000' in sh_txt and 'EVAL_EVERY:-250' in sh_txt
+    assert '--fresh-text-basin' in sh_txt and 'FRESH_TEXT_BASIN' in sh_txt
     assert 'int(cfg.cjk_vocab_end) - 8' in tr_txt and 'ref_vis_ad.zca_active.zero_()' in tr_txt
-    assert all(float(s["min_t"]) >= 1.0 - 1e-9 for s in specs_8t), "Plan-B.3: teacher min_t < 1.00 detected!"
-    assert "v500_8t_v3" in tr_txt and "_V300_FLIPPED_ACTIONS_V500" in tr_txt, "Plan-B.3: 8T cache bump or v300 flip mask missing!"
-    assert 'm1a_ov = {"pauc_bank_w": 0.14}' in tr_txt and "sp_bank_obj.load_state_dict(pauc_bank_obj.state_dict())" in tr_txt, "Plan-B.3: m1a/m1b pAUC bank fix missing!"
-    assert "(t_ai_4t > 1.25)" in tr_txt and "(t_ai_4t < 0.35)" in tr_txt and "neg_hu_cap_m = hu_nonq3_m" in tr_txt, "Plan-B.3: decoupled 3-tier tail shield missing!"
-    assert "and _ood_clean_flag" in tr_txt, "Plan-B.3: m3b is_ood_clean_hu AND filter missing!"
+    assert all(float(s["min_t"]) >= 0.80 - 1e-9 for s in specs_8t), "Plan-B.4: teacher min_t < 0.80 detected!"
+    assert "v500_8t_v4" in tr_txt and "_V300_FLIPPED_ACTIONS_V500" in tr_txt, "Plan-B.4: 8T cache bump or v300 flip mask missing!"
+    assert "sp_bank_obj.load_state_dict(pauc_bank_obj.state_dict())" in tr_txt, "Plan-B.4: m1b warm pAUC bank missing!"
+    assert "(t_ai_4t > 1.25)" in tr_txt and "(t_ai_4t < 0.65)" in tr_txt and "neg_hu_cap_m = hu_nonq3_m" in tr_txt, "Plan-B.4: decoupled 3-tier tail shield missing!"
+    assert "and _ood_clean_flag" in tr_txt, "Plan-B.4: m3b is_ood_clean_hu AND filter missing!"
+    # Plan-B.4 anti-collapse: _pf_ln_v500 + measure_collapse_diag + wd_overrides (engram wd=0.05, word_emb_a/word_proj wd=0.0)
+    assert "eg_masked = eg.masked_fill(eg_leak, 0)" in tr_txt and "ts20_masked = ts20.masked_fill" in tr_txt, (
+        "Plan-B.4: WWM-MLM eg/ts20 target leakage guard missing!"
+    )
+    assert "STAGE0_STEPS:-1200" in sh_txt and "STAGE0_LR:-3.0e-4" in sh_txt and "M1_STEPS:-${STEPS:-6000}" in sh_txt and "M1_LR:-${LR:-1.4e-4}" in sh_txt, (
+        "Plan-B.4: FRESH_TEXT_BASIN=1 .sh defaults missing!"
+    )
+    m_b4 = model_mod.MeguvizOmniV500Model(spec.V500OmniConfig.smoke_d64()).eval()
+    t_b4 = torch.randint(1, 200, (2, 16), dtype=torch.int32)
+    mk_b4 = torch.ones((2, 16), dtype=torch.float32)
+    diag_b4 = m_b4.b1_text.measure_collapse_diag(t_b4, mk_b4)
+    assert abs(float(diag_b4["std_x0"]) - 1.0) < 0.15, f"Plan-B.4 _pf_ln_v500 std_x0 drift: {diag_b4}"
+    # Live synthetic init_from_mmbert_small(..., reinit_text_adapters=True) regression test (12L d64, anisotropic SVD)
+    import dataclasses as _dc
+    cfg_12s = _dc.replace(spec.V500OmniConfig.smoke_d64(), text_n_layers=12)
+    m_12s = model_mod.MeguvizOmniV500Model(cfg_12s).eval()
+    d_s = int(cfg_12s.dim)
+    ffn_s = int(m_12s.b1_text.blocks[0].ffn_dim)
+    v_s = int(cfg_12s.vocab_size)
+    with tempfile.TemporaryDirectory() as td_mm:
+        td_mmp = Path(td_mm)
+        mm_sd: Dict[str, torch.Tensor] = {}
+        # Deliberately anisotropic embeddings (10x spike on first 4 dims) to stress SVD balance & cap
+        tok_e_syn = torch.randn((v_s + 64, d_s), dtype=torch.float32) * 0.1
+        tok_e_syn[:, :4] *= 10.0
+        mm_sd["model.embeddings.tok_embeddings.weight"] = tok_e_syn
+        mm_sd["model.embeddings.norm.weight"] = torch.full((d_s,), 1.25, dtype=torch.float32)
+        mm_sd["model.final_norm.weight"] = torch.ones((d_s,), dtype=torch.float32)
+        for src_i in model_mod.MMBERT_12L_SRC_INDICES:
+            mm_sd[f"model.layers.{src_i}.attn.Wqkv.weight"] = torch.randn((3 * d_s, d_s)) * 0.02
+            mm_sd[f"model.layers.{src_i}.attn.Wo.weight"] = torch.randn((d_s, d_s)) * 0.02
+            mm_sd[f"model.layers.{src_i}.attn_norm.weight"] = torch.ones((d_s,))
+            mm_sd[f"model.layers.{src_i}.mlp_norm.weight"] = torch.ones((d_s,))
+            mm_sd[f"model.layers.{src_i}.mlp.Wi.weight"] = torch.randn((2 * ffn_s, d_s)) * 0.02
+            mm_sd[f"model.layers.{src_i}.mlp.Wo.weight"] = torch.randn((d_s, ffn_s)) * 0.02
+        torch.save(mm_sd, str(td_mmp / "pytorch_model.bin"))
+        wp_tokens = ["[PAD]", "[UNK]", "[CLS]", "[MASK]", "[SEP]"] + [f"tok{i}" for i in range(5, v_s)]
+        wp_p = td_mmp / "vocab.json"
+        mm_vocab_syn = {tk: i for i, tk in enumerate(wp_tokens)}
+        wp_p.write_text(json.dumps({"vocab": mm_vocab_syn}), encoding="utf-8")
+        (td_mmp / "tokenizer.json").write_text(json.dumps({"model": {"vocab": mm_vocab_syn}, "added_tokens": []}), encoding="utf-8")
+        mm_ret = m_12s.init_from_mmbert_small(td_mmp, vocab_path=wp_p, reinit_text_adapters=True)
+        assert mm_ret["svd_embed"]["applied"] is True, f"Plan-B.4 SVD transfer not applied: {mm_ret}"
+        wa_s = float(m_12s.b1_text.word_emb_a.weight[1:].std().item())
+        wp_s = float(m_12s.b1_text.word_proj.weight.std().item())
+        assert abs(wa_s - wp_s) / max(wa_s, wp_s, 1e-6) < 0.35, f"Plan-B.4 wa/wp std imbalance: wa={wa_s}, wp={wp_s}"
+        assert max(float(m_12s.b1_text.word_emb_a.weight.abs().max().item()), float(m_12s.b1_text.word_proj.weight.abs().max().item())) <= 4.0001
+        assert float(m_12s.b1_text.blocks[0].headwise_gate.weight.abs().max().item()) == 0.0
+        assert abs(float(m_12s.b1_text.blocks[0].headwise_gate.bias.mean().item()) - 2.0) < 1e-5
+        assert abs(float(m_12s.b1_text.blocks[0].attn_sub_ln.weight.mean().item()) - 0.35) < 1e-5
+        dr_b = m_12s.b1_text.ai_depth_router.fc2.bias.detach().float()
+        assert abs(float(dr_b[1].item()) - 2.4) < 1e-5 and abs(float(dr_b[12 + 5].item()) - 2.4) < 1e-5 and abs(float(dr_b[24 + 8].item()) - 2.4) < 1e-5
+        assert float(m_12s.b1_text.ai_span_holo.skip_w.abs().max().item()) == 0.0
+        assert abs(float(m_12s.b1_text.pr_span_holo.skip_w[-1].item()) - 2.4) < 1e-5
+    opt_b4, _ = tr_mod.build_decay_aware_optimizer_v500(
+        m_b4, peak_lr=1e-4, weight_decay=0.01,
+        wd_overrides=[("b0_r0.engram.emb_", 0.05), ("b1_text.word_emb_a", 0.0), ("b1_text.word_proj", 0.0)],
+    )
+    p2wd = {id(p): float(g["weight_decay"]) for g in opt_b4.param_groups for p in g["params"]}
+    assert p2wd[id(m_b4.b0_r0["engram"].emb_bi0.weight)] == 0.05, "Plan-B.4: engram.emb_bi0 wd != 0.05!"
+    assert p2wd[id(m_b4.b1_text.word_emb_a.weight)] == 0.0, "Plan-B.4: word_emb_a wd != 0.0!"
+    assert p2wd[id(m_b4.b1_text.word_proj.weight)] == 0.0, "Plan-B.4: word_proj wd != 0.0!"
+    # Plan-B.4 wide 3-zone plateau L9 check (w_lo=3.60 must remain L9-feasible at z_thr=2.38!)
+    z_cal_b4 = np.concatenate([rng_pr.normal(-4.5, 0.8, 300), rng_pr.normal(1.2, 1.5, 200), rng_pr.normal(4.2, 0.6, 200)])
+    y_cal_b4 = np.concatenate([np.zeros(300), np.ones(200), np.ones(200)])
+    cal_b4 = tr_mod.fit_plateau_3zone_calibrator(z_cal_b4, y_cal_b4, z_thr=2.38, z_bin_offset=float(np.log(2.0)))
+    assert float(cal_b4["p_neg3"]) < 0.018 and abs(float(cal_b4["p_zthr"]) - 0.5) < 1e-6, f"Plan-B.4 3zone L9 failed: {cal_b4}"
+    assert float(cal_b4["asym_params"]["w_lo"]) >= 1.50, f"Plan-B.4 3zone plateau still over-clamped: {cal_b4['asym_params']}"
     # Plan-B.2 L37 2-outlier cluster trim check (2 clustered outliers [5.2, 4.7] above normal Q3 bulk)
     z_out2 = np.concatenate([[5.2, 4.7], rng_pr.normal(-1.5, 0.45, 198)])
     t_out2 = [f"q3_b2_tpl_{i}" for i in range(200)]

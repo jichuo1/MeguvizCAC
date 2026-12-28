@@ -465,7 +465,8 @@ def _map_span_ai_to_peak_rel_v500(
         vlen = int(np.sum(mask_np[bi] > 0.5))
         if vlen < 2:
             continue
-        pk_i = int(np.argmax(span_ai[bi, :vlen]))
+        # Exclude [CLS] (0) & [SEP] (vlen-1) so boundary tokens never steal A3 peak argmax!
+        pk_i = (1 + int(np.argmax(span_ai[bi, 1 : vlen - 1]))) if vlen > 2 else int(np.argmax(span_ai[bi, :vlen]))
         meta = sub_offs_batch[bi] if bi < len(sub_offs_batch) else None
         if meta is not None:
             clen_i, sub_offs_i = meta
@@ -478,7 +479,12 @@ def _map_span_ai_to_peak_rel_v500(
     return out_p
 
 
-def _select_3zone_or_head_tail_indices_v500(n_raw: int, budget: int) -> List[int]:
+def _select_3zone_or_head_tail_indices_v500(
+    n_raw: int,
+    budget: int,
+    *,
+    r0_ai_peak_rel: Optional[float] = None,
+) -> List[int]:
     """Mirror `_encode_head_tail_side20_v500` foveated 3-zone (or head/tail) index selection."""
     if n_raw <= budget:
         return list(range(n_raw))
@@ -487,7 +493,12 @@ def _select_3zone_or_head_tail_indices_v500(n_raw: int, budget: int) -> List[int
         h_n = max(1, int(round(budget * 224.0 / 510.0)))
         m_n = max(1, int(round(budget * 160.0 / 510.0)))
         t_n = max(1, budget - h_n - m_n)
-        return [int(j) for j in sel3_fn(n_raw, max_len=budget, head_len=h_n, mid_len=m_n, tail_len=t_n)]
+        return [
+            int(j)
+            for j in sel3_fn(
+                n_raw, max_len=budget, head_len=h_n, mid_len=m_n, tail_len=t_n, r0_ai_peak_rel=r0_ai_peak_rel
+            )
+        ]
     h_n = (budget + 1) // 2
     t_n = budget - h_n
     return (list(range(h_n)) + list(range(n_raw - t_n, n_raw))) if t_n > 0 else list(range(h_n))
@@ -883,6 +894,35 @@ class V500DualBackendPredictor:
     ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], np.ndarray]:
         n = len(texts)
         rows = [{"text": t, "cal_role": "cert"} for t in texts]
+        has_r0_mod = bool(hasattr(self.model_cpu, "b0_r0") and "r0" in self.model_cpu.b0_r0)
+        use_r0_cuda = (self.backend == "cuda") and has_r0_mod
+        use_r0_onnx = (self.backend == "onnx") and (self.sess_r0 is not None)
+        # 0-ABI R0-guided 3-zone foveation on n_raw > 510 (<2% traffic; CUDA == ONNX identical!)
+        if (use_r0_cuda or use_r0_onnx) and n > 0 and any(len(str(t or "")) >= 260 for t in texts):
+            if use_r0_cuda:
+                self.model_cpu.to(self.device).eval()
+            try:
+                canon_fn_fv = getattr(_fw_data, "canonicalize_text_v500", None)
+                ct_fv = [str(canon_fn_fv(t)[0]) if callable(canon_fn_fv) else str(t or "") for t in texts]
+                pk_fv = compute_r0_focal_peak_rel_v500(
+                    ct_fv,
+                    vocab_path=self.vocab_path,
+                    max_len=self.cfg.max_len,
+                    r0_max_len=1024,
+                    min_chars=260,
+                    engram_prime_mod=self.cfg.engram_prime_mod,
+                    model_r0=(self.model_cpu.b0_r0["r0"] if use_r0_cuda else None),
+                    sess_r0=(self.sess_r0 if use_r0_onnx else None),
+                    r0_inp_names=self._r0_inp_names,
+                    device=(self.device if use_r0_cuda else None),
+                    batch_size=64,
+                )
+                for _i_fv in range(n):
+                    if math.isfinite(float(pk_fv[_i_fv])):
+                        rows[_i_fv]["r0_ai_peak_rel"] = float(pk_fv[_i_fv])
+            finally:
+                if use_r0_cuda:
+                    self.model_cpu.to("cpu")
         ds = TextCommentDatasetV500(
             rows,
             max_len=self.cfg.max_len,
@@ -893,9 +933,6 @@ class V500DualBackendPredictor:
         )
         z_ai = np.zeros((n,), dtype=np.float64)
         z_pr = np.zeros((n,), dtype=np.float64)
-        has_r0_mod = bool(hasattr(self.model_cpu, "b0_r0") and "r0" in self.model_cpu.b0_r0)
-        use_r0_cuda = (self.backend == "cuda") and has_r0_mod
-        use_r0_onnx = (self.backend == "onnx") and (self.sess_r0 is not None)
         z_r0_ai = np.zeros((n,), dtype=np.float64) if (use_r0_cuda or use_r0_onnx) else None
         z_r0_pr = np.zeros((n,), dtype=np.float64) if (use_r0_cuda or use_r0_onnx) else None
         r0_peak_rel = np.full((n,), float("nan"), dtype=np.float64)
@@ -916,7 +953,12 @@ class V500DualBackendPredictor:
                         if clen_i > 0:
                             raw_ids_i, raw_offs_i = _tokenize_with_byte_fallback_offsets_v500(tok_o, ct_i)
                             if raw_offs_i:
-                                k_idx = _select_3zone_or_head_tail_indices_v500(len(raw_offs_i), budget)
+                                pk_row_i = rows[start_idx + bi].get("r0_ai_peak_rel")
+                                k_idx = _select_3zone_or_head_tail_indices_v500(
+                                    len(raw_offs_i),
+                                    budget,
+                                    r0_ai_peak_rel=(float(pk_row_i) if pk_row_i is not None else None),
+                                )
                                 meta_i = (clen_i, [raw_offs_i[j] for j in k_idx])
                     except Exception:
                         meta_i = None
@@ -1092,7 +1134,7 @@ class V500DualBackendPredictor:
                     ftxt = _select_focal_window_v500(ct, win_c=fr_win, r0_peak_rel=pk_r)
                     if len(ftxt) >= 36:
                         q_c = sum(1 for ch in ftxt if ch in "「」『』“”\"'《》【】")
-                        if min(1.0, float(q_c) / max(4.0, len(ftxt) * 0.08)) < 0.25:
+                        if min(1.0, float(q_c) / max(4.0, len(ftxt) * 0.08)) < 0.65:
                             cand_idx.append(i)
                             cand_txts.append(ftxt)
                             cand_lens.append(len(ct))
@@ -2545,11 +2587,35 @@ def _eval_text_cal_cert(
 ) -> Dict[str, Any]:
     """Run real pure-text evaluation strictly on cal_cert rows (base + focal + Meta + dual-layer cal + L6 r0)."""
     allowed_roles = ("cert", 2, "2") if strict_cert_only else (None, "cert", 2, "2")
-    cert_rows = [r for r in rows if r.get("cal_role") in allowed_roles]
+    cert_rows = [dict(r) for r in rows if r.get("cal_role") in allowed_roles]
     if max_items > 0:
         cert_rows = cert_rows[:max_items]
     if not cert_rows:
         return {"n_eval_text": 0, "status": "empty_cert_rows"}
+
+    ev_dev = torch.device("cuda:0" if (torch.cuda.is_available() and len(cert_rows) >= 64) else "cpu")
+    model_cpu.to(ev_dev).eval()
+    try:
+        if hasattr(model_cpu, "b0_r0") and "r0" in model_cpu.b0_r0 and any(len(str(r.get("text") or "")) >= 260 for r in cert_rows):
+            canon_fn_c = getattr(_fw_data, "canonicalize_text_v500", None)
+            ct_c = [str(canon_fn_c(str(r.get("text") or ""))[0]) if callable(canon_fn_c) else str(r.get("text") or "") for r in cert_rows]
+            pk_c = compute_r0_focal_peak_rel_v500(
+                ct_c,
+                vocab_path=vocab_path,
+                max_len=cfg.max_len,
+                r0_max_len=1024,
+                min_chars=260,
+                engram_prime_mod=cfg.engram_prime_mod,
+                model_r0=model_cpu.b0_r0["r0"],
+                device=ev_dev,
+                batch_size=64,
+            )
+            for _ic in range(len(cert_rows)):
+                if math.isfinite(float(pk_c[_ic])):
+                    cert_rows[_ic]["r0_ai_peak_rel"] = float(pk_c[_ic])
+    except Exception:
+        model_cpu.to("cpu")
+        raise
 
     ds = TextCommentDatasetV500(
         cert_rows,
@@ -2577,7 +2643,6 @@ def _eval_text_cal_cert(
     r0_thr_ai = float(r0_routing.get("thr_ai", r0_routing.get("r0_thr_ai", -1e4))) if isinstance(r0_routing, Mapping) else -1e4
     r0_thr_pr = float(r0_routing.get("thr_pr", r0_routing.get("r0_thr_pr", -1e4))) if isinstance(r0_routing, Mapping) else -1e4
 
-    ev_dev = torch.device("cuda:0" if (torch.cuda.is_available() and len(ds) >= 64) else "cpu")
     bs = 256 if ev_dev.type == "cuda" else 64
     n_w = min(4, os.cpu_count() or 1) if (ev_dev.type == "cuda" and len(ds) >= 512) else 0
     loader = torch.utils.data.DataLoader(
@@ -2586,8 +2651,8 @@ def _eval_text_cal_cert(
     tok_fn_cert = getattr(_fw_data, "_load_v500_tokenizer", None)
     tok_o_cert = tok_fn_cert(vocab_path) if (focal_enabled and callable(tok_fn_cert) and vocab_path is not None) else None
     doc_budget_cert = max(0, int(cfg.max_len) - 2)
-    model_cpu.to(ev_dev).eval()
     try:
+        cert_row_offset = 0
         with torch.no_grad():
             for batch in loader:
                 tb_ids, tb_msk, tb_eg, tb_ts = _slice_text_batch_to_bucket(batch, cfg.max_len)
@@ -2608,13 +2673,19 @@ def _eval_text_cal_cert(
                         zp_t = model_cpu.b0_r0["eba_pr"](r0_o[1].float(), zp_t).float()  # type: ignore[operator]
                     if focal_enabled and len(r0_o) >= 3:
                         sub_meta_b: List[Optional[Tuple[int, List[Tuple[int, int]]]]] = []
-                        for ct_i in rt_list:
+                        for bi_c, ct_i in enumerate(rt_list):
                             meta_i: Optional[Tuple[int, List[Tuple[int, int]]]] = None
                             if tok_o_cert is not None and ct_i:
                                 try:
                                     _, ro_i = _tokenize_with_byte_fallback_offsets_v500(tok_o_cert, ct_i)
                                     if ro_i:
-                                        k_idx = _select_3zone_or_head_tail_indices_v500(len(ro_i), doc_budget_cert)
+                                        cr_idx = cert_row_offset + bi_c
+                                        pk_ci = cert_rows[cr_idx].get("r0_ai_peak_rel") if cr_idx < len(cert_rows) else None
+                                        k_idx = _select_3zone_or_head_tail_indices_v500(
+                                            len(ro_i),
+                                            doc_budget_cert,
+                                            r0_ai_peak_rel=(float(pk_ci) if pk_ci is not None else None),
+                                        )
                                         meta_i = (len(ct_i), [ro_i[j] for j in k_idx])
                                 except Exception:
                                     meta_i = None
@@ -2649,6 +2720,7 @@ def _eval_text_cal_cert(
                 has_pr_all.append(batch["has_pr"].detach().cpu().numpy().astype(np.float64).ravel())
                 is_q3_all.append(batch["is_q3"].detach().cpu().numpy().astype(np.float64).ravel())
                 raw_texts.extend(rt_list)
+                cert_row_offset += int(tb_ids.shape[0])
     finally:
         model_cpu.to("cpu")
 
@@ -2696,7 +2768,7 @@ def _eval_text_cal_cert(
                     ftxt = _select_focal_window_v500(ct, win_c=fr_win, r0_peak_rel=pk_r)
                     if len(ftxt) >= 36:
                         q_c = sum(1 for ch in ftxt if ch in "「」『』“”\"'《》【】")
-                        if min(1.0, float(q_c) / max(4.0, len(ftxt) * 0.08)) < 0.25:
+                        if min(1.0, float(q_c) / max(4.0, len(ftxt) * 0.08)) < 0.65:
                             cand_idx.append(i)
                             cand_rows_f.append({"text": ftxt, "cal_role": "cert"})
                             cand_lens.append(len(ct))

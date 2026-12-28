@@ -48,6 +48,7 @@ QAT_STEPS="${QAT_STEPS:-}"
 LR="${LR:-}"
 INIT_CKPT="${INIT_CKPT:-}"
 WARM_START="${WARM_START:-0}"
+FRESH_TEXT_BASIN="${FRESH_TEXT_BASIN:-0}"
 RESET_TOK_SIDE_8_19="${RESET_TOK_SIDE_8_19:-0}"
 RESET_OMNI_LORA="${RESET_OMNI_LORA:-}"
 M3A_FLOOR_SEL="${M3A_FLOOR_SEL:-0.0}"
@@ -241,6 +242,7 @@ while [[ $# -gt 0 ]]; do
     --teacher-npz-dir) TEACHER_NPZ_DIR="$2"; shift 2 ;;
     --cacbench-id-holdout) CACBENCH_ID_HOLDOUT="$2"; shift 2 ;;
     --warm-start) WARM_START=1; shift ;;
+    --fresh-text-basin) FRESH_TEXT_BASIN=1; shift ;;
     --reset-tok-side-8-19) RESET_TOK_SIDE_8_19=1; shift ;;
     --reset-omni-lora) RESET_OMNI_LORA=1; shift ;;
     --no-reset-omni-lora) RESET_OMNI_LORA=0; shift ;;
@@ -672,7 +674,13 @@ run_train_stage() {
     used_global_init="1"
   fi
   local stg_bs="${BATCH_SIZE}"
-  if [[ "${stg}" == "m1-text" ]]; then
+  if [[ "${stg}" == "stage0-pretrain" && "${FRESH_TEXT_BASIN}" == "1" ]]; then
+    if [[ -n "${STAGE0_BATCH_SIZE:-}" ]]; then
+      stg_bs="${STAGE0_BATCH_SIZE}"
+    elif [[ "${GPU_MEM_MIB}" -ge 75000 ]]; then
+      stg_bs="256"
+    fi
+  elif [[ "${stg}" == "m1-text" ]]; then
     if [[ -n "${M1_BATCH_SIZE}" ]]; then
       stg_bs="${M1_BATCH_SIZE}"
     elif [[ "${GPU_MEM_MIB}" -ge 75000 ]]; then
@@ -688,11 +696,14 @@ run_train_stage() {
   if [[ -n "${CACBENCH_ID_HOLDOUT}" ]]; then
     extra_train_args+=(--cacbench-id-holdout "${CACBENCH_ID_HOLDOUT}")
   fi
-  if [[ -n "${ZCA_REF_CKPT}" && ( "${stg}" == "m1-text" || "${stg}" == "m2a-audio" || "${stg}" == "m2b-vision" ) ]]; then
+  if [[ -n "${ZCA_REF_CKPT}" && ( "${stg}" == "stage0-pretrain" || "${stg}" == "m1-text" || "${stg}" == "m2a-audio" || "${stg}" == "m2b-vision" ) ]]; then
     if [[ "${DRY_RUN}" != "1" && ! -f "${ZCA_REF_CKPT}" ]]; then
       die "ZCA_REF_CKPT not found: ${ZCA_REF_CKPT}"
     fi
     extra_train_args+=(--zca-ref-ckpt "${ZCA_REF_CKPT}")
+  fi
+  if [[ "${FRESH_TEXT_BASIN}" == "1" && ( "${stg}" == "stage0-pretrain" || "${stg}" == "m1-text" ) ]]; then
+    extra_train_args+=(--fresh-text-basin)
   fi
   if [[ "${stg}" == "m1-text" ]]; then
     extra_train_args+=(--specialist-steps "${SPECIALIST_STEPS}")
@@ -905,10 +916,12 @@ run_teachers
 # - Default RESET_OMNI_LORA=1 on WARM_START=1 so m3a-omni starts from clean lora_b=0 (unless explicitly overridden)
 if [[ -n "${INIT_CKPT}" || "${WARM_START}" == "1" ]]; then
   WARM_START="1"
-  [[ "${SKIP_STAGE0}" == "0" ]] && SKIP_STAGE0="1"
+  if [[ "${FRESH_TEXT_BASIN}" != "1" ]]; then
+    [[ "${SKIP_STAGE0}" == "0" ]] && SKIP_STAGE0="1"
+  fi
   [[ "${SKIP_M2B}" == "0" ]] && SKIP_M2B="1"
   [[ -z "${RESET_OMNI_LORA}" ]] && RESET_OMNI_LORA="1"
-  log "Plan-B warm-start active (init='${INIT_CKPT}'): WARM_START=1 SKIP_STAGE0=${SKIP_STAGE0} SKIP_M2B=${SKIP_M2B} RESET_TOK_SIDE_8_19=${RESET_TOK_SIDE_8_19} RESET_OMNI_LORA=${RESET_OMNI_LORA} TEXT_ONLY_OOF=${TEXT_ONLY_OOF} LARDO_PLAN=${LARDO_PLAN}"
+  log "Plan-B warm-start active (init='${INIT_CKPT}'): WARM_START=1 FRESH_TEXT_BASIN=${FRESH_TEXT_BASIN} SKIP_STAGE0=${SKIP_STAGE0} SKIP_M2B=${SKIP_M2B} RESET_TOK_SIDE_8_19=${RESET_TOK_SIDE_8_19} RESET_OMNI_LORA=${RESET_OMNI_LORA} TEXT_ONLY_OOF=${TEXT_ONLY_OOF} LARDO_PLAN=${LARDO_PLAN}"
 fi
 [[ -z "${RESET_OMNI_LORA}" ]] && RESET_OMNI_LORA="0"
 
@@ -949,12 +962,20 @@ fi
 #   -> m3a-omni -> m4a-lardo-qat -> m3b-sys2 -> m4b-calib-meta (TF32=0) -> eval+cacbench(v1+v2)
 # Never broadcast global STEPS/QAT_STEPS/LR/INIT_CKPT blindly across heterogeneous stages.
 if [[ "${SKIP_STAGE0}" != "1" ]]; then
-  run_train_stage "stage0-pretrain" "1" "${STAGE0_STEPS:-}" "" "${STAGE0_LR:-}" "${STAGE0_INIT_CKPT:-}"
+  if [[ "${FRESH_TEXT_BASIN}" == "1" ]]; then
+    run_train_stage "stage0-pretrain" "1" "${STAGE0_STEPS:-1200}" "" "${STAGE0_LR:-3.0e-4}" "${STAGE0_INIT_CKPT:-}"
+  else
+    run_train_stage "stage0-pretrain" "1" "${STAGE0_STEPS:-}" "" "${STAGE0_LR:-}" "${STAGE0_INIT_CKPT:-}"
+  fi
 else
   log "Skipping stage0-pretrain (SKIP_STAGE0=1; warm-starting directly into m1-text)"
 fi
 if [[ "${SKIP_M1}" != "1" ]]; then
-  run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-4000}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-5.5e-5}}" "${M1_INIT_CKPT:-}"
+  if [[ "${FRESH_TEXT_BASIN}" == "1" ]]; then
+    run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-6000}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-1.4e-4}}" "${M1_INIT_CKPT:-}"
+  else
+    run_train_stage "m1-text" "1" "${M1_STEPS:-${STEPS:-4000}}" "${M1_QAT_STEPS:-800}" "${M1_LR:-${LR:-5.5e-5}}" "${M1_INIT_CKPT:-}"
+  fi
 else
   log "Skipping m1-text (SKIP_M1=1)"
 fi

@@ -5060,8 +5060,10 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                     side[:nr] = s_t[:nr, :20]
                 clean_text = raw_text_in
             elif tok_obj is not None and raw_text_in:
+                _r0_pk = r.get("r0_ai_peak_rel")
+                _r0_pk_v = float(_r0_pk) if (_r0_pk is not None and math.isfinite(float(_r0_pk))) else None
                 ids, mask, side, clean_text, sub_offs_enc = _encode_head_tail_side20_v500(
-                    raw_text_in, L, tok_obj, charlm_obj, return_char_offsets=True
+                    raw_text_in, L, tok_obj, charlm_obj, r0_ai_peak_rel=_r0_pk_v, return_char_offsets=True
                 )
             else:
                 ids = torch.zeros((L,), dtype=torch.int32)
