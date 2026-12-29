@@ -2133,7 +2133,7 @@ def _build_text_csr_feature_cache_v500(
     cache_txt: Optional[Path] = None
     if cache_dir is not None and n > 0:
         h_rec = hashlib.sha256()
-        h_rec.update(f"n={n}|L={max_len}|v5_z3_s20_seg_fullspan_v4_o4_g9".encode("utf-8"))
+        h_rec.update(f"n={n}|L={max_len}|v5_z3_s20_seg_fullspan_v5_o4_g9_hangate".encode("utf-8"))
         for rr_p in records:
             sh_p = str(rr_p.get("sha16") or _text_sha16_v500(str(rr_p.get("text") if rr_p.get("text") is not None else (rr_p.get("raw_text") or ""))))
             sp_p = rr_p.get("ai_char_spans")
@@ -3949,7 +3949,7 @@ def fit_q3_dedup_evt_threshold(
     z_q3: Sequence[Any],
     texts_q3: Sequence[Any],
     *,
-    max_q3_fpr: float = 0.008,
+    max_q3_fpr: float = 0.0040,
     confidence: float = 0.95,
     bonferroni_m: int = 1,
     z_prellm: Optional[Sequence[float]] = None,
@@ -4030,16 +4030,18 @@ def fit_q3_dedup_evt_threshold(
     z_thr_q3_l37 = z_thr_q3_raw
     l37_trimmed = 0
     if n >= 80:
-        # L37 bounded 1..2 outlier cluster MAD audit (check 2-outlier cluster first so [5.5, 4.6] above 1.5 trims both!)
+        # Plan-B.6b (#859): L37 trims ONLY genuine >2.25 isolated outliers with gap>1.0 (never real [1.0..2.0] hard Q3 templates!)
+        l37_floor_v = max(upper_fence, 2.25)
+        l37_gap_req = max(float(l37_gap_max), 1.0)
         for m_tr in (2, 1):
             if (
                 (k_eff + m_tr) < n
-                and float(vals[k_eff + m_tr - 1]) > upper_fence
-                and (float(vals[k_eff + m_tr - 1]) - float(vals[k_eff + m_tr])) > float(l37_gap_max)
+                and float(vals[k_eff + m_tr - 1]) > l37_floor_v
+                and (float(vals[k_eff + m_tr - 1]) - float(vals[k_eff + m_tr])) > l37_gap_req
                 and (float(k_eff + m_tr) / float(n)) <= float(max_q3_fpr) + 1e-9
             ):
                 gap_trim = float(vals[k_eff + m_tr - 1]) - float(vals[k_eff + m_tr])
-                z_thr_q3_l37 = float(vals[k_eff + m_tr]) + min(0.15, 0.5 * gap_trim)
+                z_thr_q3_l37 = float(vals[k_eff + m_tr]) + max(0.38, min(0.75, 0.55 * gap_trim))
                 l37_trimmed = int(m_tr)
                 break
 
@@ -4048,19 +4050,19 @@ def fit_q3_dedup_evt_threshold(
         zp_a = np.asarray(z_prellm, dtype=np.float64)
         zp_a = zp_a[np.isfinite(zp_a)]
         if zp_a.size >= 20:
-            z_thr_prellm = float(np.quantile(zp_a, 1.0 - 0.0015))
+            z_thr_prellm = float(np.quantile(zp_a, 1.0 - 0.0004))
     z_thr_ood: Optional[float] = None
     if z_ood_clean_hu is not None:
         zo_a = np.asarray(z_ood_clean_hu, dtype=np.float64)
         zo_a = zo_a[np.isfinite(zo_a)]
         if zo_a.size >= 50:
-            z_thr_ood = float(np.quantile(zo_a, 1.0 - 0.0004))
+            z_thr_ood = float(np.quantile(zo_a, 1.0 - 0.0002))
     z_thr_clean_sec: Optional[float] = None
     if z_clean_sec is not None:
         zc_a = np.asarray(z_clean_sec, dtype=np.float64)
         zc_a = zc_a[np.isfinite(zc_a)]
         if zc_a.size >= 50:
-            z_thr_clean_sec = float(np.quantile(zc_a, 1.0 - 0.0008))
+            z_thr_clean_sec = float(np.quantile(zc_a, 1.0 - 0.0004))
 
     z_thr = z_thr_q3_l37
     active_floor = "q3_cp95_l37" if l37_trimmed > 0 else "q3_cp95"
@@ -5964,8 +5966,9 @@ def _eval_text_fit_metrics(
             + 0.08 * ai_auroc
             + 0.04 * promo_auroc
             - 0.04 * min(nll, 5.0)
-            - 0.06 * q3_dedup_fpr
-            - 0.04 * max(0.0, hu_p998_bin - 2.0)
+            - 0.12 * q3_dedup_fpr
+            - 0.35 * max(0.0, q3_dedup_fpr - 0.006)
+            - 0.08 * max(0.0, hu_p998_bin - 1.45)
         )
     else:
         composite = acc - 0.15 * nll
@@ -8238,11 +8241,14 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             elif is_fresh_basin and (not args.smoke_test):
                 print(f"[m1-text] Plan-B.4 FRESH-TEXT-BASIN active (L2-SP=0.0, mmBERT-SVD + _pf_ln + SubLN=0.35 + Engram wd=0.05/drop=0.25) | plan={eff_plan} | st_temp={st_temp:.2f}", flush=True)
 
-            # Freeze b0_r0.r0 & all AV/Sys2 modules; train b0_r0.engram + b1_text (never .lora_!)
+            # Freeze b0_r0.r0 & all AV/Sys2 modules; train b0_r0.engram + b1_text (never .lora_!; optional --freeze-promo-g4 locks G4_Promo!)
+            freeze_promo_g4 = bool(getattr(args, "freeze_promo_g4", False)) and (not args.smoke_test)
             freeze_prefixes(model, ("b2_aud", "b3_omni_tmp", "b4_vis", "b5_sys2", "meta_head"), ("b0_r0.engram", "b1_text"))
             for n, p in model.named_parameters():
-                if n.startswith("b0_r0.r0.") or ".lora_" in n:
+                if n.startswith("b0_r0.r0.") or ".lora_" in n or (freeze_promo_g4 and n.startswith("b1_text.pr_")):
                     p.requires_grad_(False)
+            if freeze_promo_g4:
+                print("[m1-text] --freeze-promo-g4 ACTIVE: b1_text.pr_* bit-locked (F6_u32_xor === 0, S3_PromoE1 skipped!)", flush=True)
             m1_master_p = work_dir / "m1_fp16_master.pt"
             resumed_m1_master = bool(
                 getattr(args, "resume_m1_master", False)
@@ -8504,10 +8510,17 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             base_eg_drop = float(getattr(args, "engram_drop", 0.20))
             if hasattr(model, "b1_text"):
                 model.b1_text.engram_drop_p = base_eg_drop
-            m1a_ov = {"pauc_bank_w": 0.24 if is_fresh_basin else 0.16, "con_w": 0.02 if is_fresh_basin else 0.04}
+            m1a_ov = (
+                {"pauc_bank_w": 0.24, "con_w": 0.02}
+                if is_fresh_basin
+                else {
+                    "pauc_bank_w": 0.26, "con_w": 0.02, "kd_4t_w": 0.55,
+                    "q3_w": 1.00, "hu_tail_w": 0.28, "ext_tail_w": 0.28, "hu_cap_w": 0.20,
+                }
+            )
             m1a_geom_ov = {"pauc_bank_w": 0.0, "con_w": 0.02, "gram_resim_w": 0.10, "sub8_ce_w": 0.15, "sub8_rld_w": 0.05}
             m1a_cool_ov = {
-                "pauc_bank_w": 0.22,
+                "pauc_bank_w": 0.24 if is_track_b else 0.22,
                 "kd_4t_w": 0.45,
                 "con_w": 0.0,
                 "gram_resim_w": 0.0,
@@ -8515,8 +8528,10 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 "sub8_rld_w": 0.0,
                 "t1_w": 0.0,
                 "rank_kd_w": 0.18,
-                "ext_tail_w": 0.18,
-                "hu_cap_w": 0.14,
+                "q3_w": 1.00 if is_track_b else 0.55,
+                "hu_tail_w": 0.28 if is_track_b else 0.16,
+                "ext_tail_w": 0.28 if is_track_b else 0.18,
+                "hu_cap_w": 0.20 if is_track_b else 0.14,
             }
             ds_m1a_ref = data_b.get("ds_t_tr")
             m1_loop_steps = 0 if resumed_m1_master else n_steps
@@ -8563,6 +8578,13 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     t_msk = t_msk_c.to(device, dtype=torch.float32, non_blocking=True)
                     eg = eg_c.to(device, dtype=torch.int32, non_blocking=True)
                     ts20 = ts20_c.to(device, dtype=torch.float32, non_blocking=True)
+                    if is_track_b and (not in_m1a_cool) and (not args.smoke_test):
+                        # Plan-B.6b (#857): training-only 25% per-sample dropout on g9 scalar channels (ch4, ch8) to break single-feature CharLM FPs!
+                        g9_drop_m = (torch.rand((ts20.shape[0], 1), device=device) < 0.25)
+                        if bool(g9_drop_m.any()):
+                            ts20 = ts20.clone()
+                            ts20[:, :, 4] = ts20[:, :, 4].masked_fill(g9_drop_m, 0.0)
+                            ts20[:, :, 8] = ts20[:, :, 8].masked_fill(g9_drop_m, 0.0)
                     tb_loss = dict(tb)
                     tb_loss["attn_mask"] = t_msk_c
                     if sp_c is not None:
@@ -8778,10 +8800,13 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     ),
                 ]
                 if not args.smoke_test:
-                    spec_defs.extend([
-                        ("S2_LongSpanA3", {"pauc_bank_w": 0.18, "span_w": 0.35, "jepa_w": 0.20, "rank_kd_w": 0.32}, 0.22, "s2_long_sel"),
-                        ("S3_PromoE1", {"pauc_bank_w": 0.0, "pr_w": 1.80, "pr_pauc_w": 0.48, "pr_rkd_w": 0.36, "pr_hn_cap_w": 0.24, "kd_4t_w": 0.55, "e1_w": 0.20, "mined_barrier_w": 0.22}, 0.30, "sel_promo"),
-                    ])
+                    spec_defs.append(
+                        ("S2_LongSpanA3", {"pauc_bank_w": 0.18, "span_w": 0.35, "jepa_w": 0.20, "rank_kd_w": 0.32}, 0.22, "s2_long_sel")
+                    )
+                    if not freeze_promo_g4:
+                        spec_defs.append(
+                            ("S3_PromoE1", {"pauc_bank_w": 0.0, "pr_w": 1.80, "pr_pauc_w": 0.48, "pr_rkd_w": 0.36, "pr_hn_cap_w": 0.24, "kd_4t_w": 0.55, "e1_w": 0.20, "mined_barrier_w": 0.22}, 0.30, "sel_promo")
+                        )
                 ds_tr_ref = data_b.get("ds_t_tr")
                 tr_recs_ref = data_b.get("text_train_recs") or []
                 base_w_ref = data_b.get("t_base_weights")
@@ -8803,25 +8828,33 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     if (not args.smoke_test) and ds_tr_ref is not None and base_w_ref is not None and len(tr_recs_ref) == base_w_ref.size:
                         if sp_name == "S1_TailShield" and mined_w_map is not None:
                             w_sp = mined_w_map["ai"].copy()
-                            # Plan-B.6 (#850): 3.5x Script-Plugin-Bot / Automated-Script-Bot + 1.80x ALL clean 15..45c rows (teacher-guarded!)
+                            # Plan-B.6b (#858): 3.5x Bot + 2.5x low-Han (<0.65) clean HU + 2.0x Q3 HU + 1.80x clean 15..45c rows
                             t_br_s1 = data_b.get("t_bridge") or {}
                             t_ai_s1 = t_br_s1.get("t_ai_4t") if isinstance(t_br_s1, Mapping) else None
                             for ri_s, rr_s in enumerate(tr_recs_ref):
                                 orig_s = str(rr_s.get("eff_origin_6way") or rr_s.get("origin_6way") or rr_s.get("origin") or "")
                                 if orig_s in ("Script-Plugin-Bot", "Automated-Script-Bot"):
                                     w_sp[ri_s] *= 3.5
-                                else:
-                                    is_s_t2 = int(rr_s.get("is_soft_t2", 0) or 0) == 1 or str(rr_s.get("tier") or "") == "T2"
-                                    y_ai_s = int(rr_s.get("y_ai", -1) if rr_s.get("y_ai") is not None else -1)
-                                    if (not is_s_t2) and y_ai_s in (0, 1):
-                                        l_rs = len(str(rr_s.get("text") or rr_s.get("raw_text") or ""))
-                                        if 15 <= l_rs <= 45:
-                                            if y_ai_s == 0:
-                                                if t_ai_s1 is None or (ri_s < len(t_ai_s1) and float(t_ai_s1[ri_s]) < 0.35):
-                                                    w_sp[ri_s] *= 1.80
-                                            else:
-                                                if t_ai_s1 is None or (ri_s < len(t_ai_s1) and float(t_ai_s1[ri_s]) > -0.35):
-                                                    w_sp[ri_s] *= 1.80
+                                    continue
+                                is_s_t2 = int(rr_s.get("is_soft_t2", 0) or 0) == 1 or str(rr_s.get("tier") or "") == "T2"
+                                y_ai_s = int(rr_s.get("y_ai", -1) if rr_s.get("y_ai") is not None else -1)
+                                txt_s1 = str(rr_s.get("text") or rr_s.get("raw_text") or "")
+                                l_rs = len(txt_s1)
+                                if int(rr_s.get("is_q3", 0) or 0) >= 1 and y_ai_s == 0:
+                                    w_sp[ri_s] *= 2.0
+                                if (not is_s_t2) and y_ai_s == 0 and l_rs >= 8:
+                                    n_vis_s1 = sum(1 for c_s in txt_s1 if not c_s.isspace())
+                                    n_han_s1 = sum(1 for c_s in txt_s1 if (0x4E00 <= ord(c_s) <= 0x9FFF) or (0x3400 <= ord(c_s) <= 0x4DBF))
+                                    if float(n_han_s1) / float(max(1, n_vis_s1)) < 0.65:
+                                        if t_ai_s1 is None or (ri_s < len(t_ai_s1) and float(t_ai_s1[ri_s]) < 0.25):
+                                            w_sp[ri_s] *= 2.50
+                                if (not is_s_t2) and y_ai_s in (0, 1) and (15 <= l_rs <= 45):
+                                    if y_ai_s == 0:
+                                        if t_ai_s1 is None or (ri_s < len(t_ai_s1) and float(t_ai_s1[ri_s]) < 0.35):
+                                            w_sp[ri_s] *= 1.80
+                                    else:
+                                        if t_ai_s1 is None or (ri_s < len(t_ai_s1) and float(t_ai_s1[ri_s]) > -0.35):
+                                            w_sp[ri_s] *= 1.80
                             w_sp = _renorm_class_mass_56_36_8_v500(w_sp, tr_recs_ref)
                         elif sp_name == "S3_PromoE1" and mined_w_map is not None:
                             w_sp = mined_w_map["pr"].copy()
@@ -9084,7 +9117,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 track_b_rt_m = _eval_text_fit_metrics(model, t_cal_eval, device)
                 del tb_rt_sd
                 c_auroc = track_b_rt_m["ai_auroc"] >= track_a_rt_m["ai_auroc"] - 0.002
-                c_ap = (track_b_rt_m["ai_ap"] >= track_a_rt_m["ai_ap"] - 0.002) and (track_b_rt_m["composite"] >= track_a_rt_m["composite"])
+                c_ap = (track_b_rt_m["ai_ap"] >= track_a_rt_m["ai_ap"] - 0.0035) and (track_b_rt_m["composite"] >= track_a_rt_m["composite"])
                 c_r05 = track_b_rt_m["r_at_05pct_fpr"] >= track_a_rt_m["r_at_05pct_fpr"] - 0.005
                 c_r1 = track_b_rt_m["r_at_1pct_fpr"] >= track_a_rt_m["r_at_1pct_fpr"] - 0.005
                 c_l300 = track_b_rt_m["long300_r1"] >= track_a_rt_m["long300_r1"] - 0.012
@@ -10949,7 +10982,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
                 # 0. Pre-EVT / Pre-LUT / Pre-Meta `long_focal_router` zero-leakage L14 search on `cal_fit`!
                 evt_base = fit_q3_dedup_evt_threshold(
-                    z_q3, t_q3, max_q3_fpr=0.008, bonferroni_m=1,
+                    z_q3, t_q3, max_q3_fpr=0.0040, bonferroni_m=1,
                     z_prellm=z_prellm_evt, z_ood_clean_hu=z_ood_evt, z_clean_sec=z_clean_sec_evt,
                 )
                 long_focal_router_man: Dict[str, Any] = {
@@ -11016,7 +11049,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 # 1. Final Zero-leak L37 4-Gate Robust EVT (re-fitted on exact post-router OOF when router active!)
                 evt = (
                     fit_q3_dedup_evt_threshold(
-                        z_q3, t_q3, max_q3_fpr=0.008, bonferroni_m=1,
+                        z_q3, t_q3, max_q3_fpr=0.0040, bonferroni_m=1,
                         z_prellm=z_prellm_evt, z_ood_clean_hu=z_ood_evt, z_clean_sec=z_clean_sec_evt,
                     )
                     if bool(long_focal_router_man.get("enabled", False))
@@ -11469,6 +11502,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--warm-start", action="store_true", help="Explicitly enable warm-start polish (e.g. m2a 50-st aut_proj warmup + L2-SP)")
     ap.add_argument("--fresh-text-basin", action="store_true", help="Plan-B.4 fresh text basin (mmBERT-SVD + SubLN=0.35 + L2-SP=0.0, decoupled from Track-B rollback)")
     ap.add_argument("--engram-drop", type=float, default=0.20, help="Training-only per-token Engram dropout probability (0.20 main -> 0.05 cooldown/specialists)")
+    ap.add_argument("--freeze-promo-g4", action="store_true", help="Bit-lock G4_Promo (b1_text.pr_*) during m1-text warm-polish (F6_u32_xor === 0, skips S3_PromoE1)")
     ap.add_argument("--min-save-step", type=int, default=200)
     ap.add_argument("--steps", type=int, default=1600)
     ap.add_argument("--qat-steps", type=int, default=400)

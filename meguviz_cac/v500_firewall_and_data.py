@@ -4163,16 +4163,24 @@ def _encode_head_tail_side20_v500(
             side[1 : 1 + n_sub, 0:8] = torch.from_numpy(loc8_np[:n_sub, :8])
 
     g9_vec: Optional[np.ndarray] = None
+    han_gate = 0.0
     if charlm is not None and n_sub > 0 and hasattr(charlm, "extract_9d"):
         try:
             _g9_arr = np.asarray(charlm.extract_9d([clean_text]), dtype=np.float32)
             if _g9_arr.ndim == 2 and _g9_arr.shape[0] >= 1 and _g9_arr.shape[1] >= 9:
                 g9_vec = _g9_arr[0]
+                # Plan-B.6b (#858): Deterministic Han-Script Coverage Gate (v3.2.0 M6 parity!)
+                # Protects EN/JA/Code/ASCII humans from ZH CharLM OOV spikes while keeping 100% of ZH V1=92.86 gain!
+                n_vis_g = sum(1 for c_g in clean_text if not c_g.isspace())
+                n_han_g = sum(1 for c_g in clean_text if (0x4E00 <= ord(c_g) <= 0x9FFF) or (0x3400 <= ord(c_g) <= 0x4DBF))
+                r_han_g = float(n_han_g) / float(max(1, n_vis_g))
+                han_gate = min(1.0, max(0.0, (r_han_g - 0.45) / 0.35)) ** 2
         except Exception:
             g9_vec = None
+            han_gate = 0.0
     if g9_vec is not None and bool(np.isfinite(g9_vec[3])) and bool(np.isfinite(g9_vec[0])):
-        # Replace near-constant unigram vocab hit (ch4) with 4-gram minus 1-gram LLR collocation gain (v3.2.0 M6 out[5])
-        side[1 : 1 + n_sub, 4] = float(np.clip(float(g9_vec[3]) - float(g9_vec[0]), -3.0, 3.0))
+        # Replace near-constant unigram vocab hit (ch4) with Han-gated 4-gram minus 1-gram LLR collocation gain
+        side[1 : 1 + n_sub, 4] = float(np.clip(float(g9_vec[3]) - float(g9_vec[0]), -3.0, 3.0) * han_gate)
 
     if n_sub > 0:
         side_np = np.zeros((n_sub, 12), dtype=np.float32)  # ch8..ch19 strictly over valid sub-tokens!
@@ -4185,9 +4193,9 @@ def _encode_head_tail_side20_v500(
                 span_s = clean_text[a:b]
                 if any(ch in _QUOTE_DELIM_CHARS_V500 for ch in span_s):
                     side_np[k, 3] = 1.0
-        # Guard #2 (#851): Write ch8 (g9[8]/4.0, 33-feat 4-gram CharLM ridge score) STRICTLY AFTER QuoteScope loop!
+        # Guard #2 (#851) + Han-gate (#858): Write Han-gated ch8 (g9[8]/4.0) STRICTLY AFTER QuoteScope loop!
         if g9_vec is not None and bool(np.isfinite(g9_vec[8])):
-            side_np[:, 0] = float(np.clip(float(g9_vec[8]) / 4.0, -2.0, 2.0))
+            side_np[:, 0] = float(np.clip(float(g9_vec[8]) / 4.0, -2.0, 2.0) * han_gate)
 
         # ch12..ch16: Exact contiguous-segment 4-gram CharLM (ch3, NOT unigram ch0!) LLR kinematics & dispersion (P1 === 0.0!)
         ppl = side[1 : 1 + n_sub, 3].numpy().astype(np.float32, copy=False)

@@ -244,6 +244,7 @@ while [[ $# -gt 0 ]]; do
     --warm-start) WARM_START=1; shift ;;
     --fresh-text-basin) FRESH_TEXT_BASIN=1; shift ;;
     --engram-drop) ENGRAM_DROP="$2"; shift 2 ;;
+    --freeze-promo-g4) FREEZE_PROMO_G4=1; shift ;;
     --reset-tok-side-8-19) RESET_TOK_SIDE_8_19=1; shift ;;
     --reset-omni-lora) RESET_OMNI_LORA=1; shift ;;
     --no-reset-omni-lora) RESET_OMNI_LORA=0; shift ;;
@@ -708,6 +709,9 @@ run_train_stage() {
   fi
   if [[ -n "${ENGRAM_DROP:-}" && "${stg}" == "m1-text" ]]; then
     extra_train_args+=(--engram-drop "${ENGRAM_DROP}")
+  fi
+  if [[ "${FREEZE_PROMO_G4:-0}" == "1" && "${stg}" == "m1-text" ]]; then
+    extra_train_args+=(--freeze-promo-g4)
   fi
   if [[ "${stg}" == "stage0-pretrain" || "${stg}" == "m1-text" ]]; then
     if [[ -n "${TEACHER_NPZ_DIR}" ]]; then
