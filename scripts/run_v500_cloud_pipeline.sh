@@ -928,10 +928,10 @@ fi
 pull_and_verify_v405_shards
 run_teachers
 
-# Auto-enable Plan-B warm-start guards when --init-ckpt or --warm-start is active ([ARB-3] & #790):
-# - Never auto-force RESET_TOK_SIDE_8_19 on INIT_CKPT (tpv3 tok_side_fc1[:, 8:20] is already trained; stays default 0)
-# - Default RESET_OMNI_LORA=1 on WARM_START=1 so m3a-omni starts from clean lora_b=0 (unless explicitly overridden)
-if [[ -n "${INIT_CKPT}" || "${WARM_START}" == "1" ]]; then
+# Auto-enable Plan-B warm-start guards when --init-ckpt, --warm-start, or --zca-ref-ckpt is active ([ARB-3], #790, [P0-OMNI-B8-1]):
+# - Under FRESH_TEXT_BASIN=1 + ZCA_REF_CKPT=tpv3.zip, b1_text runs fresh stage0+m1 (SKIP_STAGE0=0) while b2..b5 are
+#   warm-grafted from tpv3 ([P0-NEON-1]), locking SKIP_M2B=1 (auto-triggering 150st m2b --ocr-adapter-only), RESET_OMNI_LORA=1, m2a=250st, m3a=1200st!
+if [[ -n "${INIT_CKPT}" || "${WARM_START}" == "1" || -n "${ZCA_REF_CKPT}" ]]; then
   WARM_START="1"
   if [[ "${FRESH_TEXT_BASIN}" != "1" ]]; then
     [[ "${SKIP_STAGE0}" == "0" ]] && SKIP_STAGE0="1"

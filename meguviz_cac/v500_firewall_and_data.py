@@ -5479,7 +5479,8 @@ def build_text_sample_weights_v500(
         if ok_ai and y_ai_f >= 0.5 and is_soft == 0 and t_len >= 260:
             w = max(w, 2.20)
         if is_soft == 0 and 15 <= t_len <= 45:
-            w = max(w, 1.30)
+            # Plan-B.8 ([P0-TRAIN-B8-2]): contrast-preserving multiplicative boost (never flattens D3_stealth/Q3/s8==1 under 56/36/8 renorm!)
+            w = min(float(max_weight_cap), w * 1.22)
         if _safe_float(r.get("is_targeted_v215"), 0.0)[0] > 0.5:
             w = min(float(max_weight_cap), w * 1.20)
         raw_w[i] = min(float(max_weight_cap), max(0.25, w))

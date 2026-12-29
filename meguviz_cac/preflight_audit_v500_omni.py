@@ -1921,15 +1921,53 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
     t_out2 = [f"q3_b2_tpl_{i}" for i in range(200)]
     evt_out2 = tr_mod.fit_q3_dedup_evt_threshold(z_out2, t_out2, max_q3_fpr=0.015, bonferroni_m=1)
     assert int(evt_out2["l37_trimmed"]) == 2 and float(evt_out2["z_thr_q3_l37"]) < 3.0, f"Plan-B.2 L37 2-outlier trim failed: {evt_out2}"
-    # Plan-B.7 (#903) Affine-Equivariant Relative L37 check: B6e isolated outlier [+1.064, -0.073, ...] trimmed cleanly to z_ood=0.566!
+    # Plan-B.7 (#903) + Plan-B.8 ([P0-CALIB-13]) Affine-Equivariant Relative L37 check: B6e isolated outlier [+1.064, -0.073, ...] trimmed cleanly to z_ood=0.566!
     z_b6e_syn = np.concatenate([[1.064, -0.073, -0.647], rng_pr.normal(-2.2, 0.35, 315)])
     t_b6e_syn = [f"q3_b7_tpl_{i}" for i in range(318)]
-    z_ood_syn = np.concatenate([[0.5661, 0.5661, 0.5661], rng_pr.normal(-2.0, 0.4, 4997)])
+    z_ood_syn = np.concatenate([[0.5661, 0.5661, 0.5661, 0.5661], rng_pr.normal(-2.0, 0.4, 4996)])
     evt_b7 = tr_mod.fit_q3_dedup_evt_threshold(z_b6e_syn, t_b6e_syn, max_q3_fpr=0.0040, bonferroni_m=1, z_ood_clean_hu=z_ood_syn)
     assert int(evt_b7["l37_trimmed"]) == 1 and abs(float(evt_b7["z_thr"]) - 0.5661) < 1e-3, f"Plan-B.7 Relative L37 B6e check failed: {evt_b7}"
     # Shift equivariance check: z -> z + 1.75 MUST shift z_thr by exact +1.75!
     evt_b7_sh = tr_mod.fit_q3_dedup_evt_threshold(z_b6e_syn + 1.75, t_b6e_syn, max_q3_fpr=0.0040, bonferroni_m=1, z_ood_clean_hu=z_ood_syn + 1.75)
     assert abs((float(evt_b7_sh["z_thr"]) - float(evt_b7["z_thr"])) - 1.75) < 1e-5, f"Plan-B.7 Relative L37 shift-equivariance failed: {evt_b7_sh}"
+    # Plan-B.8 (#915-#919) regression locks: masked lex_drop ts20, ZCA_REF_CKPT warm-start, stage0+m1 graft, unlocked 15-bin LUT, fast CSR mining parity!
+    assert "ts_m = ts_s.masked_fill(m_pos.unsqueeze(-1), 0.0)" in tr_txt, "Plan-B.8 [P0-ARCH-B8-1] lex_drop ts20 mask missing!"
+    assert "0.65, 0.90" in tr_txt and "_ece_brier_np(pv, y_va, n_bins=15)" in tr_txt, "Plan-B.8 [P0-CALIB-14] unlocked 15-bin LUT missing!"
+    assert 'if [[ -n "${INIT_CKPT}" || "${WARM_START}" == "1" || -n "${ZCA_REF_CKPT}" ]]; then' in sh_txt, "Plan-B.8 [P0-OMNI-B8-1] ZCA_REF_CKPT warm-start guard missing!"
+    assert 'any(s in stages_to_run for s in ("stage0-pretrain", "m1-text"))' in tr_txt, "Plan-B.8 [P0-OMNI-B8-2] stage0+m1 tpv3 b2..b5 graft missing!"
+    assert "(not is_fresh_basin) and dual_kd_p" in tr_txt, "Plan-B.8 [P0-TRAIN-B8-1] dual_kd fresh-basin guard missing!"
+    # Plan-B.8 ([P0-SPEED-B8-1] / [P0-NEON-B8-2]): 32-row live bit-exact parity check between fast CSR mining and ds_scan!
+    _rng_cs = np.random.default_rng(20260919)
+    _n_cs = 32
+    _lens_cs = _rng_cs.integers(6, 48, size=_n_cs)
+    _offs_cs = np.concatenate([[0], np.cumsum(_lens_cs)]).astype(np.int64)
+    _tot_cs = int(_offs_cs[-1])
+    _ids_cs = _rng_cs.integers(8, 200, size=_tot_cs, dtype=np.int32)
+    _side_cs = _rng_cs.normal(0.0, 0.5, size=(_tot_cs, 20)).astype(np.float16)
+    _fc_cs = {"offsets": _offs_cs, "ids": _ids_cs, "side_f16": _side_cs}
+    _recs_cs = [{"text": f"syn_{i}", "has_ai": 1.0, "y_ai": int(i % 2), "has_pr": 1.0, "y_pr": int(i % 3 == 0)} for i in range(_n_cs)]
+    _w_cs = np.ones((_n_cs,), dtype=np.float64)
+    _w_fast, _m_fast = tr_mod._run_full_scan_hard_mining_v500(
+        m_b4, _recs_cs, _w_cs,
+        feature_cache=_fc_cs, teacher_bridge=None, tokenizer_path=None, charlm_path=None,
+        max_len=64, engram_prime_mod=int(m_b4.cfg.engram_prime_mod),
+        device=torch.device("cpu"), amp_dtype=torch.float32, use_amp=False, batch_size=16,
+    )
+    _recs_ref = [dict(r, token_ids=_ids_cs[int(_offs_cs[i]):int(_offs_cs[i+1])].tolist(), tok_side20=_side_cs[int(_offs_cs[i]):int(_offs_cs[i+1])].astype(np.float32).tolist()) for i, r in enumerate(_recs_cs)]
+    _w_ref, _m_ref = tr_mod._run_full_scan_hard_mining_v500(
+        m_b4, _recs_ref, _w_cs,
+        feature_cache=None, teacher_bridge=None, tokenizer_path=None, charlm_path=None,
+        max_len=64, engram_prime_mod=int(m_b4.cfg.engram_prime_mod),
+        device=torch.device("cpu"), amp_dtype=torch.float32, use_amp=False, batch_size=16,
+    )
+    for _wk in sorted(set(_w_fast.keys()) | set(_w_ref.keys())):
+        assert np.allclose(_w_fast[_wk], _w_ref[_wk], atol=1e-6), f"Plan-B.8 [P0-NEON-B8-2] CSR mining {_wk} mismatch!"
+    assert (
+        int(_m_fast["n_scanned"]) == int(_m_ref["n_scanned"]) == _n_cs
+        and int(_m_fast["n_boosted_ai_fp"]) == int(_m_ref["n_boosted_ai_fp"])
+        and int(_m_fast["n_boosted_ai_fn"]) == int(_m_ref["n_boosted_ai_fn"])
+        and int(_m_fast["n_boosted_pr_fp"]) == int(_m_ref["n_boosted_pr_fp"])
+    ), f"Plan-B.8 [P0-NEON-B8-2] CSR mining count mismatch: {_m_fast} vs {_m_ref}"
 
     # 8. Zero-touch tensorleap/ + tensorleap_backbone.py check
     import subprocess as _sp
