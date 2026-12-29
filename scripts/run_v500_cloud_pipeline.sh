@@ -394,9 +394,9 @@ case "${GPU_SM}" in
     ;;
 esac
 
-MIN_DISK_GIB=150
-if [[ "${TEXT_ONLY_OOF}" == "1" ]]; then
-  MIN_DISK_GIB=40
+MIN_DISK_GIB="${MIN_DISK_GIB:-150}"
+if [[ "${TEXT_ONLY_OOF}" == "1" || ( "${SKIP_SHARD_PULL}" == "1" && "${SKIP_TEACHERS}" == "1" ) ]]; then
+  MIN_DISK_GIB=30
 fi
 if [[ "${DRY_RUN}" != "1" && "${SMOKE_ONLY}" != "1" && "${DISK_AVAIL_GIB}" -lt "${MIN_DISK_GIB}" ]]; then
   die "Insufficient free disk (${DISK_AVAIL_GIB} GiB < ${MIN_DISK_GIB} GiB required)."
