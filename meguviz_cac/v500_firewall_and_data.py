@@ -4047,6 +4047,26 @@ def select_foveated_3zone_indices_v500(
     return idx
 
 
+def _extract_b6_hangate_ch48_v500(clean_text: str, charlm: Any) -> Tuple[float, float]:
+    """Plan-B.7 (#902): Train-only doc-constant `(ch4_v5, ch8_v5)` sidecar for lossless `dual_b6_model` teacher ONLY (never fed to student/eval/ONNX!)."""
+    if charlm is None or (not clean_text) or (not hasattr(charlm, "extract_9d")):
+        return 0.0, 0.0
+    try:
+        g9_arr = np.asarray(charlm.extract_9d([clean_text]), dtype=np.float32)
+        if g9_arr.ndim != 2 or g9_arr.shape[0] < 1 or g9_arr.shape[1] < 9:
+            return 0.0, 0.0
+        g9_vec = g9_arr[0]
+        n_vis_g = sum(1 for c_g in clean_text if not c_g.isspace())
+        n_han_g = sum(1 for c_g in clean_text if (0x4E00 <= ord(c_g) <= 0x9FFF) or (0x3400 <= ord(c_g) <= 0x4DBF))
+        r_han_g = float(n_han_g) / float(max(1, n_vis_g))
+        han_gate = min(1.0, max(0.0, (r_han_g - 0.45) / 0.35)) ** 2
+        c4 = float(np.clip(float(g9_vec[3]) - float(g9_vec[0]), -3.0, 3.0) * han_gate) if (bool(np.isfinite(g9_vec[3])) and bool(np.isfinite(g9_vec[0]))) else 0.0
+        c8 = float(np.clip(float(g9_vec[8]) / 4.0, -2.0, 2.0) * han_gate) if bool(np.isfinite(g9_vec[8])) else 0.0
+        return c4, c8
+    except Exception:
+        return 0.0, 0.0
+
+
 def _encode_head_tail_side20_v500(
     raw_text: str,
     max_len: int,
@@ -4162,40 +4182,18 @@ def _encode_head_tail_side20_v500(
         elif int(loc8_np.shape[0]) >= n_sub:
             side[1 : 1 + n_sub, 0:8] = torch.from_numpy(loc8_np[:n_sub, :8])
 
-    g9_vec: Optional[np.ndarray] = None
-    han_gate = 0.0
-    if charlm is not None and n_sub > 0 and hasattr(charlm, "extract_9d"):
-        try:
-            _g9_arr = np.asarray(charlm.extract_9d([clean_text]), dtype=np.float32)
-            if _g9_arr.ndim == 2 and _g9_arr.shape[0] >= 1 and _g9_arr.shape[1] >= 9:
-                g9_vec = _g9_arr[0]
-                # Plan-B.6b (#858): Deterministic Han-Script Coverage Gate (v3.2.0 M6 parity!)
-                # Protects EN/JA/Code/ASCII humans from ZH CharLM OOV spikes while keeping 100% of ZH V1=92.86 gain!
-                n_vis_g = sum(1 for c_g in clean_text if not c_g.isspace())
-                n_han_g = sum(1 for c_g in clean_text if (0x4E00 <= ord(c_g) <= 0x9FFF) or (0x3400 <= ord(c_g) <= 0x4DBF))
-                r_han_g = float(n_han_g) / float(max(1, n_vis_g))
-                han_gate = min(1.0, max(0.0, (r_han_g - 0.45) / 0.35)) ** 2
-        except Exception:
-            g9_vec = None
-            han_gate = 0.0
-    if g9_vec is not None and bool(np.isfinite(g9_vec[3])) and bool(np.isfinite(g9_vec[0])):
-        # Replace near-constant unigram vocab hit (ch4) with Han-gated 4-gram minus 1-gram LLR collocation gain
-        side[1 : 1 + n_sub, 4] = float(np.clip(float(g9_vec[3]) - float(g9_vec[0]), -3.0, 3.0) * han_gate)
-
+    # Plan-B.7 (`v6_o4_clean`, #902): Restore ch4=loc8[:,4] (B4 native unigram hit) & ch8=(qscope==0) (ZERO g9[8] Q3 poison!),
+    # while keeping ch12..16 = Order-4 4-gram CharLM (ch3) kinematics!
     if n_sub > 0:
         side_np = np.zeros((n_sub, 12), dtype=np.float32)  # ch8..ch19 strictly over valid sub-tokens!
         for k in range(n_sub):
             a, b = sub_offs[k]
             qs = int(qscope[a:b].max()) if (b > a and qscope.size > 0) else 0
-            if qs in (1, 2):
-                side_np[k, qs] = 1.0
+            side_np[k, max(0, min(2, qs))] = 1.0
             if b > a:
                 span_s = clean_text[a:b]
                 if any(ch in _QUOTE_DELIM_CHARS_V500 for ch in span_s):
                     side_np[k, 3] = 1.0
-        # Guard #2 (#851) + Han-gate (#858): Write Han-gated ch8 (g9[8]/4.0) STRICTLY AFTER QuoteScope loop!
-        if g9_vec is not None and bool(np.isfinite(g9_vec[8])):
-            side_np[:, 0] = float(np.clip(float(g9_vec[8]) / 4.0, -2.0, 2.0) * han_gate)
 
         # ch12..ch16: Exact contiguous-segment 4-gram CharLM (ch3, NOT unigram ch0!) LLR kinematics & dispersion (P1 === 0.0!)
         ppl = side[1 : 1 + n_sub, 3].numpy().astype(np.float32, copy=False)
@@ -5045,6 +5043,7 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                 is_hu_clean = 1.0
 
         sub_offs_enc: List[Tuple[int, int]] = []
+        b6_g9_ch48 = torch.zeros((2,), dtype=torch.float32)
         used_cache = False
         if (not did_splice) and (self.feature_cache is not None) and (r.get("token_ids") is None):
             fc_off = self.feature_cache.get("offsets")
@@ -5059,6 +5058,9 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                     ids[:n_c] = torch.from_numpy(np.asarray(self.feature_cache["ids"][s_c : s_c + n_c], dtype=np.int32).copy())
                     mask[:n_c] = 1.0
                     side[:n_c] = torch.from_numpy(np.asarray(self.feature_cache["side_f16"][s_c : s_c + n_c], dtype=np.float32))
+                fc_g9 = self.feature_cache.get("b6_g9_f16")
+                if fc_g9 is not None and idx < len(fc_g9):
+                    b6_g9_ch48 = torch.from_numpy(np.asarray(fc_g9[idx], dtype=np.float32).copy())
                 fc_span = self.feature_cache.get("span_u8")
                 span_mask = torch.zeros((L,), dtype=torch.float32)
                 has_span_f = 0.0
@@ -5105,6 +5107,8 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
                 ids, mask, side, clean_text, sub_offs_enc = _encode_head_tail_side20_v500(
                     raw_text_in, L, tok_obj, charlm_obj, r0_ai_peak_rel=_r0_pk_v, return_char_offsets=True
                 )
+                c4_b6, c8_b6 = _extract_b6_hangate_ch48_v500(clean_text, charlm_obj)
+                b6_g9_ch48 = torch.tensor([c4_b6, c8_b6], dtype=torch.float32)
             else:
                 ids = torch.zeros((L,), dtype=torch.int32)
                 mask = torch.zeros((L,), dtype=torch.float32)
@@ -5241,6 +5245,7 @@ class TextCommentDatasetV500(torch.utils.data.Dataset):
             "attn_mask": mask,
             "eg_ids": compute_engram_ids_v500(ids, vocab_mod=self.engram_prime_mod),
             "tok_side20": side,
+            "b6_g9_ch48": b6_g9_ch48,
             "span_mask": span_mask,
             "has_span": torch.tensor(has_span_f, dtype=torch.float32),
             "has_ai": torch.tensor(has_ai, dtype=torch.float32),

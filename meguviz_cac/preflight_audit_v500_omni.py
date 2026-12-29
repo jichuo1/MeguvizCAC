@@ -1773,7 +1773,7 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
     assert c_wrap1_b5 == c_base_b5 and m_wrap1_b5.has_reply_hdr == 1.0, f"Plan-B.5 <REPLY_HDR> <MENTION> strip failed: {c_wrap1_b5!r}"
     assert c_wrap2_b5 == c_base_b5 and m_wrap2_b5.has_reply_hdr == 1.0, f"Plan-B.5 回复 @user strip failed: {c_wrap2_b5!r}"
     assert c_bot_b5.startswith("回复"), f"Plan-B.5 bare bot trap wrongly stripped: {c_bot_b5!r}"
-    assert "v5_z3_s20_seg_fullspan_v5_o4_g9_hangate" in tr_txt, "Plan-B.6b CSR v5_o4_g9_hangate cache tag missing!"
+    assert "v5_z3_s20_seg_fullspan_v6_o4_clean_b6g9" in tr_txt, "Plan-B.7 CSR v6_o4_clean_b6g9 cache tag missing!"
     assert '"kd_4t_w": 0.45' in tr_txt and '"neg_tail_envelope_1dof"' in tr_txt and "max_hn_fpr: float = 0.0030" in tr_txt, (
         "Plan-B.6b cooldown kd_4t_w=0.45 / 1-DOF neg-tail focal router / Promo 0.0030 missing!"
     )
@@ -1784,47 +1784,53 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
     assert 'if [[ "${stg}" == "stage0-pretrain" || "${stg}" == "m1-text" ]]; then' in sh_txt, (
         "Plan-B.6 Guard #1b: stage0-pretrain missing --teacher-npz-dir forwarding in .sh!"
     )
-    # Plan-B.6b (#849 + #858) live tok_side20 verification: 4-gram ch3 kinematics + Han-gated ch4/ch8 + P1 === 0.0!
-    class _MockCharLMPlanB6:
+    # Plan-B.7 (`v6_o4_clean`, #902) live tok_side20 verification: native B4 ch4/ch8 (ZERO g9[8]!) + 4-gram ch3 kinematics + P1 === 0.0!
+    class _MockCharLMPlanB7:
         def extract_token_local_8ch(self, _txt: str, offs: Any) -> np.ndarray:
             arr = np.zeros((len(offs), 8), dtype=np.float32)
             for idx_k in range(1, max(1, len(offs) - 1)):
                 arr[idx_k, 0] = 0.0  # unigram ch0 flat -> if kinematics read ch0, vel/acc/std5 would be 0!
                 arr[idx_k, 3] = float(idx_k) * 0.5  # 4-gram ch3 ramp -> vel == 0.5!
-                arr[idx_k, 4] = 1.0  # legacy unigram hit -> MUST be overwritten by Han-gated g9[3]-g9[0]!
+                arr[idx_k, 4] = 1.0  # native B4 unigram hit -> MUST be preserved in v6_o4_clean!
             return arr
         def extract_9d(self, _txts: Any) -> np.ndarray:
             return np.asarray([[0.25, 0.0, 0.0, 1.75, 0.0, 0.0, 0.0, 0.0, -2.40]], dtype=np.float32)
-    class _MockTokPlanB6:
+    class _MockTokPlanB7:
         bos_id, eos_id, unk_id, byte_offset = 1, 2, 7, 12032
         def encode_with_offsets(self, s: str) -> Any:
             return [10 + i for i in range(len(s))], [(i, i + 1) for i in range(len(s))]
-    _, mk_b6, sd_b6, _ = data_mod._encode_head_tail_side20_v500(
-        "测试这段短评的四元组信息增益", 32, _MockTokPlanB6(), _MockCharLMPlanB6(),
+    _, mk_b7, sd_b7, cl_b7 = data_mod._encode_head_tail_side20_v500(
+        "测试“引用”短评的四元组信息增益", 32, _MockTokPlanB7(), _MockCharLMPlanB7(),
     )
-    n_v_b6 = int((mk_b6 > 0.5).sum().item()) - 2
-    assert n_v_b6 >= 3, f"Plan-B.6b mock text too short: {n_v_b6}"
-    assert abs(float(sd_b6[1, 4].item()) - 1.50) < 1e-5, f"Plan-B.6b ZH ch4 failed: {sd_b6[1, 4].item()}"
-    assert abs(float(sd_b6[1, 8].item()) - (-0.60)) < 1e-5, f"Plan-B.6b ZH ch8 failed: {sd_b6[1, 8].item()}"
-    assert abs(float(sd_b6[2, 12].item()) - 0.50) < 1e-4, f"Plan-B.6b ch12 velocity did NOT use 4-gram ch3: {sd_b6[2, 12].item()}"
-    assert float(sd_b6[0].abs().max().item()) == 0.0 and float(sd_b6[1 + n_v_b6 :].abs().max().item()) == 0.0, "Plan-B.6b P1 pad/BOS leak!"
-    # Plan-B.6b (#858): English/Code/JA low-Han text MUST gate ch4 & ch8 to exact 0.0 (zero ZH CharLM OOV spike!)
-    _, _, sd_en_b6, _ = data_mod._encode_head_tail_side20_v500(
-        "PyTorch 2.6 benchmark on CUDA 12.8", 48, _MockTokPlanB6(), _MockCharLMPlanB6(),
+    n_v_b7 = int((mk_b7 > 0.5).sum().item()) - 2
+    assert n_v_b7 >= 6, f"Plan-B.7 mock text too short: {n_v_b7}"
+    assert abs(float(sd_b7[1, 4].item()) - 1.0) < 1e-5, f"Plan-B.7 v6_o4_clean ch4 did NOT keep loc8[:,4]: {sd_b7[1, 4].item()}"
+    assert abs(float(sd_b7[1, 8].item()) - 1.0) < 1e-5, f"Plan-B.7 v6_o4_clean unquoted ch8 != 1.0: {sd_b7[1, 8].item()}"
+    assert abs(float(sd_b7[4, 8].item()) - 0.0) < 1e-5 and float(sd_b7[4, 9].item()) == 1.0, (
+        f"Plan-B.7 v6_o4_clean quoted QuoteScope broken: ch8={sd_b7[4,8].item()}, ch9={sd_b7[4,9].item()}"
     )
-    assert float(sd_en_b6[:, 4].abs().max().item()) == 0.0 and float(sd_en_b6[:, 8].abs().max().item()) == 0.0, (
-        f"Plan-B.6b (#858) Han-gate failed to zero EN ch4/ch8: ch4={sd_en_b6[1,4].item()}, ch8={sd_en_b6[1,8].item()}"
-    )
-    # Plan-B.6c (#872/#873) live GPU B4 ts20 schema adapter check: ch4 non-ASCII mask, ch8 qscope==0, ch12 ch0 vel & zero pad!
+    assert abs(float(sd_b7[2, 12].item()) - 0.50) < 1e-4, f"Plan-B.7 ch12 velocity did NOT use 4-gram ch3: {sd_b7[2, 12].item()}"
+    assert float(sd_b7[0].abs().max().item()) == 0.0 and float(sd_b7[1 + n_v_b7 :].abs().max().item()) == 0.0, "Plan-B.7 P1 pad/BOS leak!"
+    # Plan-B.7 (#902): Train-only b6_g9_ch48 helper preserves exact Han-gated (1.50, -0.60) on ZH and (0.0, 0.0) on EN!
+    c4_zh_b7, c8_zh_b7 = data_mod._extract_b6_hangate_ch48_v500(cl_b7, _MockCharLMPlanB7())
+    assert abs(c4_zh_b7 - 1.50) < 1e-5 and abs(c8_zh_b7 - (-0.60)) < 1e-5, f"Plan-B.7 ZH b6_g9 sidecar failed: {(c4_zh_b7, c8_zh_b7)}"
+    c4_en_b7, c8_en_b7 = data_mod._extract_b6_hangate_ch48_v500("PyTorch 2.6 benchmark on CUDA 12.8", _MockCharLMPlanB7())
+    assert c4_en_b7 == 0.0 and c8_en_b7 == 0.0, f"Plan-B.7 EN Han-gate failed: {(c4_en_b7, c8_en_b7)}"
+    # Plan-B.7 (#902) live GPU B4 & B6 ts20 schema adapters check: B4 ch12..16-only, B6 b6_g9_ch48 injection & None passthrough!
     _ts_a = torch.zeros((1, 8, 20), dtype=torch.float32)
     _mk_a = torch.tensor([[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
-    _ts_a[0, 1:5, 0] = torch.tensor([1.0, 2.0, 0.0, 4.0])  # ch0 LLR (tok 3 = ASCII/0)
-    _ts_a[0, 1:5, 5] = torch.tensor([1.0, 1.0, 0.0, 1.0])  # ch5 bigram hit (tok 3 = ASCII/0)
-    _ts_a[0, 2, 9] = 1.0  # quoted tok -> ch8 MUST be 0.0!
+    _ts_a[0, 1:5, 0] = torch.tensor([1.0, 2.0, 0.0, 4.0])
+    _ts_a[0, 1:5, 4] = torch.tensor([1.0, 1.0, 0.0, 1.0])
+    _ts_a[0, 1:5, 8] = torch.tensor([1.0, 0.0, 1.0, 1.0])
+    _ts_a[0, 2, 9] = 1.0
     _ts_b4 = tr_mod._adapt_ts20_to_b4_schema_v500(_ts_a, _mk_a)
-    assert float(_ts_b4[0, 1, 4].item()) == 1.0 and float(_ts_b4[0, 3, 4].item()) == 0.0, f"Plan-B.6c B4 ch4 mask failed: {_ts_b4[0,1:5,4]}"
-    assert float(_ts_b4[0, 1, 8].item()) == 1.0 and float(_ts_b4[0, 2, 8].item()) == 0.0, f"Plan-B.6c B4 ch8 qscope failed: {_ts_b4[0,1:5,8]}"
-    assert abs(float(_ts_b4[0, 2, 12].item()) - 1.0) < 1e-5 and float(_ts_b4[0, 0].abs().max().item()) == 0.0 and float(_ts_b4[0, 5:].abs().max().item()) == 0.0, "Plan-B.6c B4 ch12/pad check failed!"
+    assert float(_ts_b4[0, 1, 4].item()) == 1.0 and float(_ts_b4[0, 3, 4].item()) == 0.0, f"Plan-B.7 B4 ch4 preservation failed: {_ts_b4[0,1:5,4]}"
+    assert float(_ts_b4[0, 1, 8].item()) == 1.0 and float(_ts_b4[0, 2, 8].item()) == 0.0, f"Plan-B.7 B4 ch8 preservation failed: {_ts_b4[0,1:5,8]}"
+    assert abs(float(_ts_b4[0, 2, 12].item()) - 1.0) < 1e-5 and float(_ts_b4[0, 0].abs().max().item()) == 0.0 and float(_ts_b4[0, 5:].abs().max().item()) == 0.0, "Plan-B.7 B4 ch12/pad check failed!"
+    _ts_b6 = tr_mod._adapt_ts20_to_b6_schema_v500(_ts_a, _mk_a, torch.tensor([[1.50, -0.60]], dtype=torch.float32))
+    assert abs(float(_ts_b6[0, 1, 4].item()) - 1.50) < 1e-5 and abs(float(_ts_b6[0, 2, 8].item()) - (-0.60)) < 1e-5, "Plan-B.7 B6 ch4/ch8 injection failed!"
+    assert float(_ts_b6[0, 0].abs().max().item()) == 0.0 and float(_ts_b6[0, 5:].abs().max().item()) == 0.0, "Plan-B.7 B6 P1 pad/BOS leak!"
+    assert tr_mod._adapt_ts20_to_b6_schema_v500(_ts_a, _mk_a, None) is _ts_a, "Plan-B.7 [P1-OMNI-3] B6 None passthrough failed!"
     # Plan-B.6 (#848) 1-DOF Negative-Tail Envelope long_focal_router live check (enables with 0 cal_fit HAH TP gain & 0 neg FPs!)
     rng_fr = np.random.default_rng(20260848)
     zf_fit_b6 = np.concatenate([rng_fr.normal(-1.8, 0.5, 400), rng_fr.normal(2.8, 0.4, 60)])
@@ -1915,6 +1921,15 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
     t_out2 = [f"q3_b2_tpl_{i}" for i in range(200)]
     evt_out2 = tr_mod.fit_q3_dedup_evt_threshold(z_out2, t_out2, max_q3_fpr=0.015, bonferroni_m=1)
     assert int(evt_out2["l37_trimmed"]) == 2 and float(evt_out2["z_thr_q3_l37"]) < 3.0, f"Plan-B.2 L37 2-outlier trim failed: {evt_out2}"
+    # Plan-B.7 (#903) Affine-Equivariant Relative L37 check: B6e isolated outlier [+1.064, -0.073, ...] trimmed cleanly to z_ood=0.566!
+    z_b6e_syn = np.concatenate([[1.064, -0.073, -0.647], rng_pr.normal(-2.2, 0.35, 315)])
+    t_b6e_syn = [f"q3_b7_tpl_{i}" for i in range(318)]
+    z_ood_syn = np.concatenate([[0.5661, 0.5661, 0.5661], rng_pr.normal(-2.0, 0.4, 4997)])
+    evt_b7 = tr_mod.fit_q3_dedup_evt_threshold(z_b6e_syn, t_b6e_syn, max_q3_fpr=0.0040, bonferroni_m=1, z_ood_clean_hu=z_ood_syn)
+    assert int(evt_b7["l37_trimmed"]) == 1 and abs(float(evt_b7["z_thr"]) - 0.5661) < 1e-3, f"Plan-B.7 Relative L37 B6e check failed: {evt_b7}"
+    # Shift equivariance check: z -> z + 1.75 MUST shift z_thr by exact +1.75!
+    evt_b7_sh = tr_mod.fit_q3_dedup_evt_threshold(z_b6e_syn + 1.75, t_b6e_syn, max_q3_fpr=0.0040, bonferroni_m=1, z_ood_clean_hu=z_ood_syn + 1.75)
+    assert abs((float(evt_b7_sh["z_thr"]) - float(evt_b7["z_thr"])) - 1.75) < 1e-5, f"Plan-B.7 Relative L37 shift-equivariance failed: {evt_b7_sh}"
 
     # 8. Zero-touch tensorleap/ + tensorleap_backbone.py check
     import subprocess as _sp
