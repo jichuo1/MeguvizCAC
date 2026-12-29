@@ -9264,6 +9264,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         # Keep S1's warm populated pAUC bank & Promo queue alive for m1d eval-mode QAT!
                         warm_qat_bank = sp_bank_obj
                         warm_qat_pr_q = sp_pr_q
+                    last_sp_sd = (
+                        {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                        if (dual_kd_active and best_sp_step != spec_steps_cfg)
+                        else None
+                    )
                     sp_sd = best_sp_sd if best_sp_sd is not None else {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                     sp_m = best_sp_m if best_sp_m is not None else _eval_text_fit_metrics(model, t_cal_eval, device)
                     l36_chk = _check_l36_same_basin_v500(
@@ -9279,8 +9284,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     }
                     if l36_chk["passed"] or args.smoke_test:
                         soup_pool_sds[sp_name] = sp_sd
-                    if dual_kd_active and best_sp_step != spec_steps_cfg:
-                        last_sp_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    if last_sp_sd is not None and (l36_chk["passed"] or args.smoke_test):
                         soup_pool_sds[f"{sp_name}_last"] = last_sp_sd
                     if not args.smoke_test:
                         print(f"[m1:{sp_name}@{best_sp_step}] sel={sp_m['composite']:.5f} L300={sp_m['long300_r1']:.4f} promo={sp_m['sel_promo']:.5f} L36={l36_chk}", flush=True)
