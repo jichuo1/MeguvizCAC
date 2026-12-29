@@ -2361,6 +2361,17 @@ def _adapt_ts20_to_b4_schema_v500(ts20: torch.Tensor, attn_mask: torch.Tensor) -
     return out
 
 
+def _pgeo_logit_v500(z4: torch.Tensor, z6: torch.Tensor) -> torch.Tensor:
+    """Plan-B.6e (#890/#893/#894): Exact overflow/underflow-free FP32 logit(sqrt(sigmoid(z4) * sigmoid(z6)))."""
+    z4_f = z4.float().clamp(-30.0, 30.0)
+    z6_f = z6.float().clamp(-30.0, 30.0)
+    sp4 = F.softplus(-z4_f)
+    sp6 = F.softplus(-z6_f)
+    half_sp = 0.5 * (sp4 + sp6)
+    lse3 = torch.logaddexp(torch.logaddexp(-z4_f, -z6_f), -(z4_f + z6_f))
+    return half_sp - lse3 + torch.log1p(torch.exp(-half_sp))
+
+
 def _compute_dual_basin_kd_loss_v500(
     out: Mapping[str, torch.Tensor],
     out_b4: Mapping[str, torch.Tensor],
@@ -2369,7 +2380,7 @@ def _compute_dual_basin_kd_loss_v500(
     *,
     include_gt_q3: bool = True,
 ) -> torch.Tensor:
-    """Plan-B.6d (#880/#881/#882): Pure Scale-Locked Corridor-Weighted Dual-Basin KD + Null-Space Promo Trunk Anchor (0 TopPush shift!)."""
+    """Plan-B.6e (#894): Label-Free Probability-Geometric-Mean (`z_pgeo`) Dual-Basin KD across ALL 500K rows (incl. has_ai==0 Promos!), unclamped 4x disagreement weight, zero-conflict `lg3_dual`, Null-Space Promo Trunk Anchor."""
     z_ai = out["z_ai"].float()
     dev = z_ai.device
     z_b4 = out_b4["z_ai"].detach().float()
@@ -2377,30 +2388,36 @@ def _compute_dual_basin_kd_loss_v500(
     lg3_stu = out["logit_ai_3"].float()
     lg3_b4 = out_b4["logit_ai_3"].detach().float()
     lg3_b6 = out_b6["logit_ai_3"].detach().float()
-    lg3_dual = 0.50 * lg3_b4 + 0.50 * lg3_b6
-    z_dual = 0.50 * z_b4 + 0.50 * z_b6
+
+    z_pgeo = _pgeo_logit_v500(z_b4, z_b6)
+    z_dual = z_pgeo
 
     y_ai = tb_l["y_ai"].to(dev, dtype=torch.float32, non_blocking=True)
     has_ai = tb_l.get("has_ai", (y_ai >= 0).float()).to(dev, dtype=torch.float32, non_blocking=True)
     is_soft = tb_l.get("is_soft_t2", torch.zeros_like(has_ai)).to(dev, dtype=torch.float32, non_blocking=True)
     is_q3 = tb_l.get("is_q3", torch.zeros_like(has_ai)).to(dev, dtype=torch.float32, non_blocking=True)
-    # Asymmetric clean-HU disagreement veto: when B6 spikes >0.75 above B4 on a verified human, pull toward B4!
-    neg_veto = (has_ai > 0.5) & (y_ai < 0.5) & (is_soft < 0.5) & ((z_b6 - z_b4) > 0.75)
-    z_dual = torch.where(neg_veto, torch.minimum(z_dual, 0.65 * z_b4 + 0.35 * z_b6), z_dual)
-    lg3_dual = torch.where(neg_veto.unsqueeze(-1), 0.65 * lg3_b4 + 0.35 * lg3_b6, lg3_dual)
+    # Clean-HU / Q3 disagreement cap: turns (+8.5, -0.95) into -0.70!
+    neg_veto = (has_ai > 0.5) & (y_ai < 0.5) & (is_soft < 0.5) & (((z_b6 - z_b4).abs() > 1.25) | (is_q3 > 0.5))
+    z_dual = torch.where(neg_veto, torch.minimum(z_pgeo, torch.minimum(z_b4, z_b6) + 0.25), z_dual)
 
-    m = (has_ai > 0.5).float()
-    m_den = m.sum().clamp(min=1.0)
-    # 2.5x corridor-weighted MSE across [-1.5, +3.5] (exact r@0.5% / Q3 / B3 / len_15_45 operating band!)
+    # Zero-conflict Jacobian-mixed 3-way `lg3_dual`: exact log-odds match to `z_dual` (0.000000 mismatch!)
+    w4 = torch.sigmoid(F.softplus(z_b6.clamp(-30.0, 30.0)) - F.softplus(z_b4.clamp(-30.0, 30.0))).unsqueeze(-1)
+    lg3_mix = w4 * lg3_b4 + (1.0 - w4) * lg3_b6
+    z_mix3 = torch.logsumexp(lg3_mix[:, 1:], dim=-1) - lg3_mix[:, 0] - _LN2
+    lg3_dual = torch.cat([lg3_mix[:, :1], lg3_mix[:, 1:] + (z_dual - z_mix3).unsqueeze(-1)], dim=-1)
+
+    # Label-free KD across 100% of batch rows (unlocks all 213K `has_ai==0` commercial Promo rows = exact V2 Q3 domain!)
     corridor_w = 1.0 + 1.5 * ((z_dual > -1.5) & (z_dual < 3.5)).float()
-    l_hub = F.smooth_l1_loss(z_ai.clamp(-10.0, 10.0), z_dual.clamp(-10.0, 10.0), beta=0.35, reduction="none")
-    l_cor = ((z_ai - z_dual).clamp(-6.0, 6.0) ** 2) * corridor_w
-    l_bce = F.binary_cross_entropy_with_logits(z_ai / 2.0, torch.sigmoid(z_dual / 2.0), reduction="none") * 4.0
+    disagree_w = 1.0 + 3.0 * ((z_b6 - z_b4).abs() > 1.25).float()
+    l_hub = F.smooth_l1_loss(z_ai.clamp(-14.0, 14.0), z_dual.clamp(-14.0, 14.0), beta=0.35, reduction="none") * disagree_w
+    # Unclamped SmoothL1 corridor loss (fixes B6d `.clamp(-6,6)**2` zero-gradient dead zone on z>+7.5 Q3 spikes!)
+    l_cor = F.smooth_l1_loss(z_ai, z_dual, beta=0.8, reduction="none") * 2.0 * corridor_w * disagree_w
+    l_bce = F.binary_cross_entropy_with_logits(z_ai / 2.0, torch.sigmoid(z_dual / 2.0), reduction="none") * 4.0 * disagree_w
     l_kl3 = _fp32_xlogy_kl(
         F.softmax(lg3_dual / 1.5, dim=-1),
         F.log_softmax(lg3_stu / 1.5, dim=-1),
     ) * 2.25
-    l_dual_exact = ((0.35 * l_hub + 0.25 * l_cor + 0.25 * l_bce + 0.15 * l_kl3) * m).sum() / m_den
+    l_dual_exact = (0.35 * l_hub + 0.25 * l_cor + 0.25 * l_bce + 0.15 * l_kl3).mean()
 
     # Null-Space Promo Trunk Anchor (#880/#881/#882): freezes shared trunk subspace wrt frozen G4_Promo (0.8882 PR-AUC!)
     l_pr_self = F.smooth_l1_loss(out["z_pr"].float(), out_b6["z_pr"].detach().float(), beta=0.5)
@@ -2423,14 +2440,10 @@ def _compute_dual_basin_kd_loss_v500(
     if not include_gt_q3:
         return l_dual_exact + 0.25 * l_pr_self + 0.10 * l_span_dual
 
-    # Scale-aligned clean GT BCE (z_bin = z_ai + ln(2), 0.75x on T2 soft) + gentle Q3 ceiling cap (> +0.35)
-    w_gt = m * torch.where(is_soft > 0.5, z_ai.new_full((), 0.75), z_ai.new_full((), 1.0))
-    l_gt_bce = (
-        F.binary_cross_entropy_with_logits(z_ai + _LN2, y_ai.clamp(0.0, 1.0), reduction="none") * w_gt
-    ).sum() / w_gt.sum().clamp(min=1.0)
+    # Pure teacher KD (l_gt_bce = 0.0 -> zero post-step-500 noisy hard-label overfitting!) + gentle Q3 ceiling cap (> +0.10)
     q3_m = (has_ai > 0.5) & (is_q3 > 0.5) & (y_ai < 0.5)
-    l_q3_cap = (F.relu(z_ai - 0.35) ** 2)[q3_m].mean() if bool(q3_m.any()) else z_ai.new_tensor(0.0)
-    return 0.85 * l_dual_exact + 0.15 * (l_gt_bce + 0.25 * l_q3_cap) + 0.25 * l_pr_self + 0.10 * l_span_dual
+    l_q3_cap = (F.relu(z_ai - 0.10) ** 2)[q3_m].mean() if bool(q3_m.any()) else z_ai.new_tensor(0.0)
+    return l_dual_exact + 0.25 * l_pr_self + 0.10 * l_span_dual + 0.08 * l_q3_cap
 
 
 # ---------------------------------------------------------------------------
@@ -4128,11 +4141,10 @@ def fit_q3_dedup_evt_threshold(
     feasible = k_cp >= 0
     k_eff = min(max(0, k_cp), max(0, n - 1)) if feasible else 0
     if k_eff == 0:
-        # Plan-B.6d (#880/#882): bounded Q3 safety margin + >=1.05 floor for large n>=80 (0/92 V2 Q3, never 0.741!)
-        if n >= 80:
-            z_thr_q3_raw = max(float(vals[0]) + 1e-3, min(1.25, max(1.05, float(vals[0]) + 0.45)))
-        else:
-            z_thr_q3_raw = max(float(vals[0]) + 1e-3, min(1.15, float(vals[0]) + 0.35))
+        # Plan-B.6e (#893/#894): Zero-clamp data-driven Q3 margin (never artificially forces 1.25 above z_thr_ood!)
+        z_thr_q3_raw = float(vals[0]) + (
+            min(0.08, max(1e-3, 0.15 * max(0.0, float(vals[0] - vals[1])))) if n >= 2 else 1e-3
+        )
     else:
         gap_k = max(0.0, float(vals[k_eff - 1]) - float(vals[k_eff]))
         z_thr_q3_raw = float(vals[k_eff]) + min(1e-2, 0.5 * gap_k)
@@ -4147,7 +4159,7 @@ def fit_q3_dedup_evt_threshold(
     z_thr_q3_l37 = z_thr_q3_raw
     l37_trimmed = 0
     if n >= 80:
-        # Plan-B.6d (#880/#882): L37 trims ONLY genuine >2.25 isolated outliers with gap>1.0, floored at >=1.05!
+        # Plan-B.6e (#893/#894): L37 trims ONLY genuine >2.25 isolated outliers with gap>1.0, natural floor >=0.88!
         l37_floor_v = max(upper_fence, 2.25)
         l37_gap_req = max(float(l37_gap_max), 1.0)
         for m_tr in (2, 1):
@@ -4158,7 +4170,7 @@ def fit_q3_dedup_evt_threshold(
                 and (float(k_eff + m_tr) / float(n)) <= float(max_q3_fpr) + 1e-9
             ):
                 gap_trim = float(vals[k_eff + m_tr - 1]) - float(vals[k_eff + m_tr])
-                z_thr_q3_l37 = max(1.05, float(vals[k_eff + m_tr]) + max(0.38, min(0.75, 0.55 * gap_trim)))
+                z_thr_q3_l37 = max(0.88, float(vals[k_eff + m_tr]) + max(0.38, min(0.75, 0.55 * gap_trim)))
                 l37_trimmed = int(m_tr)
                 break
 
@@ -4173,7 +4185,7 @@ def fit_q3_dedup_evt_threshold(
         zo_a = np.asarray(z_ood_clean_hu, dtype=np.float64)
         zo_a = zo_a[np.isfinite(zo_a)]
         if zo_a.size >= 50:
-            z_thr_ood = float(np.quantile(zo_a, 1.0 - 0.00026))
+            z_thr_ood = float(np.quantile(zo_a, 1.0 - 0.00025))
     z_thr_clean_sec: Optional[float] = None
     if z_clean_sec is not None:
         zc_a = np.asarray(z_clean_sec, dtype=np.float64)
@@ -6058,7 +6070,7 @@ def _eval_text_fit_metrics(
         vals_q3 = sorted(best_by_tpl.values(), reverse=True)
         if nonq3_neg.size >= 10 and vals_q3:
             q3_dedup_fpr = float(np.mean(np.asarray(vals_q3, dtype=np.float64) > thr_1pct))
-            q3_top1_excess = max(0.0, float(vals_q3[0]) - float(thr_05pct))
+            q3_top1_excess = max(0.0, float(vals_q3[0]) - (float(thr_1pct) - 1.00))
         thr_k1 = (0.5 * (vals_q3[0] + vals_q3[1])) if len(vals_q3) >= 2 else (vals_q3[0] + 1e-3)
         pred_k1 = za > thr_k1
         tp = int((pred_k1 & (ya > 0.5)).sum())
@@ -6101,7 +6113,7 @@ def _eval_text_fit_metrics(
             - 0.02 * min(nll, 5.0)
             - 0.12 * q3_dedup_fpr
             - 0.35 * max(0.0, q3_dedup_fpr - 0.006)
-            - 0.03 * min(q3_top1_excess, 2.5)
+            - 0.06 * min(q3_top1_excess, 2.5)
         )
     else:
         composite = acc - 0.15 * nll
@@ -8452,14 +8464,14 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         _dq3.append(_tb_c["is_q3"].numpy())
                 _dz4a = np.concatenate(_dz4); _dz6a = np.concatenate(_dz6); _dya = np.concatenate(_dy); _dq3a = np.concatenate(_dq3)
                 _dm_p = _dya > 0.5; _dm_n = _dya < 0.5
-                _dens = 0.50 * _dz4a + 0.50 * _dz6a
+                _dens = _pgeo_logit_v500(torch.from_numpy(_dz4a), torch.from_numpy(_dz6a)).numpy()
                 _dq995 = float(np.quantile(_dens[_dm_n], 0.995)) if _dm_n.any() else 0.0
                 _dq990 = float(np.quantile(_dens[_dm_n], 0.990)) if _dm_n.any() else 0.0
                 _dr05 = float(np.mean(_dens[_dm_p] >= _dq995)) if _dm_p.any() else 0.0
                 _dr10 = float(np.mean(_dens[_dm_p] >= _dq990)) if _dm_p.any() else 0.0
                 _dq3_top = np.round(np.sort(_dens[(_dq3a > 0.5) & _dm_n])[::-1][:3], 2).tolist() if ((_dq3a > 0.5) & _dm_n).any() else []
                 print(
-                    f"[m1-text] Plan-B.6c DUAL-BASIN KD ACTIVE (b4={dual_kd_p}) | cal_fit 0.5*B4+0.5*B6 ceiling: "
+                    f"[m1-text] Plan-B.6e z_pgeo DUAL-BASIN KD ACTIVE (b4={dual_kd_p}) | cal_fit z_pgeo(B4,B6) ceiling: "
                     f"r05={_dr05:.5f} r10={_dr10:.5f} q3_top3={_dq3_top}",
                     flush=True,
                 )
@@ -9058,6 +9070,23 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 for sp_idx, (sp_name, sp_ov, sp_cf_w, sp_sel_key) in enumerate(spec_defs):
                     model.load_state_dict({k: v.to(device) for k, v in anchor_sd.items()}, strict=True)
                     _invalidate_model_caches(model)
+                    if dual_kd_active and sp_name == "S1_TailShield" and (not args.smoke_test):
+                        # Plan-B.6e (#891/#893/#894): Step-0 0.20x surgical attenuation on all 4 verified AI ch4/ch8 entry points (0s CSR rebuild, F6_u32_xor === 0!)
+                        _ch48_targets = (
+                            ("b1_text.tok_side_fc1.weight", (4, 8)),
+                            ("b1_text.ai_depth_router.fc1.weight", (6, 10)),
+                            ("b1_text.ai_cadence.in_proj.weight", (4, 8)),
+                            ("b1_text.ai_span_holo.side_proj.weight", (4, 8)),
+                        )
+                        _pmap_s1 = dict(model.named_parameters())
+                        _att_cnt = 0
+                        with torch.no_grad():
+                            for _pn, _cols in _ch48_targets:
+                                _pp = _pmap_s1.get(_pn)
+                                if _pp is not None and _pp.ndim == 2 and max(_cols) < _pp.shape[1]:
+                                    _pp.data[:, list(_cols)] *= 0.20
+                                    _att_cnt += 1
+                        print(f"[m1:S1_TailShield] Step-0 0.20x ch4/ch8 attenuation applied to {_att_cnt}/4 AI entry layers (G4_Promo untouched!)", flush=True)
                     sub8_head.load_state_dict({k: v.to(device) for k, v in m1a_aux_sds["sub8"].items()}, strict=True)
                     aux_emb_proj.load_state_dict({k: v.to(device) for k, v in m1a_aux_sds["emb"].items()}, strict=True)
                     aux_t1_head.load_state_dict({k: v.to(device) for k, v in m1a_aux_sds["t1"].items()}, strict=True)
@@ -9149,13 +9178,16 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                             persistent_workers=False,
                         ))
                         owns_sp_cyc = True
-                    # Plan-B.6d (#880/#881/#882): True cross-basin Born-Again schedule (`2.8e-5 -> 1.5e-6`, `1.5x` AI/side heads, light trunk L2-SP=1.5e-5, 0 head L2-SP!)
+                    # Plan-B.6e (#894): Unshackled z_pgeo Born-Again schedule (4.0e-5 -> 1.5e-6, 2.0x ch4/ch8 side layers, L2-SP=0.0!)
                     if dual_kd_active:
-                        sp_lr = min(4.0e-5, max(1.0e-5, float(args.lr)))
+                        sp_lr = min(4.5e-5, max(1.0e-5, float(args.lr)))
                         sp_min_lr = 1.5e-6
                         dual_lr_mults = [
+                            ("b1_text.tok_side_", 2.0),
+                            ("b1_text.ai_span_holo.side_proj", 2.0),
+                            ("b1_text.ai_depth_router", 2.0),
+                            ("b1_text.ai_cadence", 2.0),
                             ("b1_text.ai_", 1.5),
-                            ("b1_text.tok_side_", 1.5),
                             ("b1_text.word_", 0.5),
                             ("b0_r0.engram", 0.5),
                         ]
@@ -9177,7 +9209,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         _build_l2sp_anchors(model, [("b1_text.pr_", 1e-5)], exclude_substrings=(".lora_",))
                         if is_promo_g4_only
                         else (
-                            _build_l2sp_anchors(model, [("b1_text.blocks.", 1.5e-5)], exclude_substrings=(".lora_",))
+                            []
                             if dual_kd_active
                             else _build_l2sp_anchors(model, [("b1_text.", 4e-5), ("b0_r0.engram", 1.5e-5)], exclude_substrings=(".lora_",))
                         )
@@ -9276,10 +9308,17 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                     with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                                         out_b4_sp = dual_b4_model.forward_text(t_ids, t_msk, eg, _adapt_ts20_to_b4_schema_v500(ts20, t_msk), return_features=True)
                                         out_b6_sp = dual_b6_model.forward_text(t_ids, t_msk, eg, ts20, return_features=True)
+                                ts20_stu = ts20
+                                if dual_kd_active and (not args.smoke_test):
+                                    # Plan-B.6e (#891/#893/#894): 50% training-only student ch4/ch8 dropout (teachers see full ts20!)
+                                    _drop48 = (torch.rand((ts20.shape[0], 1), device=device) < 0.50).to(ts20.dtype)
+                                    ts20_stu = ts20.clone()
+                                    ts20_stu[:, :, 4] = ts20_stu[:, :, 4] * (1.0 - _drop48)
+                                    ts20_stu[:, :, 8] = ts20_stu[:, :, 8] * (1.0 - _drop48)
                                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                                    out = model.forward_text(t_ids, t_msk, eg, ts20, return_features=True)
+                                    out = model.forward_text(t_ids, t_msk, eg, ts20_stu, return_features=True)
                                     if dual_kd_active and out_b4_sp is not None and out_b6_sp is not None:
-                                        # Plan-B.6d (#880/#881/#882): PURE scale-locked dual-basin KD (ZERO TopPush pAUC logit-bias shift!)
+                                        # Plan-B.6e (#894): Pure label-free z_pgeo dual-basin KD across all 500K rows!
                                         loss_s = _compute_dual_basin_kd_loss_v500(out, out_b4_sp, out_b6_sp, tb_l, include_gt_q3=True)
                                     else:
                                         out_e1 = model.forward_text(e_ids, e_msk, e_eg, e_ts20) if (eff_k_e1 > 0) else None
@@ -9303,7 +9342,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                 m_ev_s = _eval_text_fit_metrics(model, t_cal_eval, device)
                                 sc_ev_s = float(m_ev_s[sp_sel_key])
                                 if dual_kd_active:
-                                    # Measure exact cal_fit convergence to 0.5*B4 + 0.5*B6 target!
+                                    # Measure exact cal_fit convergence to z_pgeo(B4, B6) target!
                                     _mae_d = _corr_d = 0.0
                                     if dual_b4_model is not None and dual_b6_model is not None:
                                         _zs_l, _ze_l = [], []
@@ -9317,9 +9356,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                                 _eg = _eg.to(device, dtype=torch.int32, non_blocking=True)
                                                 _ts = _ts.to(device, dtype=torch.float32, non_blocking=True)
                                                 _zs_l.append(model.forward_text(_ti, _tm, _eg, _ts)["z_ai"].float().cpu().numpy())
-                                                _zb4_c = dual_b4_model.forward_text(_ti, _tm, _eg, _adapt_ts20_to_b4_schema_v500(_ts, _tm))["z_ai"].float().cpu().numpy()
-                                                _zb6_c = dual_b6_model.forward_text(_ti, _tm, _eg, _ts)["z_ai"].float().cpu().numpy()
-                                                _ze_l.append(0.50 * _zb4_c + 0.50 * _zb6_c)
+                                                _zb4_c = dual_b4_model.forward_text(_ti, _tm, _eg, _adapt_ts20_to_b4_schema_v500(_ts, _tm))["z_ai"].float()
+                                                _zb6_c = dual_b6_model.forward_text(_ti, _tm, _eg, _ts)["z_ai"].float()
+                                                _ze_l.append(_pgeo_logit_v500(_zb4_c, _zb6_c).cpu().numpy())
                                         _zsa = np.concatenate(_zs_l); _zea = np.concatenate(_ze_l)
                                         _mae_d = float(np.mean(np.abs(_zsa - _zea)))
                                         _corr_d = float(np.corrcoef(_zsa, _zea)[0, 1]) if _zsa.size > 2 else 0.0
@@ -9330,10 +9369,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                         f"s15={m_ev_s.get('short15_45_r05',0):.4f}, r1={m_ev_s['r_at_1pct_fpr']:.4f}, "
                                         f"L300={m_ev_s['long300_r1']:.4f}, prAP={m_ev_s['promo_ap']:.4f}, "
                                         f"q3FPR={m_ev_s['q3_dedup_fpr']:.4f}, hu998={m_ev_s['hu_p998_bin']:.2f}, "
-                                        f"mae={_mae_d:.3f}, corr={_corr_d:.5f})",
+                                        f"mae_pgeo={_mae_d:.3f}, corr_pgeo={_corr_d:.5f})",
                                         flush=True,
                                     )
-                                if sc_ev_s > best_sp_score:
+                                _min_best_st = 1 if (args.smoke_test or not dual_kd_active) else max(1, spec_steps_cfg // 2)
+                                if (st_i >= _min_best_st) and (sc_ev_s > best_sp_score):
                                     best_sp_score = sc_ev_s
                                     best_sp_step = st_i
                                     best_sp_m = m_ev_s
