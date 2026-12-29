@@ -2320,6 +2320,81 @@ def _trim_text_batch_leff_v500(
     )
 
 
+def _adapt_ts20_to_b4_schema_v500(ts20: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+    """Plan-B.6c (#872/#873): Exact GPU adapter from `v5_o4_g9_hangate` `ts20` -> `B4` `v2` schema (`<0.05ms`/batch, `0s` CSR rebuild)."""
+    _b, l_seq, _c = ts20.shape
+    dev = ts20.device
+    n_val = (attn_mask > 0.5).sum(dim=-1, keepdim=True)
+    idx = torch.arange(l_seq, device=dev).unsqueeze(0)
+    v_sub = (idx >= 1) & (idx < (n_val - 1))
+    vf = v_sub.to(dtype=ts20.dtype)
+    out = ts20.clone()
+    # ch4: B4 non-ASCII unigram hit (`0.0` on ASCII/EN/Code/URL/PII; recovered from ch5 bigram hit & non-zero ch0 LLR)
+    out[:, :, 4] = vf * torch.maximum(ts20[:, :, 5].clamp(0.0, 1.0), (ts20[:, :, 0].abs() > 1e-6).to(dtype=ts20.dtype))
+    # ch8: B4 QuoteScope body indicator (`qscope == 0`)
+    out[:, :, 8] = vf * (1.0 - (ts20[:, :, 9] + ts20[:, :, 10]).clamp(0.0, 1.0))
+    # ch12..16: B4 Order-1 ch0 kinematics (vel, acc, std5, ptp5, centered) strictly over valid sub-tokens
+    ppl = ts20[:, :, 0] * vf
+    vel = torch.zeros_like(ppl)
+    if l_seq >= 2:
+        v_prev = v_sub[:, :-1] & v_sub[:, 1:]
+        vel[:, 1:] = torch.where(v_prev, ppl[:, 1:] - ppl[:, :-1], torch.zeros_like(ppl[:, 1:]))
+    acc = torch.zeros_like(ppl)
+    if l_seq >= 3:
+        v_mid = v_sub[:, :-2] & v_sub[:, 1:-1] & v_sub[:, 2:]
+        acc[:, 1:-1] = torch.where(v_mid, ppl[:, 2:] - 2.0 * ppl[:, 1:-1] + ppl[:, :-2], torch.zeros_like(ppl[:, 1:-1]))
+    n_sub = (n_val - 2).clamp(min=1)
+    max_g = max(0, l_seq - 1)
+    c_idx = idx.clamp(min=1, max=max_g).minimum(n_sub.clamp(max=max_g))
+    ws = [torch.gather(ppl, 1, (c_idx + off).clamp(min=1, max=max_g).minimum(n_sub.clamp(max=max_g))) for off in (-2, -1, 0, 1, 2)]
+    w_stk = torch.stack(ws, dim=-1)
+    w_mu = w_stk.mean(dim=-1)
+    w_std = torch.sqrt(((w_stk - w_mu.unsqueeze(-1)) ** 2).mean(dim=-1).clamp(min=0.0))
+    w_ptp = w_stk.max(dim=-1).values - w_stk.min(dim=-1).values
+    has_ge2 = (n_sub >= 2).to(dtype=ts20.dtype)
+    sub_mu = ppl.sum(dim=-1, keepdim=True) / n_sub.to(dtype=ts20.dtype)
+    out[:, :, 12] = vel.clamp(-8.0, 8.0) * vf * has_ge2
+    out[:, :, 13] = acc.clamp(-10.0, 10.0) * vf * (n_sub >= 3).to(dtype=ts20.dtype)
+    out[:, :, 14] = w_std.clamp(0.0, 8.0) * vf * has_ge2
+    out[:, :, 15] = w_ptp.clamp(0.0, 10.0) * vf * has_ge2
+    out[:, :, 16] = (ppl - sub_mu).clamp(-8.0, 8.0) * vf
+    return out
+
+
+def _compute_dual_basin_kd_loss_v500(
+    out: Mapping[str, torch.Tensor],
+    out_b4: Mapping[str, torch.Tensor],
+    out_b6: Mapping[str, torch.Tensor],
+    tb_l: Mapping[str, Any],
+) -> torch.Tensor:
+    """Plan-B.6c (#871/#872/#873): Born-Again Dual-Basin KD (`0.5*B4 + 0.5*B6` + asymmetric clean-HU disagreement tail-veto)."""
+    z_ai = out["z_ai"].float()
+    dev = z_ai.device
+    z_b4 = out_b4["z_ai"].detach().float()
+    z_b6 = out_b6["z_ai"].detach().float()
+    lg3_stu = out["logit_ai_3"].float()
+    lg3_dual = 0.50 * out_b4["logit_ai_3"].detach().float() + 0.50 * out_b6["logit_ai_3"].detach().float()
+    z_dual = 0.50 * z_b4 + 0.50 * z_b6
+
+    y_ai = tb_l["y_ai"].to(dev, dtype=torch.float32, non_blocking=True)
+    has_ai = tb_l.get("has_ai", (y_ai >= 0).float()).to(dev, dtype=torch.float32, non_blocking=True)
+    is_soft = tb_l.get("is_soft_t2", torch.zeros_like(has_ai)).to(dev, dtype=torch.float32, non_blocking=True)
+    neg_veto = (has_ai > 0.5) & (y_ai < 0.5) & (is_soft < 0.5) & ((z_b6 - z_b4) > 0.75)
+    z_dual = torch.where(neg_veto, torch.minimum(z_dual, 0.70 * z_b4 + 0.30 * z_b6), z_dual)
+    lg3_b4 = out_b4["logit_ai_3"].detach().float()
+    lg3_b6 = out_b6["logit_ai_3"].detach().float()
+    lg3_dual = torch.where(neg_veto.unsqueeze(-1), 0.70 * lg3_b4 + 0.30 * lg3_b6, lg3_dual)
+
+    l_bce = F.binary_cross_entropy_with_logits(z_ai / 2.0, torch.sigmoid(z_dual / 2.0), reduction="none") * 4.0
+    l_hub = F.smooth_l1_loss(z_ai.clamp(-8.0, 8.0), z_dual.clamp(-8.0, 8.0), beta=0.6, reduction="none")
+    l_kl3 = _fp32_xlogy_kl(
+        F.softmax(lg3_dual / 1.5, dim=-1),
+        F.log_softmax(lg3_stu / 1.5, dim=-1),
+    ) * 2.25
+    m = (has_ai > 0.5).float()
+    return ((0.75 * l_bce + 0.25 * l_hub + 0.35 * l_kl3) * m).sum() / m.sum().clamp(min=1.0)
+
+
 # ---------------------------------------------------------------------------
 # 5. Losses (`L1` `hu_nonq3`-only TopPush pAUC, 4T Rank-KD, Span/JEPA, Omni Loss)
 # ---------------------------------------------------------------------------
@@ -4015,7 +4090,8 @@ def fit_q3_dedup_evt_threshold(
     feasible = k_cp >= 0
     k_eff = min(max(0, k_cp), max(0, n - 1)) if feasible else 0
     if k_eff == 0:
-        z_thr_q3_raw = float(vals[0]) + 1e-3
+        # Plan-B.6c (#872/#873): bounded Q3 safety margin when k_eff==0 (protects 0/92 V2 Q3 without over-squeezing V1 ECE!)
+        z_thr_q3_raw = max(float(vals[0]) + 1e-3, min(1.15, float(vals[0]) + 0.35))
     else:
         gap_k = max(0.0, float(vals[k_eff - 1]) - float(vals[k_eff]))
         z_thr_q3_raw = float(vals[k_eff]) + min(1e-2, 0.5 * gap_k)
@@ -4030,8 +4106,8 @@ def fit_q3_dedup_evt_threshold(
     z_thr_q3_l37 = z_thr_q3_raw
     l37_trimmed = 0
     if n >= 80:
-        # Plan-B.6b (#859): L37 trims ONLY genuine >2.25 isolated outliers with gap>1.0 (never real [1.0..2.0] hard Q3 templates!)
-        l37_floor_v = max(upper_fence, 2.25)
+        # Plan-B.6c (#871/#873): L37 trims at most isolated >1.80 outliers with gap>1.0 (never dense clusters, respects max_q3_fpr!)
+        l37_floor_v = max(upper_fence, 1.80)
         l37_gap_req = max(float(l37_gap_max), 1.0)
         for m_tr in (2, 1):
             if (
@@ -4056,7 +4132,7 @@ def fit_q3_dedup_evt_threshold(
         zo_a = np.asarray(z_ood_clean_hu, dtype=np.float64)
         zo_a = zo_a[np.isfinite(zo_a)]
         if zo_a.size >= 50:
-            z_thr_ood = float(np.quantile(zo_a, 1.0 - 0.0002))
+            z_thr_ood = float(np.quantile(zo_a, 1.0 - 0.00035))
     z_thr_clean_sec: Optional[float] = None
     if z_clean_sec is not None:
         zc_a = np.asarray(z_clean_sec, dtype=np.float64)
@@ -7138,16 +7214,21 @@ def _run_full_scan_hard_mining_v500(
     device: torch.device,
     amp_dtype: torch.dtype,
     use_amp: bool,
-    batch_size: int = 512,
+    batch_size: int = 128,
     max_boost: float = 2.0,
+    dual_b4_model: Optional[MeguvizOmniV500Model] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
     """100% single-pass teacher-verified dual-task hard-error mining (`has_ai`/`has_pr`-gated, top-K capped, 56/36/8 renormed)."""
     n = len(records)
     if n == 0 or base_weights.size != n:
         bw = np.asarray(base_weights, dtype=np.float64).copy()
         return {"ai": bw, "pr": bw}, {"n_scanned": 0, "n_boosted_ai_fp": 0, "n_boosted_ai_fn": 0, "n_boosted_pr_fp": 0}
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     was_train = model.training
     model.eval()
+    if dual_b4_model is not None:
+        dual_b4_model.eval()
     t0 = time.perf_counter()
     ds_scan = TextCommentDatasetV500(
         list(records),
@@ -7164,24 +7245,30 @@ def _run_full_scan_hard_mining_v500(
     dl_scan = DataLoader(ds_scan, batch_size=max(32, int(batch_size)), shuffle=False, num_workers=0, collate_fn=collate_text_v500)
     z_ai_all = np.zeros((n,), dtype=np.float32)
     z_pr_all = np.zeros((n,), dtype=np.float32)
+    z_b4_all = np.zeros((n,), dtype=np.float32) if dual_b4_model is not None else None
     cursor = 0
-    for tb in dl_scan:
-        t_ids, t_msk, eg, ts20, _ = _trim_text_batch_leff_v500(
-            tb["token_ids"], tb["attn_mask"], tb["eg_ids"], tb["tok_side20"]
-        )
-        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-            out = model.forward_text(
-                t_ids.to(device, dtype=torch.int32, non_blocking=True),
-                t_msk.to(device, dtype=torch.float32, non_blocking=True),
-                eg.to(device, dtype=torch.int32, non_blocking=True),
-                ts20.to(device, dtype=torch.float32, non_blocking=True),
+    with torch.no_grad():
+        for tb in dl_scan:
+            t_ids, t_msk, eg, ts20, _ = _trim_text_batch_leff_v500(
+                tb["token_ids"], tb["attn_mask"], tb["eg_ids"], tb["tok_side20"]
             )
-        b_n = int(out["z_ai"].shape[0])
-        end_i = min(n, cursor + b_n)
-        take = end_i - cursor
-        z_ai_all[cursor:end_i] = out["z_ai"][:take].float().cpu().numpy()
-        z_pr_all[cursor:end_i] = out["z_pr"][:take].float().cpu().numpy()
-        cursor = end_i
+            t_ids_d = t_ids.to(device, dtype=torch.int32, non_blocking=True)
+            t_msk_d = t_msk.to(device, dtype=torch.float32, non_blocking=True)
+            eg_d = eg.to(device, dtype=torch.int32, non_blocking=True)
+            ts20_d = ts20.to(device, dtype=torch.float32, non_blocking=True)
+            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                out = model.forward_text(t_ids_d, t_msk_d, eg_d, ts20_d)
+                out_b4_s = dual_b4_model.forward_text(
+                    t_ids_d, t_msk_d, eg_d, _adapt_ts20_to_b4_schema_v500(ts20_d, t_msk_d)
+                ) if dual_b4_model is not None else None
+            b_n = int(out["z_ai"].shape[0])
+            end_i = min(n, cursor + b_n)
+            take = end_i - cursor
+            z_ai_all[cursor:end_i] = out["z_ai"][:take].float().cpu().numpy()
+            z_pr_all[cursor:end_i] = out["z_pr"][:take].float().cpu().numpy()
+            if z_b4_all is not None and out_b4_s is not None:
+                z_b4_all[cursor:end_i] = out_b4_s["z_ai"][:take].float().cpu().numpy()
+            cursor = end_i
     if was_train:
         model.train()
 
@@ -7265,6 +7352,31 @@ def _run_full_scan_hard_mining_v500(
         mined_pr_fp[idx_h] = 1
 
     bw = np.asarray(base_weights, dtype=np.float64)
+    dual_disagree_neg = np.zeros((n,), dtype=np.uint8)
+    if z_b4_all is not None:
+        for i_d, r_d in enumerate(records):
+            if not isinstance(r_d, Mapping):
+                continue
+            if float(r_d.get("is_soft_t2") or 0.0) > 0.5:
+                continue
+            if r_d.get("has_ai") is not None:
+                try:
+                    if float(r_d.get("has_ai")) <= 0.5:
+                        continue
+                except Exception:
+                    pass
+            ya_d = r_d.get("y_ai")
+            if ya_d is None:
+                continue
+            try:
+                if float(ya_d) >= 0.5:
+                    continue
+            except Exception:
+                continue
+            if has_br is not None and t_ai_br is not None and i_d < len(has_br) and float(has_br[i_d]) > 0.5 and float(t_ai_br[i_d]) >= 0.5:
+                continue
+            if float(z_ai_all[i_d]) > 0.0 and (float(z_ai_all[i_d]) - float(z_b4_all[i_d])) > 0.75:
+                dual_disagree_neg[i_d] = 1
     w_ai_mined = _renorm_class_mass_56_36_8_v500(bw * boost_ai, records)
     w_pr_mined = _renorm_class_mass_56_36_8_v500(bw * boost_pr, records)
     return {
@@ -7273,11 +7385,13 @@ def _run_full_scan_hard_mining_v500(
         "mined_ai_fp": mined_ai_fp,
         "mined_ai_fn": mined_ai_fn,
         "mined_pr_fp": mined_pr_fp,
+        "dual_disagree_neg": dual_disagree_neg,
     }, {
         "n_scanned": cursor,
         "n_boosted_ai_fp": len(top_ai_fp),
         "n_boosted_ai_fn": len(top_ai_fn),
         "n_boosted_pr_fp": len(top_pr_fp),
+        "n_dual_disagree_neg": int(dual_disagree_neg.sum()),
         "mean_boost_ai": round(float(boost_ai.mean()), 4),
         "mean_boost_pr": round(float(boost_pr.mean()), 4),
         "scan_sec": round(time.perf_counter() - t0, 2),
@@ -8241,6 +8355,56 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             elif is_fresh_basin and (not args.smoke_test):
                 print(f"[m1-text] Plan-B.4 FRESH-TEXT-BASIN active (L2-SP=0.0, mmBERT-SVD + _pf_ln + SubLN=0.35 + Engram wd=0.05/drop=0.25) | plan={eff_plan} | st_temp={st_temp:.2f}", flush=True)
 
+            # Plan-B.6c (#871/#872/#873): Optional frozen Dual-Basin Self-Distillation teachers (`0.5*B4 + 0.5*B6`!)
+            dual_b4_model: Optional[MeguvizOmniV500Model] = None
+            dual_b6_model: Optional[MeguvizOmniV500Model] = None
+            dual_kd_p = getattr(args, "dual_kd_ckpt", None)
+            dual_kd_active = bool((not args.smoke_test) and dual_kd_p is not None and Path(dual_kd_p).is_file())
+            if dual_kd_active:
+                dual_b4_model = MeguvizOmniV500Model(cfg)
+                sd_b4_d, _ = _load_init_ckpt_sd_v500(Path(dual_kd_p))
+                _attach_lora_if_present_in_sd(dual_b4_model, sd_b4_d)
+                dual_b4_model.load_state_dict(sd_b4_d, strict=True)
+                dual_b4_model.to(device).eval()
+                for p_d4 in dual_b4_model.parameters():
+                    p_d4.requires_grad_(False)
+                dual_b6_model = MeguvizOmniV500Model(cfg)
+                sd_b6_d = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                _attach_lora_if_present_in_sd(dual_b6_model, sd_b6_d)
+                dual_b6_model.load_state_dict(sd_b6_d, strict=True)
+                dual_b6_model.to(device).eval()
+                for p_d6 in dual_b6_model.parameters():
+                    p_d6.requires_grad_(False)
+                del sd_b4_d, sd_b6_d
+                # Quick cal_fit ceiling audit confirming B4 GPU schema adapter + B6 ensemble!
+                _dz4, _dz6, _dy, _dq3 = [], [], [], []
+                with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                    for _tb_c in t_cal_eval:
+                        _ti, _tm, _eg, _ts, _ = _trim_text_batch_leff_v500(
+                            _tb_c["token_ids"], _tb_c["attn_mask"], _tb_c["eg_ids"], _tb_c["tok_side20"]
+                        )
+                        _ti = _ti.to(device, dtype=torch.int32, non_blocking=True)
+                        _tm = _tm.to(device, dtype=torch.float32, non_blocking=True)
+                        _eg = _eg.to(device, dtype=torch.int32, non_blocking=True)
+                        _ts = _ts.to(device, dtype=torch.float32, non_blocking=True)
+                        _dz4.append(dual_b4_model.forward_text(_ti, _tm, _eg, _adapt_ts20_to_b4_schema_v500(_ts, _tm))["z_ai"].float().cpu().numpy())
+                        _dz6.append(dual_b6_model.forward_text(_ti, _tm, _eg, _ts)["z_ai"].float().cpu().numpy())
+                        _dy.append(_tb_c["y_ai"].numpy())
+                        _dq3.append(_tb_c["is_q3"].numpy())
+                _dz4a = np.concatenate(_dz4); _dz6a = np.concatenate(_dz6); _dya = np.concatenate(_dy); _dq3a = np.concatenate(_dq3)
+                _dm_p = _dya > 0.5; _dm_n = _dya < 0.5
+                _dens = 0.50 * _dz4a + 0.50 * _dz6a
+                _dq995 = float(np.quantile(_dens[_dm_n], 0.995)) if _dm_n.any() else 0.0
+                _dq990 = float(np.quantile(_dens[_dm_n], 0.990)) if _dm_n.any() else 0.0
+                _dr05 = float(np.mean(_dens[_dm_p] >= _dq995)) if _dm_p.any() else 0.0
+                _dr10 = float(np.mean(_dens[_dm_p] >= _dq990)) if _dm_p.any() else 0.0
+                _dq3_top = np.round(np.sort(_dens[(_dq3a > 0.5) & _dm_n])[::-1][:3], 2).tolist() if ((_dq3a > 0.5) & _dm_n).any() else []
+                print(
+                    f"[m1-text] Plan-B.6c DUAL-BASIN KD ACTIVE (b4={dual_kd_p}) | cal_fit 0.5*B4+0.5*B6 ceiling: "
+                    f"r05={_dr05:.5f} r10={_dr10:.5f} q3_top3={_dq3_top}",
+                    flush=True,
+                )
+
             # Freeze b0_r0.r0 & all AV/Sys2 modules; train b0_r0.engram + b1_text (never .lora_!; optional --freeze-promo-g4 locks G4_Promo!)
             freeze_promo_g4 = bool(getattr(args, "freeze_promo_g4", False)) and (not args.smoke_test)
             freeze_prefixes(model, ("b2_aud", "b3_omni_tmp", "b4_vis", "b5_sys2", "meta_head"), ("b0_r0.engram", "b1_text"))
@@ -8761,6 +8925,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             warm_qat_bank = pauc_bank_obj
             warm_qat_pr_q = promo_neg_q
             if (not resumed_m1_master) and run_specs and spec_steps_cfg > 0:
+                if dual_kd_active and n_steps == 0 and device.type == "cuda":
+                    import gc as _gc_m1
+                    del opt
+                    _gc_m1.collect()
+                    torch.cuda.empty_cache()
                 mined_w_map: Optional[Dict[str, np.ndarray]] = None
                 if (not args.smoke_test) and data_b.get("text_train_recs") and data_b.get("t_base_weights") is not None:
                     mined_w_map, mining_rep = _run_full_scan_hard_mining_v500(
@@ -8776,8 +8945,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         device=device,
                         amp_dtype=amp_dtype,
                         use_amp=use_amp,
-                        batch_size=max(256, micro_bs),
+                        batch_size=min(128, max(64, micro_bs)),
                         max_boost=2.0,
+                        dual_b4_model=dual_b4_model,
                     )
                     # Attach mined error masks onto BOTH `data_b["t_bridge"]` AND `ds_t_tr.teacher_bridge`
                     # (`TextCommentDatasetV500.__init__` shallow-copies `teacher_bridge` -> must update dataset dict too!)
@@ -8791,22 +8961,37 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                     _br_tgt[mk] = mined_w_map[mk]
                     print(f"[m1-mining] {mining_rep}", flush=True)
 
-                spec_defs: List[Tuple[str, Dict[str, float], float, str]] = [
-                    (
-                        "S1_TailShield",
-                        {"pauc_batch_w": 0.38, "pauc_bank_w": 0.24, "ext_tail_w": 0.24, "q3_w": 0.70, "hu_tail_w": 0.24, "hu_cap_w": 0.15, "mined_barrier_w": 0.25},
-                        0.22,
-                        "composite",
-                    ),
-                ]
-                if not args.smoke_test:
-                    spec_defs.append(
-                        ("S2_LongSpanA3", {"pauc_bank_w": 0.18, "span_w": 0.35, "jepa_w": 0.20, "rank_kd_w": 0.32}, 0.22, "s2_long_sel")
-                    )
-                    if not freeze_promo_g4:
+                if dual_kd_active:
+                    spec_defs: List[Tuple[str, Dict[str, float], float, str]] = [
+                        (
+                            "S1_TailShield",
+                            {
+                                "pauc_batch_w": 0.38, "pauc_bank_w": 0.24, "ext_tail_w": 0.24,
+                                "q3_w": 1.10, "hu_tail_w": 0.22, "hu_cap_w": 0.18, "mined_barrier_w": 0.25,
+                                "kd_4t_w": 0.45, "con_w": 0.0, "gram_resim_w": 0.0,
+                                "sub8_ce_w": 0.0, "sub8_rld_w": 0.0, "t1_w": 0.0,
+                            },
+                            0.10,
+                            "composite",
+                        ),
+                    ]
+                else:
+                    spec_defs = [
+                        (
+                            "S1_TailShield",
+                            {"pauc_batch_w": 0.38, "pauc_bank_w": 0.24, "ext_tail_w": 0.24, "q3_w": 0.70, "hu_tail_w": 0.24, "hu_cap_w": 0.15, "mined_barrier_w": 0.25},
+                            0.22,
+                            "composite",
+                        ),
+                    ]
+                    if not args.smoke_test:
                         spec_defs.append(
-                            ("S3_PromoE1", {"pauc_bank_w": 0.0, "pr_w": 1.80, "pr_pauc_w": 0.48, "pr_rkd_w": 0.36, "pr_hn_cap_w": 0.24, "kd_4t_w": 0.55, "e1_w": 0.20, "mined_barrier_w": 0.22}, 0.30, "sel_promo")
+                            ("S2_LongSpanA3", {"pauc_bank_w": 0.18, "span_w": 0.35, "jepa_w": 0.20, "rank_kd_w": 0.32}, 0.22, "s2_long_sel")
                         )
+                        if not freeze_promo_g4:
+                            spec_defs.append(
+                                ("S3_PromoE1", {"pauc_bank_w": 0.0, "pr_w": 1.80, "pr_pauc_w": 0.48, "pr_rkd_w": 0.36, "pr_hn_cap_w": 0.24, "kd_4t_w": 0.55, "e1_w": 0.20, "mined_barrier_w": 0.22}, 0.30, "sel_promo")
+                            )
                 ds_tr_ref = data_b.get("ds_t_tr")
                 tr_recs_ref = data_b.get("text_train_recs") or []
                 base_w_ref = data_b.get("t_base_weights")
@@ -8841,18 +9026,21 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                 txt_s1 = str(rr_s.get("text") or rr_s.get("raw_text") or "")
                                 l_rs = len(txt_s1)
                                 if int(rr_s.get("is_q3", 0) or 0) >= 1 and y_ai_s == 0:
-                                    w_sp[ri_s] *= 2.0
+                                    w_sp[ri_s] *= (2.5 if dual_kd_active else 2.0)
+                                if dual_kd_active and mined_w_map is not None and "dual_disagree_neg" in mined_w_map:
+                                    if ri_s < len(mined_w_map["dual_disagree_neg"]) and int(mined_w_map["dual_disagree_neg"][ri_s]) >= 1:
+                                        w_sp[ri_s] *= 3.50
                                 if (not is_s_t2) and y_ai_s == 0 and l_rs >= 8:
                                     n_vis_s1 = sum(1 for c_s in txt_s1 if not c_s.isspace())
                                     n_han_s1 = sum(1 for c_s in txt_s1 if (0x4E00 <= ord(c_s) <= 0x9FFF) or (0x3400 <= ord(c_s) <= 0x4DBF))
                                     if float(n_han_s1) / float(max(1, n_vis_s1)) < 0.65:
                                         if t_ai_s1 is None or (ri_s < len(t_ai_s1) and float(t_ai_s1[ri_s]) < 0.25):
                                             w_sp[ri_s] *= 2.50
-                                if (not is_s_t2) and y_ai_s in (0, 1) and (15 <= l_rs <= 45):
+                                if (not is_s_t2) and y_ai_s in (0, 1) and (15 <= l_rs <= (55 if dual_kd_active else 45)):
                                     if y_ai_s == 0:
                                         if t_ai_s1 is None or (ri_s < len(t_ai_s1) and float(t_ai_s1[ri_s]) < 0.35):
                                             w_sp[ri_s] *= 1.80
-                                    else:
+                                    elif l_rs <= 45:
                                         if t_ai_s1 is None or (ri_s < len(t_ai_s1) and float(t_ai_s1[ri_s]) > -0.35):
                                             w_sp[ri_s] *= 1.80
                             w_sp = _renorm_class_mass_56_36_8_v500(w_sp, tr_recs_ref)
@@ -8900,15 +9088,19 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                             persistent_workers=False,
                         ))
                         owns_sp_cyc = True
-                    # Plan-B.5 m1b+m1c schedule: G4_Promo-only trains at 6e-5 -> 5e-6 (frozen trunk!); trunk specialists 2e-5 -> 1.5e-6
-                    sp_lr = 6.0e-5 if is_promo_g4_only else min(2.0e-5, max(1.2e-5, float(args.lr) * 0.60))
-                    sp_min_lr = 5.0e-6 if is_promo_g4_only else max(1.5e-6, sp_lr * 0.075)
+                    # Plan-B.6c (#867/#872/#873): Dual-Basin Born-Again uses ultra-gentle uniform LR (`6e-6 -> 1e-6`), eval-mode & L2-SP=1e-4!
+                    if dual_kd_active:
+                        sp_lr = min(8.0e-6, max(1.0e-6, float(args.lr)))
+                        sp_min_lr = max(1.0e-6, sp_lr * (1.0 / 6.0))
+                    else:
+                        sp_lr = 6.0e-5 if is_promo_g4_only else min(2.0e-5, max(1.2e-5, float(args.lr) * 0.60))
+                        sp_min_lr = 5.0e-6 if is_promo_g4_only else max(1.5e-6, sp_lr * 0.075)
                     sp_opt, _ = build_decay_aware_optimizer_v500(
                         model, peak_lr=sp_lr, weight_decay=0.01, betas=(0.9, 0.98),
-                        lr_multipliers=([] if is_promo_g4_only else m1_lr_mults),
+                        lr_multipliers=([] if (is_promo_g4_only or dual_kd_active) else m1_lr_mults),
                         wd_overrides=m1_wd_ov,
                     )
-                    if not is_promo_g4_only:
+                    if (not is_promo_g4_only) and (not dual_kd_active):
                         sp_opt.add_param_group({
                             "params": list(sub8_head.parameters()) + list(aux_emb_proj.parameters()) + list(aux_t1_head.parameters()),
                             "lr": sp_lr * 1.6, "base_lr": sp_lr * 1.6, "weight_decay": 0.0, "group_tag": "head",
@@ -8916,7 +9108,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     sp_l2 = (
                         _build_l2sp_anchors(model, [("b1_text.pr_", 1e-5)], exclude_substrings=(".lora_",))
                         if is_promo_g4_only
-                        else _build_l2sp_anchors(model, [("b1_text.", 4e-5), ("b0_r0.engram", 1.5e-5)], exclude_substrings=(".lora_",))
+                        else (
+                            _build_l2sp_anchors(model, [("b1_text.", 1e-4), ("b0_r0.engram", 1e-4)], exclude_substrings=(".lora_",))
+                            if dual_kd_active
+                            else _build_l2sp_anchors(model, [("b1_text.", 4e-5), ("b0_r0.engram", 1.5e-5)], exclude_substrings=(".lora_",))
+                        )
                     )
                     w_sp_st = min(50, max(1, spec_steps_cfg // 20))
                     dc_sp_st = max(1, spec_steps_cfg - w_sp_st)
@@ -8929,24 +9125,39 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     # Warm-load m1a's populated pAUC hard-negative bank via state_dict() (never reset empty!)
                     sp_bank_obj.load_state_dict(pauc_bank_obj.state_dict())
                     sp_pr_q = promo_neg_q.clone()
-                    sp_eval_steps: Set[int] = {spec_steps_cfg} if args.smoke_test else {
-                        st_e for st_e in (spec_steps_cfg // 2, (3 * spec_steps_cfg) // 4, spec_steps_cfg) if st_e >= 150
-                    } or {spec_steps_cfg}
+                    if args.smoke_test:
+                        sp_eval_steps: Set[int] = {spec_steps_cfg}
+                    elif dual_kd_active:
+                        sp_eval_steps = {st_e for st_e in range(200, spec_steps_cfg + 1, 200)} | {spec_steps_cfg}
+                    else:
+                        sp_eval_steps = {
+                            st_e for st_e in (spec_steps_cfg // 2, (3 * spec_steps_cfg) // 4, spec_steps_cfg) if st_e >= 150
+                        } or {spec_steps_cfg}
                     best_sp_score = float("-inf")
                     best_sp_sd: Optional[Dict[str, torch.Tensor]] = None
                     best_sp_m: Optional[Dict[str, float]] = None
                     best_sp_step = spec_steps_cfg
-                    model.train()
-                    if hasattr(model, "b1_text"):
-                        model.b1_text.engram_drop_p = 0.05
-                    sub8_head.train()
-                    aux_emb_proj.train()
-                    aux_t1_head.train()
+                    if dual_kd_active:
+                        model.eval()
+                        if hasattr(model, "b1_text"):
+                            model.b1_text.engram_drop_p = 0.0
+                        sub8_head.eval()
+                        aux_emb_proj.eval()
+                        aux_t1_head.eval()
+                    else:
+                        model.train()
+                        if hasattr(model, "b1_text"):
+                            model.b1_text.engram_drop_p = 0.05
+                        sub8_head.train()
+                        aux_emb_proj.train()
+                        aux_t1_head.train()
                     try:
                         for st_i in range(1, spec_steps_cfg + 1):
                             in_cooldown = (not args.smoke_test) and (st_i > cool_start_st)
                             if ds_tr_ref is not None and hasattr(ds_tr_ref, "_hah_splice_p_buf") and (not args.smoke_test):
-                                if sp_name == "S2_LongSpanA3":
+                                if dual_kd_active:
+                                    ds_tr_ref._hah_splice_p_buf.fill_(0.0)
+                                elif sp_name == "S2_LongSpanA3":
                                     ds_tr_ref._hah_splice_p_buf.fill_(0.0 if st_i > int(spec_steps_cfg * 0.78) else 0.12)
                                 else:
                                     ds_tr_ref._hah_splice_p_buf.fill_(0.0 if in_cooldown else 0.10)
@@ -8991,17 +9202,26 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                 else:
                                     e1_idx = None
                                     e_ids = e_msk = e_eg = e_ts20 = None
+                                out_b4_sp = out_b6_sp = None
+                                if dual_kd_active and dual_b4_model is not None and dual_b6_model is not None:
+                                    with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                                        out_b4_sp = dual_b4_model.forward_text(t_ids, t_msk, eg, _adapt_ts20_to_b4_schema_v500(ts20, t_msk))
+                                        out_b6_sp = dual_b6_model.forward_text(t_ids, t_msk, eg, ts20)
                                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                                     out = model.forward_text(t_ids, t_msk, eg, ts20, return_features=True)
                                     out_e1 = model.forward_text(e_ids, e_msk, e_eg, e_ts20) if (eff_k_e1 > 0) else None
-                                    s8_lg = sub8_head(out["h_last_pool"].float()) if (not is_promo_g4_only and "h_last_pool" in out) else None
-                                    a_emb = aux_emb_proj(out["h_last_pool"].float()) if (not is_promo_g4_only and "h_last_pool" in out) else None
-                                    a_t1 = aux_t1_head(out["h_t1_pool"].float()) if (not is_promo_g4_only and "h_t1_pool" in out) else None
+                                    use_sp_aux = (not is_promo_g4_only) and (not dual_kd_active)
+                                    s8_lg = sub8_head(out["h_last_pool"].float()) if (use_sp_aux and "h_last_pool" in out) else None
+                                    a_emb = aux_emb_proj(out["h_last_pool"].float()) if (use_sp_aux and "h_last_pool" in out) else None
+                                    a_t1 = aux_t1_head(out["h_t1_pool"].float()) if (use_sp_aux and "h_t1_pool" in out) else None
                                     loss_s, _ = _compute_text_loss_v500(
                                         out, tb_l, pauc_bank=sp_bank_obj, pauc_w=0.30, e1_out=out_e1, e1_w=(0.20 if out_e1 is not None else 0.0), e1_sub_idx=e1_idx,
                                         st_temp=st_temp, sub8_logits=s8_lg, aux_emb128=a_emb, aux_t1_logits=a_t1,
                                         promo_neg_queue=sp_pr_q, loss_overrides=ov_cur,
                                     )
+                                    if out_b4_sp is not None and out_b6_sp is not None:
+                                        l_dual_s = _compute_dual_basin_kd_loss_v500(out, out_b4_sp, out_b6_sp, tb_l)
+                                        loss_s = 0.60 * l_dual_s + 0.40 * loss_s
                                     loss_s_sc = loss_s / float(m1_grad_accum)
                                     if t_cf_cyc is not None and eff_cf_w > 0.0 and ga_i == 0:
                                         loss_s_sc = loss_s_sc + eff_cf_w * _compute_cf_pair_loss_v500(model, t_cf_cyc.next_batch(), device, margin_ai=2.2, margin_pr=1.5)
@@ -9012,15 +9232,27 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                             if st_i in sp_eval_steps:
                                 m_ev_s = _eval_text_fit_metrics(model, t_cal_eval, device)
                                 sc_ev_s = float(m_ev_s[sp_sel_key])
+                                if dual_kd_active:
+                                    print(
+                                        f"[m1:dual_kd@{st_i}/{spec_steps_cfg}] comp={m_ev_s['composite']:.5f} "
+                                        f"(auc={m_ev_s['ai_auroc']:.5f}, ap={m_ev_s['ai_ap']:.5f}, "
+                                        f"r05={m_ev_s['r_at_05pct_fpr']:.4f}, r1={m_ev_s['r_at_1pct_fpr']:.4f}, "
+                                        f"L300={m_ev_s['long300_r1']:.4f}, prAP={m_ev_s['promo_ap']:.4f}, "
+                                        f"q3FPR={m_ev_s['q3_dedup_fpr']:.4f}, hu998={m_ev_s['hu_p998_bin']:.2f})",
+                                        flush=True,
+                                    )
                                 if sc_ev_s > best_sp_score:
                                     best_sp_score = sc_ev_s
                                     best_sp_step = st_i
                                     best_sp_m = m_ev_s
                                     best_sp_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                                model.train()
-                                sub8_head.train()
-                                aux_emb_proj.train()
-                                aux_t1_head.train()
+                                if dual_kd_active:
+                                    model.eval()
+                                else:
+                                    model.train()
+                                    sub8_head.train()
+                                    aux_emb_proj.train()
+                                    aux_t1_head.train()
                     finally:
                         if is_promo_g4_only:
                             for n_p, p_p in model.named_parameters():
@@ -9047,6 +9279,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     }
                     if l36_chk["passed"] or args.smoke_test:
                         soup_pool_sds[sp_name] = sp_sd
+                    if dual_kd_active and best_sp_step != spec_steps_cfg:
+                        last_sp_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                        soup_pool_sds[f"{sp_name}_last"] = last_sp_sd
                     if not args.smoke_test:
                         print(f"[m1:{sp_name}@{best_sp_step}] sel={sp_m['composite']:.5f} L300={sp_m['long300_r1']:.4f} promo={sp_m['sel_promo']:.5f} L36={l36_chk}", flush=True)
 
@@ -9070,10 +9305,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             opt_m1_qat, _ = build_decay_aware_optimizer_v500(
                 model, peak_lr=m1_qat_lr, weight_decay=0.01, betas=(0.9, 0.98), wd_overrides=m1_wd_ov,
             )
-            opt_m1_qat.add_param_group({
-                "params": list(sub8_head.parameters()) + list(aux_emb_proj.parameters()) + list(aux_t1_head.parameters()),
-                "lr": m1_qat_lr * 2.0, "base_lr": m1_qat_lr * 2.0, "weight_decay": 0.0, "group_tag": "head",
-            })
+            qat_use_aux = not (dual_kd_active and n_steps == 0)
+            if qat_use_aux:
+                opt_m1_qat.add_param_group({
+                    "params": list(sub8_head.parameters()) + list(aux_emb_proj.parameters()) + list(aux_t1_head.parameters()),
+                    "lr": m1_qat_lr * 2.0, "base_lr": m1_qat_lr * 2.0, "weight_decay": 0.0, "group_tag": "head",
+                })
             sub8_head.eval()
             aux_emb_proj.eval()
             aux_t1_head.eval()
@@ -9092,8 +9329,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     engram_prime_mod=cfg.engram_prime_mod, rng=e1_rng,
                     pauc_bank_buf=warm_qat_bank, max_bank_batches=max_bank_batches,
                     t_cf_cyc=t_cf_cyc, t_train_cyc=t_train_cyc, grad_accum=m1_grad_accum,
-                    sub8_head=sub8_head, aux_emb_proj=aux_emb_proj, aux_t1_head=aux_t1_head,
+                    sub8_head=(sub8_head if qat_use_aux else None),
+                    aux_emb_proj=(aux_emb_proj if qat_use_aux else None),
+                    aux_t1_head=(aux_t1_head if qat_use_aux else None),
                     promo_neg_queue=warm_qat_pr_q, k_e1=k_e1_cool, pauc_bank_w=0.12, qat_spans=qat_spans,
+                    dual_b4_model=dual_b4_model, dual_b6_model=dual_b6_model,
                 ),
                 qat_steps=m1_qat_steps,
                 work_dir=work_dir,
@@ -9106,6 +9346,10 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 qat_eval_every=0 if args.smoke_test else 200,
             )
             del sub8_head, aux_emb_proj, aux_t1_head
+            if dual_b4_model is not None or dual_b6_model is not None:
+                del dual_b4_model, dual_b6_model
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
 
             # Decoupled Track-B adoption gate (`G0..G3` AI vs isolated `G4_Promo`, `F6_u32_xor===0`!)
             track_b_gate: Dict[str, Any] = {"warm_start": is_track_b, "adopted": True, "promo_adopted": True}
@@ -11321,6 +11565,8 @@ def _text_single_step(
     k_e1: int = 0,
     pauc_bank_w: float = 0.16,
     qat_spans: Optional[Any] = None,
+    dual_b4_model: Optional[MeguvizOmniV500Model] = None,
+    dual_b6_model: Optional[MeguvizOmniV500Model] = None,
 ) -> float:
     """`L7`/`Q5`/`[ARB-5]` text QAT step: true `grad_accum`, aux heads + warm banks, `0.65*task + 0.35*fp16_kd`, aligned `+ _LN2`."""
     ga_n = max(1, int(grad_accum)) if t_train_cyc is not None else 1
@@ -11360,6 +11606,12 @@ def _text_single_step(
             with torch.no_grad():
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                     ref_out = ref_model.forward_text(t_ids, t_msk, eg, ts20)
+        q_b4_out: Optional[Dict[str, torch.Tensor]] = None
+        q_b6_out: Optional[Dict[str, torch.Tensor]] = None
+        if dual_b4_model is not None and dual_b6_model is not None:
+            with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                q_b4_out = dual_b4_model.forward_text(t_ids, t_msk, eg, _adapt_ts20_to_b4_schema_v500(ts20, t_msk))
+                q_b6_out = dual_b6_model.forward_text(t_ids, t_msk, eg, ts20)
         bank_arg = pauc_bank_buf if is_sym_bank else (
             torch.cat(pauc_bank_buf, dim=0) if (pauc_bank_buf is not None and len(pauc_bank_buf) > 0) else None
         )
@@ -11383,7 +11635,11 @@ def _text_single_step(
                         F.log_softmax(out["logit_ai_3"].float(), dim=-1),
                     ).mean()
                 )
-                loss_scaled = (0.65 * task_loss + 0.35 * l_kd) / float(ga_n)
+                if q_b4_out is not None and q_b6_out is not None:
+                    l_dual_q = _compute_dual_basin_kd_loss_v500(out, q_b4_out, q_b6_out, tb_l)
+                    loss_scaled = (0.45 * task_loss + 0.25 * l_kd + 0.30 * l_dual_q) / float(ga_n)
+                else:
+                    loss_scaled = (0.65 * task_loss + 0.35 * l_kd) / float(ga_n)
             else:
                 loss_scaled = task_loss / float(ga_n)
             if t_cf_cyc is not None and ga_i == 0:
@@ -11503,6 +11759,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--fresh-text-basin", action="store_true", help="Plan-B.4 fresh text basin (mmBERT-SVD + SubLN=0.35 + L2-SP=0.0, decoupled from Track-B rollback)")
     ap.add_argument("--engram-drop", type=float, default=0.20, help="Training-only per-token Engram dropout probability (0.20 main -> 0.05 cooldown/specialists)")
     ap.add_argument("--freeze-promo-g4", action="store_true", help="Bit-lock G4_Promo (b1_text.pr_*) during m1-text warm-polish (F6_u32_xor === 0, skips S3_PromoE1)")
+    ap.add_argument("--dual-kd-ckpt", type=Path, default=None, help="Optional frozen second-basin checkpoint (e.g. Plan-B.4) for Born-Again Dual-Basin Self-Distillation")
     ap.add_argument("--min-save-step", type=int, default=200)
     ap.add_argument("--steps", type=int, default=1600)
     ap.add_argument("--qat-steps", type=int, default=400)

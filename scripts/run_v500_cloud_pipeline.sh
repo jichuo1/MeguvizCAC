@@ -245,6 +245,7 @@ while [[ $# -gt 0 ]]; do
     --fresh-text-basin) FRESH_TEXT_BASIN=1; shift ;;
     --engram-drop) ENGRAM_DROP="$2"; shift 2 ;;
     --freeze-promo-g4) FREEZE_PROMO_G4=1; shift ;;
+    --dual-kd-ckpt) DUAL_KD_CKPT="$2"; shift 2 ;;
     --reset-tok-side-8-19) RESET_TOK_SIDE_8_19=1; shift ;;
     --reset-omni-lora) RESET_OMNI_LORA=1; shift ;;
     --no-reset-omni-lora) RESET_OMNI_LORA=0; shift ;;
@@ -712,6 +713,12 @@ run_train_stage() {
   fi
   if [[ "${FREEZE_PROMO_G4:-0}" == "1" && "${stg}" == "m1-text" ]]; then
     extra_train_args+=(--freeze-promo-g4)
+  fi
+  if [[ -n "${DUAL_KD_CKPT:-}" && "${stg}" == "m1-text" ]]; then
+    if [[ "${DRY_RUN}" != "1" && ! -f "${DUAL_KD_CKPT}" ]]; then
+      die "DUAL_KD_CKPT not found: ${DUAL_KD_CKPT}"
+    fi
+    extra_train_args+=(--dual-kd-ckpt "${DUAL_KD_CKPT}")
   fi
   if [[ "${stg}" == "stage0-pretrain" || "${stg}" == "m1-text" ]]; then
     if [[ -n "${TEACHER_NPZ_DIR}" ]]; then

@@ -1815,6 +1815,16 @@ def _check_g76_plan_b_beat_v320_and_arbitration_locks(spec: Any, model_mod: Any,
     assert float(sd_en_b6[:, 4].abs().max().item()) == 0.0 and float(sd_en_b6[:, 8].abs().max().item()) == 0.0, (
         f"Plan-B.6b (#858) Han-gate failed to zero EN ch4/ch8: ch4={sd_en_b6[1,4].item()}, ch8={sd_en_b6[1,8].item()}"
     )
+    # Plan-B.6c (#872/#873) live GPU B4 ts20 schema adapter check: ch4 non-ASCII mask, ch8 qscope==0, ch12 ch0 vel & zero pad!
+    _ts_a = torch.zeros((1, 8, 20), dtype=torch.float32)
+    _mk_a = torch.tensor([[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
+    _ts_a[0, 1:5, 0] = torch.tensor([1.0, 2.0, 0.0, 4.0])  # ch0 LLR (tok 3 = ASCII/0)
+    _ts_a[0, 1:5, 5] = torch.tensor([1.0, 1.0, 0.0, 1.0])  # ch5 bigram hit (tok 3 = ASCII/0)
+    _ts_a[0, 2, 9] = 1.0  # quoted tok -> ch8 MUST be 0.0!
+    _ts_b4 = tr_mod._adapt_ts20_to_b4_schema_v500(_ts_a, _mk_a)
+    assert float(_ts_b4[0, 1, 4].item()) == 1.0 and float(_ts_b4[0, 3, 4].item()) == 0.0, f"Plan-B.6c B4 ch4 mask failed: {_ts_b4[0,1:5,4]}"
+    assert float(_ts_b4[0, 1, 8].item()) == 1.0 and float(_ts_b4[0, 2, 8].item()) == 0.0, f"Plan-B.6c B4 ch8 qscope failed: {_ts_b4[0,1:5,8]}"
+    assert abs(float(_ts_b4[0, 2, 12].item()) - 1.0) < 1e-5 and float(_ts_b4[0, 0].abs().max().item()) == 0.0 and float(_ts_b4[0, 5:].abs().max().item()) == 0.0, "Plan-B.6c B4 ch12/pad check failed!"
     # Plan-B.6 (#848) 1-DOF Negative-Tail Envelope long_focal_router live check (enables with 0 cal_fit HAH TP gain & 0 neg FPs!)
     rng_fr = np.random.default_rng(20260848)
     zf_fit_b6 = np.concatenate([rng_fr.normal(-1.8, 0.5, 400), rng_fr.normal(2.8, 0.4, 60)])
