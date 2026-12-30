@@ -1041,6 +1041,23 @@ class AsyncTwoSlotCheckpointerV500:
         return None
 
 
+def _atomic_sync_file_to_drive(src: Path, drive_dir: Optional[Path]) -> bool:
+    """Best-effort atomic mirror of a checkpoint/artifact to Google Drive (never aborts training)."""
+    if drive_dir is None or (not src.is_file()):
+        return False
+    try:
+        if not drive_dir.parent.is_dir():
+            return False
+        drive_dir.mkdir(parents=True, exist_ok=True)
+        tmp = drive_dir / f"{src.name}.tmp.{os.getpid()}"
+        shutil.copy2(str(src), str(tmp))
+        os.replace(str(tmp), str(drive_dir / src.name))
+        return True
+    except Exception as exc:
+        print(f"[drive-sync] WARNING: failed to mirror {src.name} -> {drive_dir}: {exc}", flush=True)
+        return False
+
+
 def _save_fp16_master(model: nn.Module, path: Path, meta: Mapping[str, Any]) -> str:
     """Persist clean post-Stage3b FP16 master weights (`L11`) with SHA-256."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1051,6 +1068,9 @@ def _save_fp16_master(model: nn.Module, path: Path, meta: Mapping[str, Any]) -> 
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
     torch.save({"schema": "MEGUVIZ_V500_FP16_MASTER", "state_dict": sd_fp16, "meta": dict(meta)}, str(tmp))
     os.replace(str(tmp), str(path))
+    env_drive = os.environ.get("MEGUVIZ_DRIVE_SYNC_DIR", "").strip()
+    if env_drive:
+        _atomic_sync_file_to_drive(path, Path(env_drive))
     return _sha256_file(path)
 
 
@@ -8735,6 +8755,17 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 and (not args.smoke_test)
                 and m1_master_p.is_file()
             )
+            m1a_resume_p = work_dir / "m1a_resume_ckpt.pt"
+            drive_sync_raw = getattr(args, "drive_sync_dir", None)
+            if not drive_sync_raw and os.environ.get("MEGUVIZ_DRIVE_SYNC_DIR", "").strip():
+                drive_sync_raw = Path(os.environ["MEGUVIZ_DRIVE_SYNC_DIR"].strip())
+            drive_sync_dir: Optional[Path] = Path(drive_sync_raw) if drive_sync_raw else None
+            has_m1a_resume = bool(
+                args.resume
+                and (not args.smoke_test)
+                and (not resumed_m1_master)
+                and m1a_resume_p.is_file()
+            )
             # Standalone local trainer-only aux heads (NEVER attached to model -> 0 shipped bytes, 0 G56 params!)
             sub8_head = nn.Linear(cfg.dim, 8).to(device)
             aux_emb_proj = nn.Sequential(nn.Linear(cfg.dim, 256), nn.GELU(), nn.Linear(256, 128)).to(device)
@@ -8813,7 +8844,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 if is_track_b else []
             )
             # Isolated head/tok_side/aux pre-warm (300-st frozen-trunk warmup on fresh basin; 200-st aux warmup on Track-B)
-            if (is_track_b or is_fresh_basin) and (not args.smoke_test) and (not resumed_m1_master) and n_steps >= 600:
+            if (is_track_b or is_fresh_basin) and (not args.smoke_test) and (not resumed_m1_master) and (not has_m1a_resume) and n_steps >= 600:
                 if is_fresh_basin:
                     head_pw_prefixes = ("b1_text.ai_", "b1_text.pr_", "b1_text.tok_side_")
                     saved_req_grad: Dict[str, bool] = {}
@@ -9017,7 +9048,97 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             m1_loop_steps = 0 if resumed_m1_master else n_steps
             m1a_hah_decay_st = int(0.64 * m1_loop_steps)
             m1a_cool_st = (m1_loop_steps - 1400) if (is_fresh_basin and m1_loop_steps >= 3000) else int(0.80 * m1_loop_steps)
-            for s in range(1, m1_loop_steps + 1):
+            m1a_start_step = 0
+            m1a_ckpt_every = max(0, int(getattr(args, "m1a_ckpt_every", 1000)))
+            m1a_chunk_steps = max(0, int(getattr(args, "m1a_chunk_steps", 0)))
+            m1a_best_keys = [k for k in model.state_dict().keys() if k.startswith(("b0_r0.engram.", "b1_text.")) and ".lora_" not in k]
+
+            def _save_m1a_resume_ckpt(cur_step: int) -> None:
+                best_sd_cpu: Optional[Dict[str, torch.Tensor]] = None
+                if 0 in snap_pool.valid_indices():
+                    cur_live = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    snap_pool.restore_from(0, model)
+                    msd_best = model.state_dict()
+                    best_sd_cpu = {k: msd_best[k].detach().cpu().clone() for k in m1a_best_keys if k in msd_best}
+                    model.load_state_dict({k: v.to(device) for k, v in cur_live.items()}, strict=True)
+                    _invalidate_model_caches(model)
+                    del cur_live
+                ema_payload = (
+                    {str(d_ema): {ek: sh_dict[ek].detach().cpu().clone() for ek in ema_keys} for d_ema, sh_dict in multi_ema_gpu.items()}
+                    if multi_ema_gpu else {}
+                )
+                payload = {
+                    "schema": "MEGUVIZ_V500_M1A_RESUME",
+                    "step": int(cur_step),
+                    "n_steps": int(m1_loop_steps),
+                    "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "opt": opt.state_dict(),
+                    "sub8_head": {k: v.detach().cpu() for k, v in sub8_head.state_dict().items()},
+                    "aux_emb_proj": {k: v.detach().cpu() for k, v in aux_emb_proj.state_dict().items()},
+                    "aux_t1_head": {k: v.detach().cpu() for k, v in aux_t1_head.state_dict().items()},
+                    "scaler": (scaler.state_dict() if scaler is not None else None),
+                    "best_sel": float(best_sel),
+                    "best_step": int(best_step),
+                    "best_sd": best_sd_cpu,
+                    "multi_ema": ema_payload,
+                    "multi_ema_steps": int(multi_ema_steps),
+                    "l28_canaries": json.loads(json.dumps(l28_canaries, default=float)),
+                }
+                tmp_p = m1a_resume_p.with_suffix(f".{os.getpid()}.tmp")
+                torch.save(payload, str(tmp_p))
+                os.replace(str(tmp_p), str(m1a_resume_p))
+                synced = _atomic_sync_file_to_drive(m1a_resume_p, drive_sync_dir)
+                print(
+                    f"[m1a:ckpt] saved step={cur_step}/{m1_loop_steps} -> {m1a_resume_p.name} "
+                    f"({m1a_resume_p.stat().st_size / 1e6:.1f} MB, best={best_sel:.5f}@{best_step}, drive_synced={synced})",
+                    flush=True,
+                )
+
+            if has_m1a_resume:
+                ck_m1a = torch.load(str(m1a_resume_p), map_location="cpu", weights_only=True)
+                m1a_start_step = min(int(ck_m1a.get("step", 0)), int(m1_loop_steps))
+                model.load_state_dict({k: v.to(device) for k, v in ck_m1a["model"].items()}, strict=True)
+                _invalidate_model_caches(model)
+                if ck_m1a.get("opt") is not None:
+                    opt.load_state_dict(ck_m1a["opt"])
+                if ck_m1a.get("sub8_head") is not None:
+                    sub8_head.load_state_dict({k: v.to(device) for k, v in ck_m1a["sub8_head"].items()}, strict=True)
+                if ck_m1a.get("aux_emb_proj") is not None:
+                    aux_emb_proj.load_state_dict({k: v.to(device) for k, v in ck_m1a["aux_emb_proj"].items()}, strict=True)
+                if ck_m1a.get("aux_t1_head") is not None:
+                    aux_t1_head.load_state_dict({k: v.to(device) for k, v in ck_m1a["aux_t1_head"].items()}, strict=True)
+                if scaler is not None and ck_m1a.get("scaler") is not None:
+                    scaler.load_state_dict(ck_m1a["scaler"])
+                best_sel = float(ck_m1a.get("best_sel", float("-inf")))
+                best_step = int(ck_m1a.get("best_step", 0))
+                l28_canaries = dict(ck_m1a.get("l28_canaries", {}))
+                if ck_m1a.get("best_sd"):
+                    cur_live = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    best_full = dict(cur_live)
+                    for bk, bv in ck_m1a["best_sd"].items():
+                        if bk in best_full:
+                            best_full[bk] = bv.to(dtype=best_full[bk].dtype)
+                    model.load_state_dict({k: v.to(device) for k, v in best_full.items()}, strict=True)
+                    snap_pool.save_into(0, model, tag="m1_best", step=best_step, score=best_sel)
+                    model.load_state_dict({k: v.to(device) for k, v in cur_live.items()}, strict=True)
+                    _invalidate_model_caches(model)
+                    del cur_live, best_full
+                if multi_ema_gpu and ck_m1a.get("multi_ema"):
+                    multi_ema_steps = int(ck_m1a.get("multi_ema_steps", m1a_start_step))
+                    for d_ema, sh_dict in multi_ema_gpu.items():
+                        saved_sh = ck_m1a["multi_ema"].get(str(d_ema)) or ck_m1a["multi_ema"].get(d_ema) or {}
+                        for ek in ema_keys:
+                            if ek in saved_sh:
+                                sh_dict[ek].copy_(saved_sh[ek].to(device=device, dtype=torch.float32))
+                print(
+                    f"[m1a:resume] RESTORED step={m1a_start_step}/{m1_loop_steps} "
+                    f"(best={best_sel:.5f}@{best_step}, ema_steps={multi_ema_steps}) from {m1a_resume_p}",
+                    flush=True,
+                )
+                del ck_m1a
+                t_m1 = time.perf_counter()
+
+            for s in range(m1a_start_step + 1, m1_loop_steps + 1):
                 is_m1_log = (s == 1 or s % log_every == 0 or s == n_steps)
                 in_m1a_cool = (not args.smoke_test) and (m1_loop_steps >= 400) and (s > m1a_cool_st)
                 if hasattr(model, "b1_text"):
@@ -9119,7 +9240,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                 sh_dict[ek].mul_(d_ema).add_(msd[ek].detach().float(), alpha=a_ema)
                 if (not args.smoke_test) and is_m1_log:
                     dt = max(1e-3, time.perf_counter() - t_m1)
-                    sps = s / dt
+                    sps = max(1, s - m1a_start_step) / dt
                     eta_m = (n_steps - s) / max(sps, 1e-6) / 60.0
                     vram = (torch.cuda.memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
                     print(
@@ -9163,6 +9284,24 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                 f"Plan-B.4 Step-2000 Hard Canary FAILED (fast-aborting before wasting GPU): "
                                 f"diag={c_diag}, ai_auroc={cur_m_ev['ai_auroc']:.5f} (need cos_l11<0.80, l0_ent_ratio<0.85, ai_auroc>=0.985)"
                             )
+                hit_chunk_boundary = (
+                    (not args.smoke_test)
+                    and m1a_chunk_steps > 0
+                    and (((s - m1a_start_step) >= m1a_chunk_steps) or (s == m1_loop_steps and m1a_start_step < m1_loop_steps))
+                )
+                hit_periodic_ckpt = (
+                    (not args.smoke_test)
+                    and m1a_ckpt_every > 0
+                    and (s % m1a_ckpt_every == 0 or s == m1_loop_steps)
+                )
+                if hit_chunk_boundary or hit_periodic_ckpt:
+                    _save_m1a_resume_ckpt(s)
+                if hit_chunk_boundary:
+                    print(
+                        f"[m1a:chunk] clean boundary at step={s}/{m1_loop_steps} -> exiting rc=42 for fresh Colab token renewal",
+                        flush=True,
+                    )
+                    raise SystemExit(42)
             del m1_l2sp
 
             mining_rep: Dict[str, Any] = {"skipped": True}
@@ -12433,6 +12572,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--seed", type=int, default=20260500)
     ap.add_argument("--allow-fp8-plateau", action="store_true")
+    ap.add_argument("--m1a-ckpt-every", type=int, default=1000, help="Atomically save resumable m1a checkpoint every N steps (0=off)")
+    ap.add_argument("--m1a-chunk-steps", type=int, default=0, help="Optional max m1a steps per invocation; saves m1a_resume_ckpt.pt and exits code 42 for fresh Colab token renewal")
+    ap.add_argument("--drive-sync-dir", type=Path, default=None, help="Optional Drive directory to atomically mirror mid-stage checkpoints immediately upon save")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--mock-teachers", action="store_true")
     ap.add_argument("--smoke-test", action="store_true")

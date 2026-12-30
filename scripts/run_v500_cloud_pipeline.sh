@@ -170,7 +170,7 @@ sync_to_drive() {
       atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/sentinels/$(basename "${f}")"
     fi
   done
-  for f in "${WORK_DIR}"/handoff_*.pt "${WORK_DIR}"/*_fp16_master.pt "${WORK_DIR}"/e_old_zca_basis.pt "${WORK_DIR}"/zca_align_receipt.json "${WORK_DIR}"/charlm_v500_rebuilt.bin "${WORK_DIR}"/calib_oof_v500.npz "${WORK_DIR}"/r0_routing.json "${WORK_DIR}"/sys2_gate.json "${WORK_DIR}"/oof_mgvz_sha256.txt "${WORK_DIR}"/handoff_meta.json "${WORK_DIR}"/RUN_COMPLETE.json; do
+  for f in "${WORK_DIR}"/handoff_*.pt "${WORK_DIR}"/*_fp16_master.pt "${WORK_DIR}"/m1a_resume_ckpt.pt "${WORK_DIR}"/bridge_8t_aligned_*.npz "${WORK_DIR}"/bridge_8t_aligned_*.audit.json "${WORK_DIR}"/e_old_zca_basis.pt "${WORK_DIR}"/zca_align_receipt.json "${WORK_DIR}"/charlm_v500_rebuilt.bin "${WORK_DIR}"/calib_oof_v500.npz "${WORK_DIR}"/r0_routing.json "${WORK_DIR}"/sys2_gate.json "${WORK_DIR}"/oof_mgvz_sha256.txt "${WORK_DIR}"/handoff_meta.json "${WORK_DIR}"/RUN_COMPLETE.json; do
     if [[ -f "${f}" ]]; then
       atomic_copy_file "${f}" "${DRIVE_RUN_DIR}/$(basename "${f}")"
     fi
@@ -193,7 +193,7 @@ restore_from_drive() {
     dst="${SENTINEL_DIR}/$(basename "${f}")"
     [[ -f "${dst}" ]] || atomic_copy_file "${f}" "${dst}"
   done
-  for f in "${DRIVE_RUN_DIR}"/handoff_*.pt "${DRIVE_RUN_DIR}"/*_fp16_master.pt "${DRIVE_RUN_DIR}"/e_old_zca_basis.pt "${DRIVE_RUN_DIR}"/zca_align_receipt.json "${DRIVE_RUN_DIR}"/charlm_v500_rebuilt.bin "${DRIVE_RUN_DIR}"/calib_oof_v500.npz "${DRIVE_RUN_DIR}"/r0_routing.json "${DRIVE_RUN_DIR}"/sys2_gate.json "${DRIVE_RUN_DIR}"/oof_mgvz_sha256.txt "${DRIVE_RUN_DIR}"/handoff_meta.json; do
+  for f in "${DRIVE_RUN_DIR}"/handoff_*.pt "${DRIVE_RUN_DIR}"/*_fp16_master.pt "${DRIVE_RUN_DIR}"/m1a_resume_ckpt.pt "${DRIVE_RUN_DIR}"/bridge_8t_aligned_*.npz "${DRIVE_RUN_DIR}"/bridge_8t_aligned_*.audit.json "${DRIVE_RUN_DIR}"/e_old_zca_basis.pt "${DRIVE_RUN_DIR}"/zca_align_receipt.json "${DRIVE_RUN_DIR}"/charlm_v500_rebuilt.bin "${DRIVE_RUN_DIR}"/calib_oof_v500.npz "${DRIVE_RUN_DIR}"/r0_routing.json "${DRIVE_RUN_DIR}"/sys2_gate.json "${DRIVE_RUN_DIR}"/oof_mgvz_sha256.txt "${DRIVE_RUN_DIR}"/handoff_meta.json; do
     [[ -f "${f}" ]] || continue
     dst="${WORK_DIR}/$(basename "${f}")"
     [[ -f "${dst}" ]] || atomic_copy_file "${f}" "${dst}"
@@ -744,6 +744,15 @@ run_train_stage() {
     if [[ "${RESET_TOK_SIDE_8_19}" == "1" ]]; then
       extra_train_args+=(--reset-tok-side-8-19)
     fi
+    if [[ -n "${M1A_CKPT_EVERY:-}" ]]; then
+      extra_train_args+=(--m1a-ckpt-every "${M1A_CKPT_EVERY}")
+    fi
+    if [[ -n "${M1A_CHUNK_STEPS:-}" && "${M1A_CHUNK_STEPS}" != "0" ]]; then
+      extra_train_args+=(--m1a-chunk-steps "${M1A_CHUNK_STEPS}")
+    fi
+    if [[ "${ENABLE_DRIVE_SYNC}" == "1" && "${DRY_RUN}" != "1" ]]; then
+      extra_train_args+=(--drive-sync-dir "${DRIVE_RUN_DIR}")
+    fi
   fi
   if [[ "${stg}" == "m2b-vision" && "${OCR_ADAPTER_ONLY}" == "1" ]]; then
     extra_train_args+=(--ocr-adapter-only)
@@ -795,7 +804,12 @@ run_train_stage() {
   if [[ -f "${VIDEO_META_BACKFILL}" ]]; then
     extra_train_args+=(--video-meta-backfill "${VIDEO_META_BACKFILL}")
   fi
-  run_cmd env "NVIDIA_TF32_OVERRIDE=${tf32_flag}" "${PYTHON_BIN}" -m meguviz_cac.train_v500_omni \
+  local drive_env_val=""
+  if [[ "${ENABLE_DRIVE_SYNC}" == "1" && "${DRY_RUN}" != "1" ]]; then
+    drive_env_val="${DRIVE_RUN_DIR}"
+  fi
+  local stg_rc=0
+  run_cmd env "NVIDIA_TF32_OVERRIDE=${tf32_flag}" "MEGUVIZ_DRIVE_SYNC_DIR=${drive_env_val}" "${PYTHON_BIN}" -m meguviz_cac.train_v500_omni \
     --stage "${stg}" \
     --work-dir "${WORK_DIR}" \
     --shards-dir "${SHARDS_DIR}" \
@@ -813,13 +827,31 @@ run_train_stage() {
     --teacher-cache-dir "${TEACHER_CACHE_DIR}" \
     --out-dir "${OUT_BUNDLE_DIR}" \
     --min-save-step "${MIN_SAVE_STEP}" \
-    ${extra_train_args[@]+"${extra_train_args[@]}"}
+    ${extra_train_args[@]+"${extra_train_args[@]}"} || stg_rc=$?
+  if [[ "${stg_rc}" -eq 42 ]]; then
+    if [[ "${ENABLE_DRIVE_SYNC}" == "1" && "${DRY_RUN}" != "1" ]]; then
+      for f_br in "${WORK_DIR}"/bridge_8t_aligned_*.npz "${WORK_DIR}"/bridge_8t_aligned_*.audit.json; do
+        if [[ -f "${f_br}" && ! -f "${DRIVE_RUN_DIR}/$(basename "${f_br}")" ]]; then
+          atomic_copy_file "${f_br}" "${DRIVE_RUN_DIR}/$(basename "${f_br}")"
+        fi
+      done
+    fi
+    log "Chunk checkpoint saved cleanly (rc=42) for ${stg}; exiting 42 for fresh foreground token renewal"
+    exit 42
+  fi
+  if [[ "${stg_rc}" -ne 0 ]]; then
+    exit "${stg_rc}"
+  fi
   if [[ "${used_global_init}" == "1" ]]; then
     log "Global INIT_CKPT consumed by ${stg}; downstream stages will chain via handoff_*.pt"
     INIT_CKPT=""
   fi
   clean_shm_stage "${done_tag}"
   mark_done "${done_tag}"
+  if [[ -n "${STOP_AFTER_STAGE:-}" && "${stg}" == "${STOP_AFTER_STAGE}" ]]; then
+    log "STOP_AFTER_STAGE=${STOP_AFTER_STAGE} reached cleanly; exiting 0 for next foreground chunk"
+    exit 0
+  fi
 }
 
 # ---------------------------------------------------------------------------
