@@ -10607,9 +10607,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                             best_ocr_step = s
                             snap_ocr.save_into(1, model, tag="m2b_ocr_best", step=s, score=-cv)
                         model.train()
-                del ref_vis_ad, ocr_l2sp
                 ocr_rolled_back = False
                 post_ocr_val = _eval_ocr_adapt_loss()
+                del ref_vis_ad, ocr_l2sp
                 if 1 in snap_ocr.valid_indices() and best_ocr_val < post_ocr_val:
                     snap_ocr.restore_from(1, model)
                     post_ocr_val = best_ocr_val
