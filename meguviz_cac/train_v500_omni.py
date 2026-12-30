@@ -4316,14 +4316,14 @@ def fit_q3_dedup_evt_threshold(
         zo_a = np.asarray(z_ood_clean_hu, dtype=np.float64)
         zo_a = zo_a[np.isfinite(zo_a)]
         if zo_a.size >= 50:
-            # Plan-B.8.5 ([P0-CALIB-13-B85]): 0.00025 (0.5x B3 gate margin, ~#30/121k) preserves 2x finite-sample safety margin!
-            z_thr_ood = float(np.quantile(zo_a, 1.0 - 0.00025))
+            # Plan-B.8.5 ([P0-CALIB-13-B85r]): 0.00035 (#42/121k) clears meta_quar's ~35 mislabeled AI raid rows while keeping 30% margin < 0.05% B3!
+            z_thr_ood = float(np.quantile(zo_a, 1.0 - 0.00035))
     z_thr_clean_sec: Optional[float] = None
     if z_clean_sec is not None:
         zc_a = np.asarray(z_clean_sec, dtype=np.float64)
         zc_a = zc_a[np.isfinite(zc_a)]
         if zc_a.size >= 50:
-            z_thr_clean_sec = float(np.quantile(zc_a, 1.0 - 0.00030))
+            z_thr_clean_sec = float(np.quantile(zc_a, 1.0 - 0.00035))
 
     # L37 Scale-Invariant Relative EVT (`ZERO` hardcoded 2.25/1.05/0.88 floors -> exact `z_thr(z+b) === z_thr(z)+b`!)
     vals_arr = np.asarray(vals, dtype=np.float64)
